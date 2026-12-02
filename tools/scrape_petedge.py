@@ -2,15 +2,11 @@
 """
 tools/scrape_petedge.py
 -----------------------
-Authenticates into PetEdge (petedge.com / bosspetedge.com) using Magento 2 customer
-credentials from Railway environment variables (PETEDGE_EMAIL, PETEDGE_PASSWORD),
-harvests product URLs from XML sitemaps / category pages, extracts logged-in
-wholesale pricing, SKUs/MPNs, and UPCs, filters restricted IP brands via
+Authenticates into PetEdge (petedge.com / bosspetedge.com), harvests active sitewide/brand
+promotions from /current-promotions, parses product pages for regular price, active special
+price, and Magento quantity tier breaks (.prices-tier), filters restricted IP brands via
 data/ip_blocklist.json, and writes:
   data/catalogs/wholesale_catalogs/incoming/PetEdge_Catalog.csv
-
-Auto-discovered weekly by tools/weekly_catalog_refresh.py and indexed automatically
-by tools/auto_cross_catalog_matcher_daemon.py.
 """
 
 import os
@@ -24,7 +20,7 @@ import argparse
 import unicodedata
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Any
+from typing import Dict, List, Optional, Set, Any, Tuple
 from urllib.parse import urljoin
 
 import requests
@@ -65,36 +61,18 @@ FALLBACK_CATEGORY_URLS = [
 ]
 
 KNOWN_PETEDGE_BRANDS = [
-    "Master Equipment",
-    "Master Grooming Tools",
-    "Top Performance",
-    "Zanies",
-    "Fresh 'n Clean",
-    "Bio-Groom",
-    "ProSelect",
-    "Ikaria",
-    "MetroVac",
-    "Artero",
-    "Geib",
-    "TropiClean",
-    "Millers Forge",
-    "Petlift",
-    "Groomer's Best",
-    "Groomers Edge",
-    "Davis",
-    "Earthbath",
-    "Nootie",
-    "Warren London",
-    "Kenchii",
-    "Miracle Care",
-    "Resco",
-    "Dubl Duck",
+    "Master Equipment", "Master Grooming Tools", "Top Performance", "Zanies",
+    "Fresh 'n Clean", "Bio-Groom", "ProSelect", "Ikaria", "MetroVac",
+    "Artero", "Geib", "TropiClean", "Millers Forge", "Petlift",
+    "Groomer's Best", "Groomers Edge", "Davis", "Earthbath", "Nootie",
+    "Warren London", "Kenchii", "Miracle Care", "Resco", "Dubl Duck",
 ]
 
 NON_PRODUCT_SLUGS = {
     "blog", "catalogsearch", "customer", "checkout", "wishlist", "compare",
     "privacy-policy", "terms-and-conditions", "contact", "about-us",
     "petedge-catalogs", "become-a-pet-supplies-retailer", "shipping-policies",
+    "current-promotions",
 }
 
 HEADERS = {
@@ -167,14 +145,12 @@ def parse_pack_qty(title: str) -> int:
 
 
 def login_magento_b2b(session: requests.Session) -> bool:
-    """Logs into PetEdge's Magento 2 B2B storefront and populates session cookies."""
     if not PETEDGE_EMAIL or not PETEDGE_PASSWORD:
-        logger.warning("PETEDGE_EMAIL / PETEDGE_PASSWORD not set in environment; attempting unauthenticated crawl.")
+        logger.warning("PETEDGE_EMAIL / PETEDGE_PASSWORD not set; attempting unauthenticated crawl.")
         return False
 
     login_page_url = f"{BASE_URL}/customer/account/login/"
-    logger.info(f"Authenticating PetEdge B2B session as {PETEDGE_EMAIL} at {login_page_url}...")
-
+    logger.info(f"Authenticating PetEdge B2B session as {PETEDGE_EMAIL}...")
     try:
         resp = session.get(login_page_url, timeout=25)
         resp.raise_for_status()
@@ -183,12 +159,8 @@ def login_magento_b2b(session: requests.Session) -> bool:
         form = soup.select_one("form#login-form") or soup.find("form", action=re.compile(r"loginPost", re.I))
         post_url = urljoin(BASE_URL, form["action"]) if (form and form.get("action")) else f"{BASE_URL}/customer/account/loginPost/"
 
-        form_key = ""
         fk_input = (form.find("input", {"name": "form_key"}) if form else None) or soup.find("input", {"name": "form_key"})
-        if fk_input and fk_input.get("value"):
-            form_key = fk_input["value"].strip()
-        if not form_key:
-            form_key = session.cookies.get("form_key", "")
+        form_key = fk_input["value"].strip() if (fk_input and fk_input.get("value")) else session.cookies.get("form_key", "")
 
         payload = {
             "form_key": form_key,
@@ -196,24 +168,101 @@ def login_magento_b2b(session: requests.Session) -> bool:
             "login[password]": PETEDGE_PASSWORD,
             "send": "",
         }
-        post_headers = {
-            "Referer": login_page_url,
-            "Origin": BASE_URL,
-            "Content-Type": "application/x-www-form-urlencoded",
-        }
-        login_resp = session.post(post_url, data=payload, headers=post_headers, timeout=25, allow_redirects=True)
-
-        # Verify session by checking customer account page or logout link
+        session.post(
+            post_url,
+            data=payload,
+            headers={"Referer": login_page_url, "Origin": BASE_URL, "Content-Type": "application/x-www-form-urlencoded"},
+            timeout=25,
+            allow_redirects=True,
+        )
         acct_resp = session.get(f"{BASE_URL}/customer/account/", timeout=25, allow_redirects=True)
-        if "/customer/account/login" in acct_resp.url.lower() or "sign out" not in acct_resp.text.lower() and "logout" not in acct_resp.text.lower():
-            logger.error("PetEdge login did not establish an active account session—verify PETEDGE_EMAIL, PETEDGE_PASSWORD, and PETEDGE_BASE_URL.")
+        if "/customer/account/login" in acct_resp.url.lower():
+            logger.error("PetEdge login failed—check PETEDGE_EMAIL / PETEDGE_PASSWORD.")
             return False
 
         logger.info("PetEdge B2B login successful—wholesale pricing unlocked.")
         return True
     except Exception as exc:
-        logger.error(f"PetEdge login request failed: {exc}")
+        logger.error(f"PetEdge login error: {exc}")
         return False
+
+
+def fetch_active_promotions(session: requests.Session) -> List[Dict[str, Any]]:
+    """
+    Scrapes /current-promotions and homepage promo banners for active discount codes,
+    percentage discounts, minimum spend thresholds, and target brands.
+    """
+    promos: List[Dict[str, Any]] = []
+    for promo_url in (f"{BASE_URL}/current-promotions", BASE_URL):
+        try:
+            resp = session.get(promo_url, timeout=20)
+            if resp.status_code != 200:
+                continue
+            soup = BeautifulSoup(resp.text, "html.parser")
+            text = soup.get_text(" ", strip=True)
+
+            # Match patterns like "15% Off ... Promo Code: BIG15" or "20% Off orders $750+ ... Code: GIFT20"
+            blocks = re.finditer(
+                r"(\d{1,2})%\s*off([^.]{0,160}?)(?:promo\s*code|code)\s*[:\-]?\s*([A-Z0-9]{4,15})",
+                text,
+                re.I,
+            )
+            for m in blocks:
+                pct = int(m.group(1))
+                context = m.group(2).strip()
+                code = m.group(3).upper()
+                if not (5 <= pct <= 50):
+                    continue
+
+                min_spend = 0.0
+                m_spend = re.search(r"\$(\d[\d,]*)", context)
+                if m_spend:
+                    min_spend = float(m_spend.group(1).replace(",", ""))
+
+                matched_brands = [b for b in KNOWN_PETEDGE_BRANDS if b.lower() in context.lower()]
+                is_clearance_only = "clearance" in context.lower()
+
+                promos.append({
+                    "code": code,
+                    "pct": pct / 100.0,
+                    "min_spend": min_spend,
+                    "brands": matched_brands,
+                    "clearance_only": is_clearance_only,
+                    "summary": f"{pct}% off w/ {code}" + (f" (${int(min_spend)}+)" if min_spend else ""),
+                })
+        except Exception as exc:
+            logger.debug(f"Promo fetch skipped for {promo_url}: {exc}")
+
+    # Deduplicate by promo code + pct
+    unique: Dict[Tuple[str, float], Dict[str, Any]] = {}
+    for p in promos:
+        unique[(p["code"], p["pct"])] = p
+    result = list(unique.values())
+    logger.info(f"Detected {len(result)} active PetEdge promotion rules: {[p['summary'] for p in result]}")
+    return result
+
+
+def best_applicable_promo(
+    brand: str,
+    is_on_sale: bool,
+    promos: List[Dict[str, Any]],
+) -> Tuple[float, str]:
+    """Returns (best_discount_rate, promo_summary) applicable to this SKU."""
+    best_rate = 0.0
+    best_note = ""
+    b_norm = norm_upper(brand)
+
+    for p in promos:
+        if p["clearance_only"] and not is_on_sale:
+            continue
+        if p["brands"]:
+            if not any(norm_upper(pb) == b_norm for pb in p["brands"]):
+                continue
+        if p["pct"] > best_rate:
+            best_rate = p["pct"]
+            best_note = p["summary"]
+
+    return best_rate, best_note
 
 
 def discover_product_urls(session: requests.Session, max_items: int) -> List[str]:
@@ -225,9 +274,7 @@ def discover_product_urls(session: requests.Session, max_items: int) -> List[str
         if not u_clean.startswith(BASE_URL):
             return
         path = u_clean[len(BASE_URL):].strip("/")
-        if not path or ("/" in path and path.split("/")[0] in NON_PRODUCT_SLUGS):
-            return
-        if path in NON_PRODUCT_SLUGS:
+        if not path or ("/" in path and path.split("/")[0] in NON_PRODUCT_SLUGS) or path in NON_PRODUCT_SLUGS:
             return
         if u_clean not in seen:
             seen.add(u_clean)
@@ -241,7 +288,6 @@ def discover_product_urls(session: requests.Session, max_items: int) -> List[str
             logger.info(f"Parsing sitemap: {sm_url}")
             root = ET.fromstring(resp.text)
             locs = [el.text.strip() for el in root.iter() if el.tag.endswith("loc") and el.text]
-
             sub_sitemaps = [u for u in locs if u.endswith(".xml")]
             if sub_sitemaps:
                 for sub in sub_sitemaps:
@@ -259,11 +305,10 @@ def discover_product_urls(session: requests.Session, max_items: int) -> List[str
             else:
                 for u in locs:
                     add_url(u)
-
             if urls:
                 break
-        except Exception as exc:
-            logger.debug(f"Sitemap check skipped ({sm_url}): {exc}")
+        except Exception:
+            continue
 
     if len(urls) < max_items:
         logger.info("Supplementing product URLs via category pagination...")
@@ -303,18 +348,49 @@ def extract_json_ld_product(soup: BeautifulSoup) -> Dict[str, Any]:
             payload = json.loads(raw)
         except Exception:
             continue
-
         candidates = payload if isinstance(payload, list) else payload.get("@graph", [payload])
         for node in candidates:
-            if not isinstance(node, dict):
-                continue
-            node_type = str(node.get("@type", "")).lower()
-            if "product" in node_type:
+            if isinstance(node, dict) and "product" in str(node.get("@type", "")).lower():
                 return node
     return {}
 
 
-def parse_product_page(session: requests.Session, url: str, blocked_brands: Set[str]) -> Optional[Dict[str, Any]]:
+def parse_price_selector(soup: BeautifulSoup, selector: str) -> float:
+    el = soup.select_one(selector)
+    if not el:
+        return 0.0
+    if el.get("data-price-amount"):
+        try:
+            return float(str(el["data-price-amount"]).replace(",", ""))
+        except ValueError:
+            pass
+    m = re.search(r"(\d[\d,]*\.\d{2})", el.get_text())
+    return float(m.group(1).replace(",", "")) if m else 0.0
+
+
+def extract_best_tier_price(soup: BeautifulSoup) -> Tuple[float, int]:
+    """Parses Magento .prices-tier list items (e.g. 'Buy 6 for $5.95 each')."""
+    best_price = 0.0
+    best_qty = 1
+    for li in soup.select(".prices-tier li, ul.tier-prices li"):
+        txt = li.get_text(" ", strip=True)
+        m_qty = re.search(r"\b(?:buy\s+)?(\d{1,4})\b", txt, re.I)
+        m_price = re.search(r"\$(\d[\d,]*\.\d{2})", txt)
+        if m_qty and m_price:
+            qty = int(m_qty.group(1))
+            val = float(m_price.group(1).replace(",", ""))
+            if val > 0.05 and (best_price == 0.0 or val < best_price):
+                best_price = val
+                best_qty = qty
+    return best_price, best_qty
+
+
+def parse_product_page(
+    session: requests.Session,
+    url: str,
+    blocked_brands: Set[str],
+    promos: List[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
     try:
         resp = session.get(url, timeout=25)
         if resp.status_code != 200:
@@ -353,37 +429,37 @@ def parse_product_page(session: requests.Session, url: str, blocked_brands: Set[
             upc_raw = digits
             break
 
-    # Extract logged-in wholesale price (Magento price-wrapper -> data-price-amount -> JSON-LD)
-    price = 0.0
-    price_wrapper = soup.select_one('[data-price-type="finalPrice"][data-price-amount]')
-    if price_wrapper and price_wrapper.get("data-price-amount"):
-        try:
-            price = float(str(price_wrapper["data-price-amount"]).replace(",", ""))
-        except ValueError:
-            price = 0.0
-
-    if price <= 0.05:
-        price_el = soup.select_one('[data-price-type="finalPrice"] .price, .product-info-price .price-box .price')
-        if price_el:
-            m_price = re.search(r"(\d[\d,]*\.\d{2})", price_el.get_text())
-            if m_price:
-                price = float(m_price.group(1).replace(",", ""))
-
-    if price <= 0.05:
+    final_price = parse_price_selector(soup, '[data-price-type="finalPrice"]')
+    if final_price <= 0.05:
+        final_price = parse_price_selector(soup, ".product-info-price .price-box .price")
+    if final_price <= 0.05:
         offers = ld.get("offers")
         if isinstance(offers, list) and offers:
             offers = offers[0]
         if isinstance(offers, dict):
             try:
-                price = float(str(offers.get("price") or offers.get("lowPrice") or 0).replace(",", ""))
+                final_price = float(str(offers.get("price") or offers.get("lowPrice") or 0).replace(",", ""))
             except ValueError:
-                price = 0.0
+                final_price = 0.0
 
-    if price <= 0.05:
+    if final_price <= 0.05:
         return None
 
+    old_price = parse_price_selector(soup, '[data-price-type="oldPrice"]')
+    is_on_sale = old_price > final_price + 0.01
+    sale_discount_pct = round(((old_price - final_price) / old_price) * 100, 1) if is_on_sale else 0.0
+
     pack_qty = parse_pack_qty(title)
-    unit_cost = round(price / pack_qty, 4) if pack_qty > 1 else round(price, 4)
+    base_unit_cost = round(final_price / pack_qty, 4) if pack_qty > 1 else round(final_price, 4)
+
+    # Check quantity tier breaks & active sitewide/brand promo codes
+    tier_raw_price, tier_qty = extract_best_tier_price(soup)
+    tier_unit_cost = round(tier_raw_price / pack_qty, 4) if tier_raw_price > 0.05 else base_unit_cost
+
+    promo_rate, promo_note = best_applicable_promo(brand, is_on_sale, promos)
+    code_discounted_unit = round(base_unit_cost * (1.0 - promo_rate), 4) if promo_rate > 0 else base_unit_cost
+
+    best_promo_unit_cost = min(tier_unit_cost, code_discounted_unit)
     gtin14 = upc_raw.zfill(14) if upc_raw else ""
 
     return {
@@ -394,8 +470,14 @@ def parse_product_page(session: requests.Session, url: str, blocked_brands: Set[
         "gtin14": gtin14,
         "upc_raw": upc_raw,
         "title": title,
-        "unit_cost": unit_cost,
-        "raw_cost": round(price, 4),
+        "unit_cost": base_unit_cost,
+        "promo_unit_cost": best_promo_unit_cost,
+        "raw_cost": round(final_price, 4),
+        "regular_price": round(old_price if is_on_sale else final_price, 4),
+        "is_on_sale": "YES" if is_on_sale else "NO",
+        "sale_discount_pct": sale_discount_pct,
+        "tier_min_qty": tier_qty,
+        "promo_note": promo_note,
         "uom": "PK" if pack_qty > 1 else "EA",
         "pack_qty": pack_qty,
         "source_url": url,
@@ -403,7 +485,7 @@ def parse_product_page(session: requests.Session, url: str, blocked_brands: Set[
 
 
 def main():
-    parser = argparse.ArgumentParser(description="PetEdge Authenticated Wholesale Catalog Scraper")
+    parser = argparse.ArgumentParser(description="PetEdge Authenticated & Promo-Aware Catalog Scraper")
     parser.add_argument("--max-items", type=int, default=500, help="Maximum product URLs to harvest")
     parser.add_argument("--delay", type=float, default=0.35, help="Delay in seconds between product page requests")
     args = parser.parse_args()
@@ -414,6 +496,7 @@ def main():
     session = requests.Session()
     session.headers.update(HEADERS)
     login_magento_b2b(session)
+    promos = fetch_active_promotions(session)
 
     product_urls = discover_product_urls(session, max_items=args.max_items)
     if not product_urls:
@@ -424,7 +507,7 @@ def main():
     seen_keys: Set[str] = set()
 
     for idx, url in enumerate(product_urls, start=1):
-        rec = parse_product_page(session, url, blocked_brands)
+        rec = parse_product_page(session, url, blocked_brands, promos)
         if rec:
             dedup_key = rec["clean_mpn"] or rec["upc_raw"] or rec["title"].lower()
             if dedup_key not in seen_keys:
@@ -441,14 +524,16 @@ def main():
 
     fieldnames = [
         "vendor", "brand", "clean_mpn", "root_mpn", "gtin14", "upc_raw",
-        "title", "unit_cost", "raw_cost", "uom", "pack_qty", "source_url"
+        "title", "unit_cost", "promo_unit_cost", "raw_cost", "regular_price",
+        "is_on_sale", "sale_discount_pct", "tier_min_qty", "promo_note",
+        "uom", "pack_qty", "source_url"
     ]
     with open(OUTPUT_CSV, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(rows)
 
-    logger.info(f"Saved {len(rows)} authenticated PetEdge SKUs to {OUTPUT_CSV}")
+    logger.info(f"Saved {len(rows)} authenticated PetEdge SKUs (with promo & tier pricing) to {OUTPUT_CSV}")
 
 
 if __name__ == "__main__":
