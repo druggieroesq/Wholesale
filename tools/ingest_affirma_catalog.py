@@ -4,7 +4,13 @@ tools/ingest_affirma_catalog.py
 -------------------------------
 Fetches the latest Affirma Distributors Stock Sheet directly from Google Sheets CSV export,
 normalizes UPCs, OEM MPNs, brands, wholesale prices, MOQs, and Amazon ASINs,
-filters restricted brands via data/ip_blocklist.json, and writes:
+applies Affirma's volume discount tiers plus their $1.00/unit direct FBA prep & ship fee:
+  - $3,000+  -> 3% off + $1.00/unit FBA prep/ship
+  - $5,000+  -> 4% off + $1.00/unit FBA prep/ship
+  - $10,000+ -> 5% off + $1.00/unit FBA prep/ship
+  - $15,000+ -> 7% off + $1.00/unit FBA prep/ship
+  - $20,000+ -> 9% off + $1.00/unit FBA prep/ship
+Filters restricted brands via data/ip_blocklist.json, and writes:
   data/catalogs/wholesale_catalogs/incoming/Affirma_Catalog.csv
 
 Auto-discovered weekly by tools/weekly_catalog_refresh.py and indexed automatically
@@ -20,7 +26,7 @@ import logging
 import unicodedata
 from io import StringIO
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Any
+from typing import Dict, List, Set, Any, Tuple
 
 import requests
 from dotenv import load_dotenv
@@ -44,13 +50,25 @@ AFFIRMA_SHEET_ID = os.getenv("AFFIRMA_SHEET_ID", "1S8apOisvpG0Zl05iqH54uYIBskSQo
 AFFIRMA_GID = os.getenv("AFFIRMA_GID", "0").strip()
 EXPORT_URL = f"https://docs.google.com/spreadsheets/d/{AFFIRMA_SHEET_ID}/export?format=csv&gid={AFFIRMA_GID}"
 
+# Affirma charges $1.00/unit to prep and ship directly to Amazon FBA
+AFFIRMA_FBA_FEE_PER_UNIT = 1.00
+
+# Volume discount tiers: (minimum order subtotal $, discount rate)
+VOLUME_TIERS: List[Tuple[float, float]] = [
+    (20000.0, 0.09),
+    (15000.0, 0.07),
+    (10000.0, 0.05),
+    (5000.0, 0.04),
+    (3000.0, 0.03),
+]
+
 KNOWN_BRANDS = [
     "Toyota", "Genuine Toyota", "Honda", "Honda Genuine", "AISIN", "GM Genuine Parts",
     "ACDelco", "Mopar", "Motorcraft", "Ford", "Nissan", "Subaru", "BMW", "Bosch",
     "Denso", "NGK", "Bilstein", "KYB", "Moog", "Timken", "Gates", "Dayco",
     "TAMASHII NATIONS", "Bandai Spirits", "Bandai", "Hasbro", "Transformers",
     "NECA", "McFarlane Toys", "Mattel", "LEGO", "Funko", "Hot Wheels",
-    "Graco", "DeWalt", "Milwaukee", "Makita", "Bosch", "Klein Tools",
+    "Graco", "DeWalt", "Milwaukee", "Makita", "Klein Tools",
     "Molten", "Golf Pride", "Titleist", "Callaway", "Wilson", "Spalding",
 ]
 
@@ -124,10 +142,24 @@ def parse_price(raw: str) -> float:
         return 0.0
 
 
+def compute_landed_unit_cost(base_unit_cost: float, moq: int) -> Tuple[float, float, str]:
+    """Returns (landed_unit_cost_with_fba_fee, moq_order_subtotal, applied_discount_label)."""
+    order_subtotal = round(base_unit_cost * max(moq, 1), 2)
+    applied_rate = 0.0
+    for min_spend, rate in VOLUME_TIERS:
+        if order_subtotal >= min_spend:
+            applied_rate = rate
+            break
+    discounted_product = base_unit_cost * (1.0 - applied_rate)
+    landed_unit = round(discounted_product + AFFIRMA_FBA_FEE_PER_UNIT, 4)
+    label = f"{int(applied_rate * 100)}%" if applied_rate > 0 else "0%"
+    return landed_unit, order_subtotal, label
+
+
 def main():
     blocked_brands = load_blocked_brands()
     logger.info(f"Loaded {len(blocked_brands)} restricted brands into Affirma ingest IP filter.")
-    logger.info(f"Fetching Affirma Distributors Stock Sheet from Google Sheets...")
+    logger.info("Fetching Affirma Distributors Stock Sheet from Google Sheets...")
 
     resp = requests.get(EXPORT_URL, timeout=45)
     resp.raise_for_status()
@@ -136,7 +168,6 @@ def main():
     reader = csv.reader(StringIO(text))
     all_rows = list(reader)
 
-    # Locate the actual header row (row 2 in sheet, skipping merged title banner in row 1)
     header_idx = None
     for idx, row in enumerate(all_rows[:10]):
         normalized_cells = [re.sub(r"\s+", " ", c).strip().lower() for c in row]
@@ -166,8 +197,8 @@ def main():
 
         sku = get_col(row, "SKU")
         title = get_col(row, "Item Name")
-        price = parse_price(get_col(row, "Wholesale Price"))
-        if not title or price <= 0.05:
+        base_price = parse_price(get_col(row, "Wholesale Price"))
+        if not title or base_price <= 0.05:
             continue
 
         brand = infer_brand(title)
@@ -183,6 +214,8 @@ def main():
         moq_raw = re.sub(r"\D", "", get_col(row, "MOQ"))
         moq = int(moq_raw) if moq_raw else 1
 
+        landed_unit_cost, moq_order_total, applied_discount = compute_landed_unit_cost(base_price, moq)
+
         amz_link = get_col(row, "Amazon links")
         asin_match = ASIN_RE.search(amz_link)
         asin = asin_match.group(1).upper() if asin_match else ""
@@ -196,18 +229,30 @@ def main():
             "upc_raw": upc_raw,
             "asin": asin,
             "title": title,
-            "unit_cost": price,
-            "raw_cost": price,
+            "unit_cost": landed_unit_cost,
+            "raw_cost": base_price,
             "uom": "EA",
             "pack_qty": 1,
             "moq": moq,
+            "moq_order_total": moq_order_total,
+            "applied_moq_discount": applied_discount,
+            "cost_tier_3k": round((base_price * 0.97) + AFFIRMA_FBA_FEE_PER_UNIT, 4),
+            "cost_tier_5k": round((base_price * 0.96) + AFFIRMA_FBA_FEE_PER_UNIT, 4),
+            "cost_tier_10k": round((base_price * 0.95) + AFFIRMA_FBA_FEE_PER_UNIT, 4),
+            "cost_tier_15k": round((base_price * 0.93) + AFFIRMA_FBA_FEE_PER_UNIT, 4),
+            "cost_tier_20k": round((base_price * 0.91) + AFFIRMA_FBA_FEE_PER_UNIT, 4),
+            "fba_handled": "YES",
+            "fba_prep_fee_per_unit": AFFIRMA_FBA_FEE_PER_UNIT,
             "category": get_col(row, "Product Category"),
             "offers": get_col(row, "Offers"),
         })
 
     fieldnames = [
         "vendor", "brand", "clean_mpn", "root_mpn", "gtin14", "upc_raw", "asin",
-        "title", "unit_cost", "raw_cost", "uom", "pack_qty", "moq", "category", "offers"
+        "title", "unit_cost", "raw_cost", "uom", "pack_qty", "moq", "moq_order_total",
+        "applied_moq_discount", "cost_tier_3k", "cost_tier_5k", "cost_tier_10k",
+        "cost_tier_15k", "cost_tier_20k", "fba_handled", "fba_prep_fee_per_unit",
+        "category", "offers"
     ]
     with open(OUTPUT_CSV, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -216,7 +261,7 @@ def main():
 
     logger.info(
         f"Saved {len(out_rows)} open-brand Affirma SKUs to {OUTPUT_CSV} "
-        f"(filtered {skipped_ip} restricted-brand rows)."
+        f"(filtered {skipped_ip} restricted-brand rows; $1.00/unit FBA fee & volume tiers baked into unit_cost)."
     )
 
 
