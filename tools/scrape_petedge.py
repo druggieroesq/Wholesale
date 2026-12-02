@@ -2,9 +2,11 @@
 """
 tools/scrape_petedge.py
 -----------------------
-Harvests PetEdge (petedge.com / bosspetedge.com) product catalog data from its public
-Magento 2 XML sitemaps (with category fallback), parses JSON-LD & Magento SKU/price blocks,
-filters restricted IP brands via data/ip_blocklist.json, and writes:
+Authenticates into PetEdge (petedge.com / bosspetedge.com) using Magento 2 customer
+credentials from Railway environment variables (PETEDGE_EMAIL, PETEDGE_PASSWORD),
+harvests product URLs from XML sitemaps / category pages, extracts logged-in
+wholesale pricing, SKUs/MPNs, and UPCs, filters restricted IP brands via
+data/ip_blocklist.json, and writes:
   data/catalogs/wholesale_catalogs/incoming/PetEdge_Catalog.csv
 
 Auto-discovered weekly by tools/weekly_catalog_refresh.py and indexed automatically
@@ -45,6 +47,9 @@ OUTPUT_CSV = INCOMING_DIR / "PetEdge_Catalog.csv"
 PRIMARY_IP_FILE = DATA_DIR / "ip_blocklist.json"
 
 BASE_URL = os.getenv("PETEDGE_BASE_URL", "https://www.petedge.com").rstrip("/")
+PETEDGE_EMAIL = os.getenv("PETEDGE_EMAIL", "").strip()
+PETEDGE_PASSWORD = os.getenv("PETEDGE_PASSWORD", "").strip()
+
 SITEMAP_CANDIDATES = [
     f"{BASE_URL}/sitemap.xml",
     f"{BASE_URL}/pub/sitemap/sitemap.xml",
@@ -59,7 +64,6 @@ FALLBACK_CATEGORY_URLS = [
     f"{BASE_URL}/cat-supplies",
 ]
 
-# Known PetEdge house & open-margin brands for brand inference when JSON-LD brand is generic
 KNOWN_PETEDGE_BRANDS = [
     "Master Equipment",
     "Master Grooming Tools",
@@ -149,8 +153,8 @@ def infer_brand(title: str, explicit_brand: str = "") -> str:
     for candidate in KNOWN_PETEDGE_BRANDS:
         if candidate.lower() in t_low:
             return candidate
-    first_word = title.split()[0].strip(",-:") if title.split() else ""
-    return first_word if len(first_word) >= 3 else "PetEdge"
+    first = title.split()[0].strip(",-:") if title.split() else ""
+    return first if len(first) >= 3 else "PetEdge"
 
 
 def parse_pack_qty(title: str) -> int:
@@ -162,6 +166,56 @@ def parse_pack_qty(title: str) -> int:
     return 1
 
 
+def login_magento_b2b(session: requests.Session) -> bool:
+    """Logs into PetEdge's Magento 2 B2B storefront and populates session cookies."""
+    if not PETEDGE_EMAIL or not PETEDGE_PASSWORD:
+        logger.warning("PETEDGE_EMAIL / PETEDGE_PASSWORD not set in environment; attempting unauthenticated crawl.")
+        return False
+
+    login_page_url = f"{BASE_URL}/customer/account/login/"
+    logger.info(f"Authenticating PetEdge B2B session as {PETEDGE_EMAIL} at {login_page_url}...")
+
+    try:
+        resp = session.get(login_page_url, timeout=25)
+        resp.raise_for_status()
+        soup = BeautifulSoup(resp.text, "html.parser")
+
+        form = soup.select_one("form#login-form") or soup.find("form", action=re.compile(r"loginPost", re.I))
+        post_url = urljoin(BASE_URL, form["action"]) if (form and form.get("action")) else f"{BASE_URL}/customer/account/loginPost/"
+
+        form_key = ""
+        fk_input = (form.find("input", {"name": "form_key"}) if form else None) or soup.find("input", {"name": "form_key"})
+        if fk_input and fk_input.get("value"):
+            form_key = fk_input["value"].strip()
+        if not form_key:
+            form_key = session.cookies.get("form_key", "")
+
+        payload = {
+            "form_key": form_key,
+            "login[username]": PETEDGE_EMAIL,
+            "login[password]": PETEDGE_PASSWORD,
+            "send": "",
+        }
+        post_headers = {
+            "Referer": login_page_url,
+            "Origin": BASE_URL,
+            "Content-Type": "application/x-www-form-urlencoded",
+        }
+        login_resp = session.post(post_url, data=payload, headers=post_headers, timeout=25, allow_redirects=True)
+
+        # Verify session by checking customer account page or logout link
+        acct_resp = session.get(f"{BASE_URL}/customer/account/", timeout=25, allow_redirects=True)
+        if "/customer/account/login" in acct_resp.url.lower() or "sign out" not in acct_resp.text.lower() and "logout" not in acct_resp.text.lower():
+            logger.error("PetEdge login did not establish an active account session—verify PETEDGE_EMAIL, PETEDGE_PASSWORD, and PETEDGE_BASE_URL.")
+            return False
+
+        logger.info("PetEdge B2B login successful—wholesale pricing unlocked.")
+        return True
+    except Exception as exc:
+        logger.error(f"PetEdge login request failed: {exc}")
+        return False
+
+
 def discover_product_urls(session: requests.Session, max_items: int) -> List[str]:
     urls: List[str] = []
     seen: Set[str] = set()
@@ -171,7 +225,7 @@ def discover_product_urls(session: requests.Session, max_items: int) -> List[str
         if not u_clean.startswith(BASE_URL):
             return
         path = u_clean[len(BASE_URL):].strip("/")
-        if not path or "/" in path and path.split("/")[0] in NON_PRODUCT_SLUGS:
+        if not path or ("/" in path and path.split("/")[0] in NON_PRODUCT_SLUGS):
             return
         if path in NON_PRODUCT_SLUGS:
             return
@@ -179,7 +233,6 @@ def discover_product_urls(session: requests.Session, max_items: int) -> List[str
             seen.add(u_clean)
             urls.append(u_clean)
 
-    # 1. Try Magento XML sitemaps first
     for sm_url in SITEMAP_CANDIDATES:
         try:
             resp = session.get(sm_url, timeout=25)
@@ -212,7 +265,6 @@ def discover_product_urls(session: requests.Session, max_items: int) -> List[str
         except Exception as exc:
             logger.debug(f"Sitemap check skipped ({sm_url}): {exc}")
 
-    # 2. Category pagination fallback if sitemap is restricted or sparse
     if len(urls) < max_items:
         logger.info("Supplementing product URLs via category pagination...")
         for cat_url in FALLBACK_CATEGORY_URLS:
@@ -234,7 +286,7 @@ def discover_product_urls(session: requests.Session, max_items: int) -> List[str
                         href = a.get("href", "").strip()
                         if href:
                             add_url(urljoin(BASE_URL, href))
-                    time.sleep(0.5)
+                    time.sleep(0.4)
                 except Exception:
                     break
 
@@ -280,14 +332,12 @@ def parse_product_page(session: requests.Session, url: str, blocked_brands: Set[
     if not title or len(title) < 4:
         return None
 
-    # Brand extraction & 925-brand IP shield filter
     ld_brand = ld.get("brand")
     explicit_brand = ld_brand.get("name", "") if isinstance(ld_brand, dict) else str(ld_brand or "")
     brand = infer_brand(title, explicit_brand)
     if is_brand_restricted(brand, blocked_brands):
         return None
 
-    # SKU / MPN extraction (JSON-LD sku/mpn -> Magento itemprop="sku" -> page text)
     mpn = str(ld.get("mpn") or ld.get("sku") or "").strip()
     if not mpn:
         sku_el = soup.select_one('[itemprop="sku"], .product.attribute.sku .value')
@@ -295,7 +345,6 @@ def parse_product_page(session: requests.Session, url: str, blocked_brands: Set[
     clean_mpn = clean_alnum(mpn)
     root_mpn = re.sub(r"(?:PK|CS|EA|BX)\d*$", "", clean_mpn) if len(clean_mpn) >= 5 else clean_mpn
 
-    # UPC / GTIN extraction
     upc_raw = ""
     for g_key in ("gtin12", "gtin13", "gtin14", "gtin", "upc"):
         val = str(ld.get(g_key) or "").strip()
@@ -304,23 +353,31 @@ def parse_product_page(session: requests.Session, url: str, blocked_brands: Set[
             upc_raw = digits
             break
 
-    # Price extraction (JSON-LD offers -> Magento price-wrapper)
+    # Extract logged-in wholesale price (Magento price-wrapper -> data-price-amount -> JSON-LD)
     price = 0.0
-    offers = ld.get("offers")
-    if isinstance(offers, list) and offers:
-        offers = offers[0]
-    if isinstance(offers, dict):
+    price_wrapper = soup.select_one('[data-price-type="finalPrice"][data-price-amount]')
+    if price_wrapper and price_wrapper.get("data-price-amount"):
         try:
-            price = float(str(offers.get("price") or offers.get("lowPrice") or 0).replace(",", ""))
+            price = float(str(price_wrapper["data-price-amount"]).replace(",", ""))
         except ValueError:
             price = 0.0
 
     if price <= 0.05:
-        price_el = soup.select_one('[data-price-type="finalPrice"] .price, .price-box .price')
+        price_el = soup.select_one('[data-price-type="finalPrice"] .price, .product-info-price .price-box .price')
         if price_el:
             m_price = re.search(r"(\d[\d,]*\.\d{2})", price_el.get_text())
             if m_price:
                 price = float(m_price.group(1).replace(",", ""))
+
+    if price <= 0.05:
+        offers = ld.get("offers")
+        if isinstance(offers, list) and offers:
+            offers = offers[0]
+        if isinstance(offers, dict):
+            try:
+                price = float(str(offers.get("price") or offers.get("lowPrice") or 0).replace(",", ""))
+            except ValueError:
+                price = 0.0
 
     if price <= 0.05:
         return None
@@ -346,7 +403,7 @@ def parse_product_page(session: requests.Session, url: str, blocked_brands: Set[
 
 
 def main():
-    parser = argparse.ArgumentParser(description="PetEdge Wholesale Catalog Scraper")
+    parser = argparse.ArgumentParser(description="PetEdge Authenticated Wholesale Catalog Scraper")
     parser.add_argument("--max-items", type=int, default=500, help="Maximum product URLs to harvest")
     parser.add_argument("--delay", type=float, default=0.35, help="Delay in seconds between product page requests")
     args = parser.parse_args()
@@ -356,6 +413,7 @@ def main():
 
     session = requests.Session()
     session.headers.update(HEADERS)
+    login_magento_b2b(session)
 
     product_urls = discover_product_urls(session, max_items=args.max_items)
     if not product_urls:
@@ -378,7 +436,7 @@ def main():
         time.sleep(args.delay)
 
     if not rows:
-        logger.warning("0 valid PetEdge SKUs extracted (login-gated pricing or selector mismatch).")
+        logger.warning("0 valid PetEdge SKUs extracted—check PETEDGE_EMAIL/PETEDGE_PASSWORD or page selectors.")
         return
 
     fieldnames = [
@@ -390,7 +448,7 @@ def main():
         writer.writeheader()
         writer.writerows(rows)
 
-    logger.info(f"Saved {len(rows)} PetEdge SKUs to {OUTPUT_CSV}")
+    logger.info(f"Saved {len(rows)} authenticated PetEdge SKUs to {OUTPUT_CSV}")
 
 
 if __name__ == "__main__":
