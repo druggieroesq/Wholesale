@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """
-tools/jan11_opportunity_bot.py (v1.0)
---------------------------------------
+tools/jan11_opportunity_bot.py (v1.1 — Token-Paced Edition)
+-----------------------------------------------------------
 Standalone January 11, 2027 Product Bundling Policy Opportunity Monitor:
 1. Mines existing `data/hunter_engine.db` (`candidate_cache` & `verified_deals`) + Keepa (`stock=1`, `offers=20`)
    for multi-SKU kits, bundles, and identical-item multipacks (Pack >= 2) with 0 to 8 FBA sellers.
-2. Tracks live FBA stock depletion (`stock=1`) across competing FBA sellers to detect:
+2. Token-paced for 20 tokens/min Keepa plans (6 tok/offer page + 2 tok/stock=1 per ASIN):
+   - 120-second startup stagger in daemon mode so `reverse_amazon_finder.py` never gets starved
+   - 25-ASIN batch size with automatic `tokensLeft` pacing and `HTTP 429` `refillIn` backoff
+3. Tracks live FBA stock depletion (`stock=1`) across competing FBA sellers to detect:
    - Competitor pre-Jan 11 liquidation (FBA units drying up without restock)
    - Policy-compliant opportunities (Manufacturer-packaged multi-SKU kits & identical-item multipacks)
-3. Syncs results into a dedicated `Jan 11 Opportunity Funnel` tab in your Google Sheet via webhook
+4. Syncs results into a dedicated `Jan 11 Opportunity Funnel` tab in your Google Sheet via webhook
    (`action: SYNC_JAN11_OPPORTUNITIES`) and alerts Telegram when a listing crosses into active liquidation.
 
 Usage:
@@ -70,9 +73,13 @@ PRIMARY_IP_FILE = DATA_DIR / "ip_blocklist.json"
 # January 11, 2027 Policy Enforcement Date
 JAN11_DEADLINE = datetime(2027, 1, 11, tzinfo=timezone.utc)
 
-# Scan cadence (6 hours between full Keepa stock=1 sweeps)
+# Token-paced cadence tuned for 20 tokens/min Keepa plans (~1,200 tokens per 6h cycle)
+STARTUP_DELAY_SEC = 120
 DEFAULT_POLL_INTERVAL_SEC = 6 * 3600
-MAX_KEEPA_STOCK_CHECKS_PER_RUN = 400
+MAX_KEEPA_STOCK_CHECKS_PER_RUN = 150
+KEEPA_BATCH_SIZE = 25
+INTER_BATCH_SLEEP_SEC = 15
+MIN_TOKENS_BUFFER = 40
 
 BUNDLE_OR_MULTIPACK_RE = re.compile(
     r"\b(pack|pk|bundle|kit|set|combo|variety|assortment|duo|trio|twin|pair|multi-?pack|\d+\s*x\s*\d+)\b",
@@ -158,8 +165,8 @@ class Jan11Database:
             """)
             conn.commit()
 
-    def load_seed_candidates(self, limit: int = 1200) -> List[Dict[str, Any]]:
-        """Pulls bundle/multipack ASINs from candidate_cache, verified_deals, and existing jan11_opportunities."""
+    def load_seed_candidates(self, limit: int = MAX_KEEPA_STOCK_CHECKS_PER_RUN) -> List[Dict[str, Any]]:
+        """Pulls bundle/multipack ASINs from jan11_opportunities, verified_deals, and candidate_cache."""
         seeds: Dict[str, Dict[str, Any]] = {}
         with closing(self.get_connection()) as conn:
             cur = conn.cursor()
@@ -182,7 +189,7 @@ class Jan11Database:
                 FROM verified_deals
                 ORDER BY monthly_profit_pool DESC
                 LIMIT ?
-            """, (limit,))
+            """, (limit * 2,))
             for r in cur.fetchall():
                 asin = r["asin"]
                 title = r["title"] or ""
@@ -208,7 +215,7 @@ class Jan11Database:
                   AND (amazon_pack_qty >= 2 OR title LIKE '%pack%' OR title LIKE '%kit%' OR title LIKE '%bundle%' OR title LIKE '%set%')
                 ORDER BY monthly_sold DESC, sales_rank ASC
                 LIMIT ?
-            """, (limit,))
+            """, (limit * 3,))
             for r in cur.fetchall():
                 asin = r["asin"]
                 if asin in seeds:
@@ -317,7 +324,7 @@ class Jan11OpportunityBot:
                 raw = json.loads(PRIMARY_IP_FILE.read_text(encoding="utf-8"))
                 brand_list = raw if isinstance(raw, list) else raw.get("blocked_brands", raw.get("brands", []))
                 self.blocked_brands = {norm_unicode_upper(b) for b in brand_list if b} - MEDIA_CATEGORY_GATED_BRANDS
-                logger.info(f"Loaded {len(self.blocked_brands)} blocked brands into Jan 11 Opportunity Bot.")
+                logger.info(f"Loaded {len(self.blocked_brands)} restricted brands into Jan 11 Opportunity Bot (925-Brand Shield).")
             except Exception as e:
                 logger.error(f"Blocklist load error: {e}")
 
@@ -335,27 +342,63 @@ class Jan11OpportunityBot:
         return False
 
     def fetch_keepa_with_stock(self, asins: List[str]) -> List[Dict[str, Any]]:
-        """Fetches Keepa product data with live `stock=1` offer counts (up to 100 ASINs per call)."""
+        """Fetches Keepa product data with live `stock=1` offer counts, honoring 429 refillIn backoff."""
         if not KEEPA_API_KEY or not asins:
             return []
-        try:
-            r = requests.get(
-                "https://api.keepa.com/product",
-                params={
-                    "key": KEEPA_API_KEY,
-                    "domain": "1",
-                    "asin": ",".join(asins[:100]),
-                    "stats": "90",
-                    "offers": "20",
-                    "stock": "1",
-                },
-                timeout=50
-            )
-            if r.status_code == 200:
-                return r.json().get("products", [])
-            logger.warning(f"Keepa stock=1 HTTP {r.status_code}: {r.text[:160]}")
-        except Exception as e:
-            logger.error(f"Keepa stock=1 fetch error: {e}")
+
+        batch = asins[:KEEPA_BATCH_SIZE]
+        for attempt in range(4):
+            try:
+                r = requests.get(
+                    "https://api.keepa.com/product",
+                    params={
+                        "key": KEEPA_API_KEY,
+                        "domain": "1",
+                        "asin": ",".join(batch),
+                        "stats": "90",
+                        "offers": "20",
+                        "stock": "1",
+                    },
+                    timeout=50
+                )
+                if r.status_code == 200:
+                    data = r.json()
+                    tokens_left = int(data.get("tokensLeft", MIN_TOKENS_BUFFER))
+                    if tokens_left < MIN_TOKENS_BUFFER:
+                        refill_ms = int(data.get("refillIn", 60000))
+                        wait_sec = max(65, int(refill_ms / 1000.0) + 5)
+                        logger.info(f"Keepa tokens low ({tokens_left}); pausing {wait_sec}s for bucket refill...")
+                        time.sleep(wait_sec)
+                    return data.get("products", [])
+
+                if r.status_code == 429:
+                    refill_ms = 60000
+                    tokens_left = 0
+                    refill_rate = 20
+                    try:
+                        err_json = r.json()
+                        refill_ms = int(err_json.get("refillIn", 60000))
+                        tokens_left = int(err_json.get("tokensLeft", 0))
+                        refill_rate = max(1, int(err_json.get("refillRate", 20)))
+                    except Exception:
+                        pass
+
+                    # If tokensLeft is negative, wait long enough to recover above +50 tokens
+                    deficit_sec = int((abs(min(0, tokens_left)) + 50) / refill_rate * 60)
+                    wait_sec = max(int(refill_ms / 1000.0) + 5, min(900, deficit_sec))
+                    logger.warning(
+                        f"Keepa 429 rate limit (tokensLeft={tokens_left}, refillRate={refill_rate}/min); "
+                        f"sleeping {wait_sec}s until refill (attempt {attempt + 1}/4)..."
+                    )
+                    time.sleep(wait_sec)
+                    continue
+
+                logger.warning(f"Keepa stock=1 HTTP {r.status_code}: {r.text[:160]}")
+                return []
+            except Exception as e:
+                logger.error(f"Keepa stock=1 fetch error: {e}")
+                time.sleep(10)
+
         return []
 
     def classify_bundle_policy(self, title: str, pack_qty: int) -> Tuple[str, str]:
@@ -563,8 +606,8 @@ class Jan11OpportunityBot:
         asins = list(seed_map.keys())
         evaluated = 0
 
-        for i in range(0, len(asins), 100):
-            batch = asins[i:i + 100]
+        for i in range(0, len(asins), KEEPA_BATCH_SIZE):
+            batch = asins[i:i + KEEPA_BATCH_SIZE]
             products = self.fetch_keepa_with_stock(batch)
             for p in products:
                 asin = p.get("asin", "")
@@ -572,13 +615,17 @@ class Jan11OpportunityBot:
                     res = self.evaluate_stock_snapshot(p, seed_map[asin])
                     if res:
                         evaluated += 1
-            time.sleep(2)
+            if i + KEEPA_BATCH_SIZE < len(asins):
+                time.sleep(INTER_BATCH_SLEEP_SEC)
 
         logger.info(f"Evaluated {evaluated} bundle/multipack listings with live FBA stock counts.")
         self.sync_to_google_sheet()
 
     def start(self):
-        logger.info("Jan 11 Opportunity Bot v1.0 Active — Monitoring pre-Jan 11, 2027 FBA stock depletion & OEM kit gaps.")
+        logger.info(
+            f"Jan 11 Opportunity Bot v1.1 Active — Staggering {STARTUP_DELAY_SEC}s before first Keepa stock=1 sweep..."
+        )
+        time.sleep(STARTUP_DELAY_SEC)
         while True:
             try:
                 self.run_cycle()
