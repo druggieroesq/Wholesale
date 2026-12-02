@@ -1,37 +1,19 @@
 #!/usr/bin/env python3
 """
-tools/reverse_amazon_finder.py (v20.13)
+tools/reverse_amazon_finder.py (v20.18)
 ---------------------------------------
-Reverse Amazon Hunter & Autonomous Sourcing Daemon:
-1. 22 Low-Return Commercial & Consumable Root Categories (< 5.0% FBA Return Rate):
-  - Beauty & Personal Care (3760911 — Marlo Beauty / Salon Multipacks)
-  - Grocery & Gourmet Food (16310101 — Frontier Co-op / Atlantic Spice Multipacks)
-  - Toys & Games (165793011 — EE Distribution / Collectibles)
-  - Health & Household (3760901 — Frontier Co-op / Personal Care)
-  - Office Products (1064954 — B2B Consumables & Multipacks)
-  - Pet Supplies (2619533011 — Grooming, Filters, Treats & Multipacks)
-  - Arts, Crafts & Sewing (2617941011 — Adhesives, Blades, Thread & Craft Packs)
-  - Patio, Lawn & Garden (2972638011 — Irrigation, Pool & Lawn Consumables)
-  - Musical Instruments (11091801 — Strings, Reeds, Drumsticks & Cables Multipacks)
-  - Sports & Outdoors (3375251 — Fishing, Golf, Grip Tape & Outdoor Consumables)
-  - Industrial & Scientific (16310091 — Zoro / Motion / BCI / Contour)
-  - Tools & Home Improvement (228013 — JB Tools / Zoro / BCI)
-  - Automotive & Commercial Fleet (15684181 — Motion / Zoro)
-  - Baby Products (165796011 — Wipes, Feeding & Safety Consumables)
-  - Home & Kitchen (1055398 — Water Filters, Vacuum Bags & Storage)
-  - Books (283155 — Technical Manuals, Workbooks & Activity Books)
-  - Video Games (468642 — Card Sleeves, Cases & Accessories)
-  - CDs & Vinyl (5174 — Sealed Physical Media & Box Sets)
-  - Movies & TV (2625373011 — Sealed Collector Editions & Box Sets)
-  - Software (229534 — Sealed Business & Utility Suites)
-  - Appliances (2619525011 — OEM Water Filters, Belts & Repair Parts)
-  - Gift Cards & Party Supplies (2238192011 — Tableware & Event Packs)
-2. Multipack Loophole + Two-Tier Profit Gates:
-  - Verified Multipack Loophole (Pack >= 2): >= $2.25/unit net profit, >= $180/mo pool, 0 (>=2 FBM) or 2-4 FBA
-  - Verified Single-Unit Catalog Match (Pack == 1): >= $3.00/unit net profit, >= $250/mo pool, 0 (>=3 FBM) or 2-4 FBA
-  - Caches qualifying unmapped Keepa discoveries into candidate_cache so push_full_backlog_to_sheet.py
-         can evaluate them against >= $5.00/unit & >= $500/mo pool gates.
-3. Recursive Catalog Indexer across all subfolders + 784-brand Unicode-normalized IP shield.
+Reverse Amazon Hunter & Autonomous Sourcing Daemon (20,000-Lead Scale + Brand Concentration Edition):
+1. 22 Low-Return Commercial & Consumable Root Categories (< 5.0% FBA Return Rate)
+2. Expanded 5-Slice Keepa Product Finder (BSR 500 to 115,000 | 0-4 FBA | 2-15 Total Sellers):
+   - Directly filters `current_COUNT_FBA_lte: 4` so Keepa stops wasting tokens on 1-FBA listings
+   - Unlocks deep-tail 0-FBA + 3-15 FBM wholesale listings up to BSR 115,000
+   - Scales backlog push ceiling to `--max-leads 20000` so Brand Opportunity Matrix aggregates full brand depth
+3. Multipack Loophole + Two-Tier Profit Gates:
+   - Verified Multipack Loophole (Pack >= 2): >= $2.25/unit net profit, >= $180/mo pool, 0 (>=2 FBM) or 2-4 FBA
+   - Verified Single-Unit Catalog Match (Pack == 1): >= $3.00/unit net profit, >= $250/mo pool, 0 (>=3 FBM) or 2-4 FBA
+   - Caches qualifying unmapped Keepa discoveries into candidate_cache so push_full_backlog_to_sheet.py
+     can evaluate them against >= $5.00/unit & >= $500/mo pool gates up to 20,000 leads.
+4. Recursive Catalog Indexer across all subfolders + 925-brand Unicode-normalized IP/PL shield + Media Gate awareness.
 """
 
 import os
@@ -97,6 +79,16 @@ STRICT_MIN_WHOLESALE_COST = 0.50
 STRICT_MAX_WHOLESALE_COST = 85.00
 MIN_REVIEW_RATING = 3.8
 MAX_SEARCH_PAGE_DEPTH = 100
+MAX_SHEET_BACKLOG_LEADS = 20000
+
+MEDIA_CATEGORY_GATED_BRANDS = {
+    "WARNER HOME VIDEO",
+    "WARNER BROS",
+    "WARNER BROS.",
+    "SONY MUSIC",
+    "PARAMOUNT",
+    "PARAMOUNT PICTURES",
+}
 
 ACCESSORY_TOKENS = {
     'bracket', 'screw', 'screws', 'bolt', 'bolts', 'gasket', 'seal',
@@ -136,9 +128,9 @@ SECTOR_DEFINITIONS: Dict[int, Dict[str, Any]] = {
     2972638011: {"name": "Patio, Lawn & Garden (Irrigation, Pool & Parts)", "is_root": True, "ref_fee": 0.15},
     11091801: {"name": "Musical Instruments (Strings, Reeds & Multipacks)", "is_root": True, "ref_fee": 0.15},
     3375251: {"name": "Sports & Outdoors (Tackle, Golf & Grip Consumables)", "is_root": True, "ref_fee": 0.15},
-    16310091: {"name": "Industrial & Scientific (Zoro / Motion / BCI)", "is_root": True, "ref_fee": 0.12},
-    228013: {"name": "Tools & Home Improvement (JB Tools / Zoro / BCI)", "is_root": True, "ref_fee": 0.15},
-    15684181: {"name": "Automotive & Commercial Fleet (Motion / Zoro)", "is_root": True, "ref_fee": 0.12},
+    16310091: {"name": "Industrial & Scientific (Zoro / Motion / BCI / MSC)", "is_root": True, "ref_fee": 0.12},
+    228013: {"name": "Tools & Home Improvement (JB Tools / Zoro / BCI / MSC)", "is_root": True, "ref_fee": 0.15},
+    15684181: {"name": "Automotive & Commercial Fleet (Motion / Zoro / Midland)", "is_root": True, "ref_fee": 0.12},
     165796011: {"name": "Baby Products (Wipes, Feeding & Safety Consumables)", "is_root": True, "ref_fee": 0.15},
     1055398: {"name": "Home & Kitchen (Water Filters, Vacuum Bags & Storage)", "is_root": True, "ref_fee": 0.15},
     283155: {"name": "Books (Technical Manuals, Workbooks & Activity Books)", "is_root": True, "ref_fee": 0.15},
@@ -150,16 +142,18 @@ SECTOR_DEFINITIONS: Dict[int, Dict[str, Any]] = {
     2238192011: {"name": "Gift Cards & Party Supplies (Tableware & Event Packs)", "is_root": True, "ref_fee": 0.15},
 }
 
-# Dedicated Multipack Loophole slices (title="pack", $13.50-$48) + Core Wholesale slices
+# Expanded 5-Slice Keepa Product Finder (BSR 500 to 115,000 | 0-4 FBA | 2-15 Total Sellers)
 SEARCH_SLICES = [
-    # Slice 0: Multipack Loophole Hunter (2+ Packs in Beauty, Spices, Office, Pet, Music, Health, Toys)
-    {"price_min": 13.5, "price_max": 48, "bsr_min": 500, "bsr_max": 45000, "min_sellers": 2, "max_sellers": 5, "title_kw": "pack", "sort": "salesRankDrops30", "asc": False},
-    # Slice 1: Fast-Moving Commercial & Consumable ($15-$65)
-    {"price_min": 15, "price_max": 65, "bsr_min": 500, "bsr_max": 20000, "min_sellers": 2, "max_sellers": 5, "title_kw": "", "sort": "salesRankDrops30", "asc": False},
-    # Slice 2: Mid-Velocity Niche Wholesale ($18-$85)
-    {"price_min": 18, "price_max": 85, "bsr_min": 20001, "bsr_max": 50000, "min_sellers": 2, "max_sellers": 5, "title_kw": "", "sort": "salesRankDrops30", "asc": False},
-    # Slice 3: High-Ticket MRO & Commercial Equipment ($55-$160)
-    {"price_min": 55, "price_max": 160, "bsr_min": 1000, "bsr_max": 45000, "min_sellers": 2, "max_sellers": 5, "title_kw": "", "sort": "salesRankDrops90", "asc": False},
+    # Slice 0: Multipack Loophole Hunter (2+ Packs, 0-4 FBA, up to 15 total sellers)
+    {"price_min": 13.5, "price_max": 55, "bsr_min": 500, "bsr_max": 65000, "min_sellers": 2, "max_sellers": 15, "max_fba": 4, "title_kw": "pack", "sort": "salesRankDrops30", "asc": False},
+    # Slice 1: Fast-Moving Commercial & Consumable ($15-$65, BSR 500-25k)
+    {"price_min": 15, "price_max": 65, "bsr_min": 500, "bsr_max": 25000, "min_sellers": 2, "max_sellers": 15, "max_fba": 4, "title_kw": "", "sort": "salesRankDrops30", "asc": False},
+    # Slice 2: Mid-Velocity Niche Wholesale ($18-$85, BSR 25k-60k)
+    {"price_min": 18, "price_max": 85, "bsr_min": 25001, "bsr_max": 60000, "min_sellers": 2, "max_sellers": 15, "max_fba": 4, "title_kw": "", "sort": "salesRankDrops30", "asc": False},
+    # Slice 3: Deep-Tail 0-FBA Wholesale ($16-$95, BSR 60k-115k — High FBM / Low FBA)
+    {"price_min": 16, "price_max": 95, "bsr_min": 60001, "bsr_max": 115000, "min_sellers": 3, "max_sellers": 15, "max_fba": 4, "title_kw": "", "sort": "salesRankDrops90", "asc": False},
+    # Slice 4: High-Ticket MRO & Commercial Equipment ($55-$180)
+    {"price_min": 55, "price_max": 180, "bsr_min": 1000, "bsr_max": 55000, "min_sellers": 2, "max_sellers": 12, "max_fba": 4, "title_kw": "", "sort": "salesRankDrops90", "asc": False},
 ]
 
 
@@ -201,6 +195,16 @@ def normalize_barcode(code: str) -> str:
 
 def detect_vendor_from_path(filepath: Path) -> str:
     fn = str(filepath).lower()
+    if "msc" in fn:
+        return "MSC Direct"
+    if "midland" in fn:
+        return "Midland Metal"
+    if "ferguson" in fn:
+        return "Ferguson"
+    if "fastenal" in fn:
+        return "Fastenal"
+    if "imperial" in fn:
+        return "Imperial Dade"
     if "atlantic" in fn:
         return "Atlantic Spice"
     if "frontier" in fn:
@@ -475,7 +479,7 @@ class IndustrialCatalogEngine:
         self.catalog_brand_mpns: Dict[str, Dict[str, Any]] = {}
 
     def build_index(self):
-        logger.info("Recursively indexing all distributor catalogs (MRO, Beauty, Frontier Co-op, Atlantic Spice, EE Distribution, Pet, Office)...")
+        logger.info("Recursively indexing all distributor catalogs (MSC Direct, Midland Metal, Ferguson, Fastenal, MRO, Beauty, Frontier Co-op, Atlantic Spice, EE Dist, PetEdge)...")
         self.catalog_barcodes.clear()
         self.catalog_brand_mpns.clear()
 
@@ -580,10 +584,10 @@ class ReverseAmazonHunter:
         if PRIMARY_IP_FILE.exists():
             try:
                 raw = json.loads(PRIMARY_IP_FILE.read_text(encoding="utf-8"))
-                brand_list = raw if isinstance(raw, list) else raw.get("brands", [])
-                self.blocked_brands = {norm_unicode_upper(b) for b in brand_list if b}
+                brand_list = raw if isinstance(raw, list) else raw.get("blocked_brands", raw.get("brands", []))
+                self.blocked_brands = {norm_unicode_upper(b) for b in brand_list if b} - MEDIA_CATEGORY_GATED_BRANDS
                 self.blocked_multi_word = [b for b in sorted(self.blocked_brands) if len(b) >= 5]
-                logger.info(f"Loaded {len(self.blocked_brands)} restricted brands into hunter pre-filter.")
+                logger.info(f"Loaded {len(self.blocked_brands)} restricted brands into hunter pre-filter (925-Brand Shield).")
             except Exception as e:
                 logger.error(f"Failed loading IP blocklist: {e}")
 
@@ -591,6 +595,8 @@ class ReverseAmazonHunter:
         b = norm_unicode_upper(brand)
         if not b or len(b) < 3:
             return True
+        if b in MEDIA_CATEGORY_GATED_BRANDS:
+            return False
         if b in self.blocked_brands:
             return True
         normalized = re.sub(r"\s+", " ", re.sub(r"[^A-Z0-9\s&'-]", " ", b)).strip()
@@ -608,7 +614,7 @@ class ReverseAmazonHunter:
         is_hazmat = bool(product.get("isHazMat", False) or product.get("dangerousGoods", False))
 
         if not brand or self.is_brand_blocked(brand):
-            self.db.cache_candidate(asin, {"title": title, "brand": brand}, "BLOCKED_IP_BRAND", f"Brand '{brand}' on 784-Brand Blocklist")
+            self.db.cache_candidate(asin, {"title": title, "brand": brand}, "BLOCKED_IP_BRAND", f"Brand '{brand}' on {len(self.blocked_brands)}-Brand Blocklist")
             return None
 
         if DATED_RE.search(title):
@@ -764,7 +770,14 @@ class ReverseAmazonHunter:
             return None
 
         self.db.cache_candidate(asin, base_meta, "APPROVED", "Verified wholesale match")
-        confidence_tier = "[VERIFIED MULTIPACK LOOPHOLE]" if is_multipack_loophole else ("[0-FBA PRIME STEAL]" if competitive_fba == 0 else "[VERIFIED WHOLESALE]")
+        is_media_gated = norm_unicode_upper(brand) in MEDIA_CATEGORY_GATED_BRANDS
+        confidence_tier = (
+            "[MEDIA CATEGORY GATE — MUSIC/DVD]" if is_media_gated else (
+                "[VERIFIED MULTIPACK LOOPHOLE]" if is_multipack_loophole else (
+                    "[0-FBA PRIME STEAL]" if competitive_fba == 0 else "[VERIFIED WHOLESALE]"
+                )
+            )
+        )
         suggested_order = max(12, int(effective_share_velocity * 0.5))
 
         return {
@@ -882,7 +895,7 @@ class ReverseAmazonHunter:
         return []
 
     def run_sweep(self):
-        logger.info("Executing balanced sweep across 22 low-return categories (Beauty, Grocery/Spices, Office, Pet, Crafts, Garden, Music, Sports, Toys, Baby, Home, Books, Media, Appliances & MRO)...")
+        logger.info("Executing 5-slice expanded sweep across 22 low-return categories (BSR 500–115k | 0–4 FBA | up to 20k backlog sync)...")
         if not KEEPA_API_KEY:
             logger.warning("No KEEPA_API_KEY configured.")
             return
@@ -902,6 +915,7 @@ class ReverseAmazonHunter:
                     selection: Dict[str, Any] = {
                         "current_COUNT_NEW_gte": slice_cfg["min_sellers"],
                         "current_COUNT_NEW_lte": slice_cfg["max_sellers"],
+                        "current_COUNT_FBA_lte": slice_cfg.get("max_fba", 4),
                         "buyBoxIsAmazon": False,
                         "current_BUY_BOX_SHIPPING_gte": int(slice_cfg["price_min"] * 100),
                         "current_BUY_BOX_SHIPPING_lte": int(slice_cfg["price_max"] * 100),
@@ -943,16 +957,16 @@ class ReverseAmazonHunter:
                     except Exception as e:
                         logger.debug(f"Slice query error: {e}")
 
-        # Stream newly discovered Tier-1 & Tier-2 leads to Google Sheets after each 22-category sweep
+        # Stream up to 20,000 Tier-1 & Tier-2 leads to Google Sheets after each 22-category sweep
         backlog_script = ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"
         if backlog_script.exists():
             try:
-                subprocess.Popen([sys.executable, "-u", str(backlog_script), "--batch-size", "100", "--max-leads", "2000"])
+                subprocess.Popen([sys.executable, "-u", str(backlog_script), "--batch-size", "100", "--max-leads", str(MAX_SHEET_BACKLOG_LEADS)])
             except Exception as exc:
                 logger.debug(f"Post-sweep backlog sync notice: {exc}")
 
     def start(self):
-        logger.info("Hunter Engine v20.13 Active — 22 Low-Return Root Categories + Multipack Loophole + 784-Brand Shield.")
+        logger.info("Hunter Engine v20.18 Active — 22 Low-Return Root Categories + 5 BSR/FBA Slices + Multipack Loophole + 925-Brand Shield + 20k Backlog Sync.")
         while True:
             try:
                 self.run_sweep()
