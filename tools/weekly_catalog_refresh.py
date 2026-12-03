@@ -1,150 +1,191 @@
 #!/usr/bin/env python3
 """
-tools/weekly_catalog_refresh.py
--------------------------------
-Auto-discovering weekly catalog refresh scheduler:
-1. Automatically discovers and runs all `tools/scrape_*.py` and `tools/ingest_*_catalog.py`
-   scripts in `tools/` once every 7 days (new scrapers are picked up automatically).
-2. Runs post-scrape normalization, cross-catalog matching (`auto_cross_catalog_matcher_daemon.py --once`),
-   and 20,000-lead backlog sync (`push_full_backlog_to_sheet.py`).
-3. Enforces single-thread BLAS env vars (`OPENBLAS_NUM_THREADS=1`, `OMP_NUM_THREADS=1`) on every child
-   process to prevent Railway cgroup thread exhaustion.
+Weekly Catalog Refresh Scheduler & Overnight Automation Bootstrapper.
+Runs alongside master_orchestrator.py via:
+  python3 -u tools/weekly_catalog_refresh.py & python -u master_orchestrator.py
 """
-
-import os
-import sys
-import time
-import fcntl
+import json
 import logging
 import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
-from typing import List
-
-ROOT_DIR = Path(__file__).resolve().parent.parent
-TOOLS_DIR = ROOT_DIR / "tools"
-DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data"))
-if not DATA_DIR.exists():
-    DATA_DIR = ROOT_DIR / "data"
-
-STATE_FILE = DATA_DIR / "last_weekly_catalog_sync.txt"
-LOCK_FILE_PATH = "/tmp/weekly_catalog_refresh.lock"
-WEEK_SECONDS = 7 * 86400
-CHECK_INTERVAL_SECONDS = 3600  # Check every hour if 7 days have elapsed
-
-# Exclude helper/template scripts that should never be invoked as standalone scrapers
-EXCLUDED_SCRIPTS = {
-    "__init__.py",
-    "weekly_catalog_refresh.py",
-    "reverse_amazon_finder.py",
-    "jan11_opportunity_bot.py",
-}
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] WeeklyCatalogRefresh: %(message)s"
+    format="%(asctime)s [%(levelname)s] WeeklyCatalogRefresh: %(message)s",
 )
 logger = logging.getLogger("WeeklyCatalogRefresh")
 
-
-def acquire_singleton_lock():
-    try:
-        lock_file = open(LOCK_FILE_PATH, "w")
-        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return lock_file
-    except (IOError, BlockingIOError):
-        logger.warning("Another weekly_catalog_refresh.py instance is already running. Exiting.")
-        sys.exit(0)
+DATA_DIR = Path("/app/data")
+TOOLS_DIR = Path("/app/tools")
+REPORTS_DIR = DATA_DIR / "reports"
+INCOMING_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "incoming"
+INDEXED_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "indexed"
+STATE_FILE = DATA_DIR / "weekly_catalog_refresh_state.json"
+WEEKLY_INTERVAL_SECONDS = 7 * 24 * 3600
 
 
-def get_last_run_ts() -> float:
-    if not STATE_FILE.exists():
-        return 0.0
-    try:
-        return float(STATE_FILE.read_text(encoding="utf-8").strip())
-    except Exception:
-        return 0.0
+def sync_ip_blocklist() -> int:
+    """Superset-merge repo and persistent volume IP blocklists (954+ brands)."""
+    brands: set[str] = set()
+    for path in (
+        Path("data/ip_blocklist.json"),
+        DATA_DIR / "ip_blocklist.json",
+        DATA_DIR / "ip_blacklist.json",
+    ):
+        if path.exists():
+            try:
+                items = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(items, list):
+                    brands.update(str(b).upper().strip() for b in items if str(b).strip())
+            except Exception as exc:
+                logger.warning("Could not read %s: %s", path, exc)
+
+    if brands:
+        merged = sorted(brands)
+        (DATA_DIR / "ip_blocklist.json").write_text(json.dumps(merged, indent=2), encoding="utf-8")
+        (DATA_DIR / "ip_blacklist.json").write_text(json.dumps(merged, indent=2), encoding="utf-8")
+        logger.info("IP blocklist synchronized: %d brands", len(merged))
+        return len(merged)
+    return 0
 
 
-def set_last_run_ts(ts: float) -> None:
-    STATE_FILE.write_text(str(int(ts)), encoding="utf-8")
+def sync_incoming_catalogs() -> int:
+    """Copy updated wholesale CSVs from incoming/ into indexed/."""
+    copied = 0
+    for csv_file in INCOMING_DIR.glob("*.csv"):
+        target = INDEXED_DIR / csv_file.name
+        if not target.exists() or csv_file.stat().st_mtime > target.stat().st_mtime:
+            target.write_bytes(csv_file.read_bytes())
+            copied += 1
+    if copied:
+        logger.info("Synced %d updated catalog CSVs into indexed/", copied)
+    return copied
 
 
-def discover_scraper_commands() -> List[List[str]]:
-    """Dynamically finds all scrape_*.py and ingest_*_catalog.py scripts in tools/."""
-    discovered: List[Path] = []
-    for pattern in ("scrape_*.py", "ingest_*_catalog.py", "ingest_*_catalogs.py"):
-        for path in sorted(TOOLS_DIR.glob(pattern)):
-            if path.name not in EXCLUDED_SCRIPTS and path not in discovered:
-                discovered.append(path)
+def apply_defensive_guards() -> None:
+    """Ensure typing.Optional and unlocked_at schema guards exist before launching daemons."""
+    matcher = TOOLS_DIR / "auto_cross_catalog_matcher_daemon.py"
+    if matcher.exists():
+        txt = matcher.read_text(encoding="utf-8")
+        if "Optional" not in txt:
+            matcher.write_text("from typing import Optional\n" + txt, encoding="utf-8")
 
-    commands: List[List[str]] = []
-    for script in discovered:
-        cmd = [str(script)]
-        # Pass --max-items 500 to product-page crawlers that support bounded item limits
+    restrictions = TOOLS_DIR / "sp_api_restrictions_daemon.py"
+    if restrictions.exists():
+        txt = restrictions.read_text(encoding="utf-8")
+        old = 'prev["unlocked_at"] if prev else 0'
+        new = '(prev["unlocked_at"] if (prev and "unlocked_at" in prev.keys() and prev["unlocked_at"]) else 0)'
+        if old in txt:
+            restrictions.write_text(txt.replace(old, new), encoding="utf-8")
+
+
+def start_background_daemons() -> None:
+    """Launch cross-catalog matcher, SP-API restrictions, and Google Sheets sync loops."""
+    for d in (REPORTS_DIR, INCOMING_DIR, INDEXED_DIR):
+        d.mkdir(parents=True, exist_ok=True)
+
+    sync_ip_blocklist()
+    sync_incoming_catalogs()
+    apply_defensive_guards()
+
+    matcher = TOOLS_DIR / "auto_cross_catalog_matcher_daemon.py"
+    if matcher.exists():
+        log_f = open(REPORTS_DIR / "cross_catalog_daemon.log", "a", encoding="utf-8")
+        subprocess.Popen(
+            [sys.executable, "-u", str(matcher), "--interval", "1800"],
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+        )
+        logger.info("Started auto_cross_catalog_matcher_daemon.py (--interval 1800)")
+
+    restrictions = TOOLS_DIR / "sp_api_restrictions_daemon.py"
+    if restrictions.exists():
+        log_f = open(REPORTS_DIR / "sp_api_restrictions.log", "a", encoding="utf-8")
+        subprocess.Popen(
+            [sys.executable, "-u", str(restrictions), "--loop", "--max-brands", "100"],
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+        )
+        logger.info("Started sp_api_restrictions_daemon.py (--loop --max-brands 100)")
+
+    def _sheet_sync_worker() -> None:
+        cycle = 0
+        while True:
+            time.sleep(1800)
+            cycle += 1
+            sync_ip_blocklist()
+            with open(REPORTS_DIR / "sheet_sync.log", "a", encoding="utf-8") as sync_log:
+                verified_script = TOOLS_DIR / "sync_verified_hits_to_sheets.py"
+                if verified_script.exists():
+                    subprocess.run(
+                        [sys.executable, "-u", str(verified_script)],
+                        stdout=sync_log,
+                        stderr=subprocess.STDOUT,
+                    )
+                if cycle % 4 == 0:
+                    backlog_script = TOOLS_DIR / "push_full_backlog_to_sheet.py"
+                    if backlog_script.exists():
+                        subprocess.run(
+                            [sys.executable, "-u", str(backlog_script)],
+                            stdout=sync_log,
+                            stderr=subprocess.STDOUT,
+                        )
+
+    threading.Thread(target=_sheet_sync_worker, daemon=True).start()
+    logger.info("Started background Google Sheets sync worker (30m verified / 2h backlog)")
+
+
+def run_weekly_catalog_scripts() -> None:
+    """Auto-discover and run scrape_*.py and ingest_*_catalog.py scripts every 7 days."""
+    scripts = sorted(
+        list(TOOLS_DIR.glob("scrape_*.py")) + list(TOOLS_DIR.glob("ingest_*_catalog.py"))
+    )
+    if not scripts:
+        logger.info("No scrape_*.py or ingest_*_catalog.py scripts found for weekly refresh.")
+        return
+
+    for script in scripts:
+        logger.info("Running weekly catalog script: %s", script.name)
         try:
-            source_text = script.read_text(encoding="utf-8", errors="ignore")
-            if "--max-items" in source_text:
-                cmd.extend(["--max-items", "500"])
-        except Exception:
-            pass
-        commands.append(cmd)
-
-    return commands
-
-
-def build_weekly_pipeline() -> List[List[str]]:
-    pipeline = discover_scraper_commands()
-
-    # Post-scrape normalization, Drive catalog sync, cross-catalog matcher, and 20k sheet push
-    post_steps = [
-        ["tools/catalog_normalizer.py"],
-        ["tools/sync_distributor_catalogs.py"],
-        ["tools/sync_drive_manufacturer_catalogs.py"],
-        ["tools/auto_cross_catalog_matcher_daemon.py", "--once"],
-        ["tools/push_full_backlog_to_sheet.py", "--batch-size", "100", "--max-leads", "20000"],
-    ]
-    for step in post_steps:
-        step_path = ROOT_DIR / step[0]
-        if step_path.exists():
-            pipeline.append([str(step_path)] + step[1:])
-
-    return pipeline
-
-
-def run_weekly_pipeline() -> None:
-    pipeline = build_weekly_pipeline()
-    logger.info(f"Starting weekly catalog pipeline ({len(pipeline)} steps discovered)...")
-
-    env = os.environ.copy()
-    env["OPENBLAS_NUM_THREADS"] = "1"
-    env["OMP_NUM_THREADS"] = "1"
-    env["MKL_NUM_THREADS"] = "1"
-
-    for cmd_args in pipeline:
-        script_name = Path(cmd_args[0]).name
-        full_cmd = [sys.executable, "-u"] + cmd_args
-        logger.info(f"Executing: {script_name} {' '.join(cmd_args[1:])}".strip())
-        try:
-            res = subprocess.run(full_cmd, cwd=str(ROOT_DIR), env=env, timeout=3600)
-            logger.info(f"Completed {script_name} (exit={res.returncode})")
-        except subprocess.TimeoutExpired:
-            logger.warning(f"Timed out after 1h: {script_name}")
+            subprocess.run(
+                [sys.executable, "-u", str(script)],
+                check=False,
+                timeout=3600,
+            )
         except Exception as exc:
-            logger.error(f"Error running {script_name}: {exc}")
+            logger.error("Weekly script %s failed: %s", script.name, exc)
 
-    set_last_run_ts(time.time())
-    logger.info("Weekly catalog refresh complete. Next run scheduled in 7 days.")
+    sync_incoming_catalogs()
+
+
+def should_run_weekly() -> bool:
+    if not STATE_FILE.exists():
+        return True
+    try:
+        state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        last_run = float(state.get("last_run_ts", 0))
+        return (time.time() - last_run) >= WEEKLY_INTERVAL_SECONDS
+    except Exception:
+        return True
 
 
 def main() -> None:
-    _lock = acquire_singleton_lock()
-    logger.info("Weekly Catalog Refresh Scheduler active (auto-discovers scrape_*.py & ingest_*_catalog.py every 7 days).")
+    logger.info(
+        "Weekly Catalog Refresh Scheduler active (auto-discovers scrape_*.py & ingest_*_catalog.py every 7 days)."
+    )
+    start_background_daemons()
+
     while True:
-        now = time.time()
-        last_run = get_last_run_ts()
-        if (now - last_run) >= WEEK_SECONDS:
-            run_weekly_pipeline()
-        time.sleep(CHECK_INTERVAL_SECONDS)
+        if should_run_weekly():
+            run_weekly_catalog_scripts()
+            STATE_FILE.write_text(
+                json.dumps({"last_run_ts": time.time()}, indent=2),
+                encoding="utf-8",
+            )
+        time.sleep(3600)
 
 
 if __name__ == "__main__":
