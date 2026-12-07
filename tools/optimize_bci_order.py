@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """
-True-Economics AI Wholesale Portfolio & Ungating Optimizer for BCI.
+True-Economics AI Wholesale Portfolio & Ungating Optimizer for BCI (30-Day Stock Max).
 - Joins candidate_cache (amazon_pack_qty, referral_pct, fba_fee, is_hazmat, gating_status, monthly_sold).
+- Enforces a strict 30-day stock ceiling based on realistic Buy Box share (flooring fractional units).
+- For gated items needing 10 units to ungate, only bumps to 10 units if monthly share >= 6.7 (sells within 45 days).
 - Eliminates fake multi-pack ROI illusions (multiplies single-unit cost by amazon_pack_qty + prep).
-- Balances true ROI/velocity with 1-SKU-per-brand ungating breadth (10-unit non-consumable floor).
+- Balances true ROI/velocity with 1-SKU-per-brand ungating breadth.
 """
 import argparse
 import csv
@@ -84,7 +86,13 @@ def optimize_order(budget: float, max_sku_share: float, target_days: int, max_pe
     max_spend_per_sku = budget * max_sku_share
 
     candidates = []
-    skipped = {"not_eligible": 0, "hazmat": 0, "pack_or_margin": 0, "high_unit_consumable": 0}
+    skipped = {
+        "not_eligible": 0,
+        "hazmat": 0,
+        "pack_or_margin": 0,
+        "high_unit_consumable": 0,
+        "too_slow_for_10u_ungate": 0,
+    }
 
     with open(HITS_CSV, newline="", encoding="utf-8-sig") as f:
         for r in csv.DictReader(f):
@@ -146,9 +154,17 @@ def optimize_order(budget: float, max_sku_share: float, target_days: int, max_pe
             bci_item = meta.get("bci_item_no") or matched_key
             upc = meta.get("upc") or matched_key
 
-            desired_amz_units = max(4, math.ceil(my_monthly_share * (target_days / 30.0)))
+            # Strict 30-day stock ceiling based on realistic Buy Box share
+            max_target_units = max(2, math.floor(my_monthly_share * (target_days / 30.0)))
+            desired_amz_units = max_target_units
+
             if is_gated and desired_amz_units < 10:
-                desired_amz_units = 10
+                # Only bump to 10 units for ungating if 10 units still sells within 45 days
+                if my_monthly_share >= 6.7:
+                    desired_amz_units = 10
+                else:
+                    skipped["too_slow_for_10u_ungate"] += 1
+                    continue
 
             raw_bci_units = desired_amz_units * amz_pack_qty
             bci_order_qty = math.ceil(raw_bci_units / bci_case_pack) * bci_case_pack
@@ -157,7 +173,7 @@ def optimize_order(budget: float, max_sku_share: float, target_days: int, max_pe
             line_cost = round(final_amz_units * true_amz_unit_cost, 2)
             if line_cost > max_spend_per_sku:
                 max_amz_units = int(max_spend_per_sku // true_amz_unit_cost)
-                if max_amz_units < 4 or (is_gated and max_amz_units < 10):
+                if max_amz_units < 2 or (is_gated and max_amz_units < 10):
                     continue
                 bci_order_qty = math.ceil((max_amz_units * amz_pack_qty) / bci_case_pack) * bci_case_pack
                 final_amz_units = bci_order_qty // amz_pack_qty
@@ -220,11 +236,11 @@ def optimize_order(budget: float, max_sku_share: float, target_days: int, max_pe
 
     total_profit = sum(x["Expected_Total_Profit"] for x in selected)
     ungate_count = sum(1 for x in selected if x["Gate_Status"] != "ALLOWED")
-    print(f"\n=== TRUE-ECONOMICS BCI PURCHASE ORDER (${budget:,.2f} Budget) ===")
+    print(f"\n=== TRUE-ECONOMICS BCI PURCHASE ORDER (${budget:,.2f} Budget | {target_days}d Stock Max) ===")
     print(
         f"SKUs Selected: {len(selected)} across {len(seen_brands)} distinct brands "
         f"(Filtered: {skipped['pack_or_margin']} pack/margin, {skipped['high_unit_consumable']} 400u-pet-consumables, "
-        f"{skipped['not_eligible']} NOT_ELIGIBLE, {skipped['hazmat']} hazmat)"
+        f"{skipped['too_slow_for_10u_ungate']} slow-10u-ungate, {skipped['not_eligible']} NOT_ELIGIBLE, {skipped['hazmat']} hazmat)"
     )
     print(f"Total PO Spend: ${spent:,.2f} (${budget - spent:,.2f} buffer)")
     print(f"Expected Net Profit: ${total_profit:,.2f} ({(total_profit / max(1, spent)) * 100:.1f}% true blended ROI)")
@@ -233,16 +249,17 @@ def optimize_order(budget: float, max_sku_share: float, target_days: int, max_pe
     for idx, s in enumerate(selected, 1):
         print(
             f"{idx:2d}. {s['ASIN']} | {s['Brand'][:16]:<16} | Pack:{s['AMZ_Pack_Qty']} | "
-            f"BCI_Qty:{s['BCI_Units_To_Order']:3d} | Cost:${s['Line_Total_Cost']:6.2f} | "
+            f"AMZ_Qty:{s['AMZ_Sellable_Units']:2d} (BCI:{s['BCI_Units_To_Order']:3d}) | "
+            f"Days:{s['Est_Days_To_Sell']:4.1f}d | Cost:${s['Line_Total_Cost']:6.2f} | "
             f"Profit:${s['Expected_Total_Profit']:6.2f} ({s['True_ROI_Pct']}%) | {s['Gate_Status']}"
         )
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("--budget", type=float, default=5000.0, help="Total dollar budget for this BCI PO")
-    p.add_argument("--max-sku-share", type=float, default=0.30, help="Max fraction of budget per SKU (default 30%)")
-    p.add_argument("--days", type=int, default=60, help="Target days of supply per SKU (default 60)")
+    p.add_argument("--budget", type=float, default=2000.0, help="Total dollar budget for this BCI PO (default 2000)")
+    p.add_argument("--max-sku-share", type=float, default=0.15, help="Max fraction of budget per SKU (default 15%)")
+    p.add_argument("--days", type=int, default=30, help="Max days of supply per SKU (default 30)")
     p.add_argument("--max-per-brand", type=int, default=1, help="Max SKUs per brand to maximize ungating breadth (default 1)")
     args = p.parse_args()
     optimize_order(args.budget, args.max_sku_share, args.days, args.max_per_brand)
