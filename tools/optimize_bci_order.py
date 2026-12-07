@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
-Step 1: AI Budget-Constrained Wholesale Portfolio & Ungating Optimizer for BCI.
-- Auto-drops SP-API NOT_ELIGIBLE ASINs.
-- Flags APPROVAL_REQUIRED items, enforces 10-unit ungating floor, and embeds direct approval links.
-- Spreads capital across distinct brands & SKUs using a single-SKU risk cap.
+True-Economics AI Wholesale Portfolio & Ungating Optimizer for BCI.
+- Joins candidate_cache (amazon_pack_qty, referral_pct, fba_fee, is_hazmat, gating_status, monthly_sold).
+- Eliminates fake multi-pack ROI illusions (multiplies single-unit cost by amazon_pack_qty + prep).
+- Balances true ROI/velocity with 1-SKU-per-brand ungating breadth (10-unit non-consumable floor).
 """
 import argparse
 import csv
 import math
+import re
 import sqlite3
 from pathlib import Path
 
@@ -17,43 +18,29 @@ BCI_INDEX = DATA_DIR / "catalogs" / "wholesale_catalogs" / "indexed" / "bci_norm
 DB_PATH = DATA_DIR / "hunter_engine.db"
 OUT_CSV = DATA_DIR / "reports" / "bci_purchase_order.csv"
 
+HIGH_THRESHOLD_PET_CONSUMABLE_RE = re.compile(
+    r"\b(food|treat|treats|kibble|chew|chews|supplement|vitamin|ear\s*wipe|grooming\s*wipe|shampoo|conditioner|water\s*additive|dental|probiotic|churu|puree)\b",
+    re.IGNORECASE,
+)
 
-def load_asin_restrictions() -> dict[str, dict]:
-    """Return map of ASIN -> {'status': 'ALLOWED'|'APPROVAL_REQUIRED'|'NOT_ELIGIBLE', 'url': str}."""
-    statuses: dict[str, dict] = {}
+
+def load_candidate_cache() -> dict[str, dict]:
+    cache: dict[str, dict] = {}
     if not DB_PATH.exists():
-        return statuses
-    try:
-        conn = sqlite3.connect(str(DB_PATH))
-        cur = conn.cursor()
-        tables = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'")]
-        for t in tables:
-            cols = [r[1].lower() for r in cur.execute(f"PRAGMA table_info({t})")]
-            if "asin" in cols and ("status" in cols or "restriction_status" in cols or "restricted" in cols):
-                for row in cur.execute(f"SELECT * FROM {t}").fetchall():
-                    rec = dict(zip(cols, row))
-                    asin = str(rec.get("asin") or "").upper().strip()
-                    raw = str(rec.get("restriction_status") or rec.get("status") or rec.get("restricted") or "").upper()
-                    link = str(rec.get("approval_url") or rec.get("link") or rec.get("url") or "").strip()
-                    if not asin:
-                        continue
-                    if "NOT_ELIGIBLE" in raw or "BLOCKED" in raw:
-                        statuses[asin] = {"status": "NOT_ELIGIBLE", "url": ""}
-                    elif "APPROVAL" in raw or raw in {"1", "TRUE", "GATED", "RESTRICTED"}:
-                        statuses[asin] = {
-                            "status": "APPROVAL_REQUIRED",
-                            "url": link or f"https://sellercentral.amazon.com/hz/approvalrequest/restrictions/approve?asin={asin}",
-                        }
-                    elif "ALLOWED" in raw or raw in {"0", "FALSE", "OPEN", "UNGATED"}:
-                        statuses[asin] = {"status": "ALLOWED", "url": ""}
-        conn.close()
-    except Exception:
-        pass
-    return statuses
+        return cache
+    conn = sqlite3.connect(str(DB_PATH))
+    cur = conn.cursor()
+    cols = [r[1] for r in cur.execute("PRAGMA table_info(candidate_cache)")]
+    for row in cur.execute("SELECT * FROM candidate_cache"):
+        rec = dict(zip(cols, row))
+        asin = str(rec.get("asin") or "").upper().strip()
+        if asin:
+            cache[asin] = rec
+    conn.close()
+    return cache
 
 
 def load_bci_catalog_meta() -> dict[str, dict]:
-    """Map BCI SKU / UPC -> vendor item number, case pack, and category."""
     meta: dict[str, dict] = {}
     if not BCI_INDEX.exists():
         return meta
@@ -63,8 +50,7 @@ def load_bci_catalog_meta() -> dict[str, dict]:
             entry = {
                 "bci_item_no": (r.get("sku") or r.get("item_no") or r.get("vendor_sku") or "").strip(),
                 "upc": (r.get("upc") or r.get("barcode") or "").strip(),
-                "pack_qty": pack,
-                "category": (r.get("category") or "").strip(),
+                "bci_case_pack": pack,
             }
             for k in (entry["bci_item_no"], entry["upc"]):
                 if k:
@@ -72,84 +58,124 @@ def load_bci_catalog_meta() -> dict[str, dict]:
     return meta
 
 
-def optimize_order(budget: float, max_sku_share: float, target_days: int) -> None:
+def infer_amazon_pack_qty(db_rec: dict, title: str) -> int:
+    db_pack = int(float(db_rec.get("amazon_pack_qty") or 1))
+    if db_pack > 1:
+        return db_pack
+    m = re.search(
+        r"(?:\bpack\s*of\s*|\bset\s*of\s*|\(|\[|\b)(\d{1,2})\s*(?:-?\s*pack|\s*-?\s*count|\s*ct\b)",
+        title,
+        re.I,
+    )
+    if m:
+        val = int(m.group(1))
+        if 2 <= val <= 36:
+            return val
+    return 1
+
+
+def optimize_order(budget: float, max_sku_share: float, target_days: int, max_per_brand: int) -> None:
     if not HITS_CSV.exists():
         print(f"ERROR: Missing {HITS_CSV}")
         return
 
-    restrictions = load_asin_restrictions()
+    cache = load_candidate_cache()
     bci_meta = load_bci_catalog_meta()
     max_spend_per_sku = budget * max_sku_share
 
     candidates = []
-    skipped_not_eligible = 0
+    skipped = {"not_eligible": 0, "hazmat": 0, "pack_or_margin": 0, "high_unit_consumable": 0}
 
     with open(HITS_CSV, newline="", encoding="utf-8-sig") as f:
         for r in csv.DictReader(f):
-            vendor = (r.get("matched_vendor") or "").lower()
-            if "bci" not in vendor:
+            if "bci" not in (r.get("matched_vendor") or "").lower():
                 continue
 
             asin = (r.get("asin") or "").upper().strip()
-            brand = (r.get("brand") or "").strip()
-            title = (r.get("title") or "").strip()
-            cost = float(r.get("wholesale_cost") or 0)
-            profit = float(r.get("net_profit") or 0)
-            buy_box = float(r.get("buy_box") or 0)
-            monthly_sales = max(10.0, float(r.get("monthly_velocity") or 30))
-            fba_sellers = max(1.0, float(r.get("competitive_fba") or 3))
+            db_rec = cache.get(asin, {})
 
-            if cost <= 0 or profit <= 1.50:
+            if int(float(db_rec.get("is_hazmat") or 0)) == 1:
+                skipped["hazmat"] += 1
                 continue
 
-            roi = profit / cost
-            if roi < 0.22:
+            raw_gate = str(db_rec.get("gating_status") or "UNCHECKED").upper().strip()
+            if "NOT_ELIGIBLE" in raw_gate or "BLOCKED" in raw_gate:
+                skipped["not_eligible"] += 1
+                continue
+            elif "ALLOWED" in raw_gate or "OPEN" in raw_gate or "UNGATED" in raw_gate:
+                gate_status = "ALLOWED"
+            elif "APPROVAL" in raw_gate or "GATED" in raw_gate or "RESTRICTED" in raw_gate:
+                gate_status = "APPROVAL_REQUIRED"
+            else:
+                gate_status = "UNCHECKED"
+
+            brand = (db_rec.get("brand") or r.get("brand") or "").strip()
+            title = (db_rec.get("title") or r.get("title") or "").strip()
+            single_unit_cost = float(r.get("wholesale_cost") or db_rec.get("wholesale_cost") or 0)
+            buy_box = float(db_rec.get("current_bb") or db_rec.get("avg90_bb") or r.get("buy_box") or 0)
+            if single_unit_cost <= 0 or buy_box <= 0:
                 continue
 
-            rest_info = restrictions.get(
-                asin,
-                {
-                    "status": "UNCHECKED",
-                    "url": f"https://sellercentral.amazon.com/hz/approvalrequest/restrictions/approve?asin={asin}",
-                },
-            )
-            if rest_info["status"] == "NOT_ELIGIBLE":
-                skipped_not_eligible += 1
+            amz_pack_qty = infer_amazon_pack_qty(db_rec, title)
+            prep_fee = 1.25 if amz_pack_qty > 1 else 0.0
+            true_amz_unit_cost = round((single_unit_cost * amz_pack_qty) + prep_fee, 2)
+
+            ref_pct = float(db_rec.get("referral_pct") or 0.15)
+            if ref_pct > 1.0:
+                ref_pct /= 100.0
+            fba_fee = float(db_rec.get("fba_fee") or 5.50)
+            true_net_profit = round(buy_box - (buy_box * ref_pct) - fba_fee - true_amz_unit_cost, 2)
+            true_roi = true_net_profit / true_amz_unit_cost
+
+            if true_net_profit < 2.50 or true_roi < 0.25 or true_roi > 2.50:
+                skipped["pack_or_margin"] += 1
                 continue
 
-            is_gated = rest_info["status"] in {"APPROVAL_REQUIRED", "UNCHECKED"}
+            monthly_sales = max(10.0, float(db_rec.get("monthly_sold") or r.get("monthly_velocity") or 30))
+            num_sellers = max(2.0, float(db_rec.get("num_sellers") or r.get("competitive_fba") or 3))
+            my_monthly_share = monthly_sales / num_sellers
+
+            is_gated = gate_status != "ALLOWED"
+            if is_gated and HIGH_THRESHOLD_PET_CONSUMABLE_RE.search(title):
+                skipped["high_unit_consumable"] += 1
+                continue
+
             matched_key = (r.get("matched_key") or r.get("upc") or "").strip()
             meta = bci_meta.get(matched_key, {})
-            pack_qty = meta.get("pack_qty", 1)
+            bci_case_pack = meta.get("bci_case_pack", 1)
             bci_item = meta.get("bci_item_no") or matched_key
             upc = meta.get("upc") or matched_key
 
-            my_monthly_share = monthly_sales / (fba_sellers + 1.0)
-            desired_units = max(4, math.ceil(my_monthly_share * (target_days / 30.0)))
+            desired_amz_units = max(4, math.ceil(my_monthly_share * (target_days / 30.0)))
+            if is_gated and desired_amz_units < 10:
+                desired_amz_units = 10
 
-            if is_gated and desired_units < 10:
-                desired_units = 10
+            raw_bci_units = desired_amz_units * amz_pack_qty
+            bci_order_qty = math.ceil(raw_bci_units / bci_case_pack) * bci_case_pack
+            final_amz_units = bci_order_qty // amz_pack_qty
 
-            order_qty = math.ceil(desired_units / pack_qty) * pack_qty
+            line_cost = round(final_amz_units * true_amz_unit_cost, 2)
+            if line_cost > max_spend_per_sku:
+                max_amz_units = int(max_spend_per_sku // true_amz_unit_cost)
+                if max_amz_units < 4 or (is_gated and max_amz_units < 10):
+                    continue
+                bci_order_qty = math.ceil((max_amz_units * amz_pack_qty) / bci_case_pack) * bci_case_pack
+                final_amz_units = bci_order_qty // amz_pack_qty
+                line_cost = round(final_amz_units * true_amz_unit_cost, 2)
 
-            max_units_by_risk = int(max_spend_per_sku // cost)
-            if max_units_by_risk < pack_qty:
-                continue
-            if order_qty > max_units_by_risk:
-                order_qty = (max_units_by_risk // pack_qty) * pack_qty
+            expected_profit = round(final_amz_units * true_net_profit, 2)
+            est_days_to_sell = round((final_amz_units / max(0.25, my_monthly_share)) * 30.0, 1)
 
-            if is_gated and order_qty < 10:
-                continue
+            # Balanced 50/50 Score: True Cash Velocity ROI + 35% Ungating Multiplier
+            velocity_roi = true_roi * (30.0 / max(15.0, est_days_to_sell))
+            ungate_bonus = 1.35 if is_gated else 1.0
+            score = velocity_roi * ungate_bonus
 
-            line_cost = round(order_qty * cost, 2)
-            expected_profit = round(order_qty * profit, 2)
-            est_days_to_sell = round((order_qty / max(0.25, my_monthly_share)) * 30.0, 1)
-
-            velocity_roi = roi * (30.0 / max(15.0, est_days_to_sell))
-            ungate_multiplier = 1.35 if is_gated else 1.0
-            score = velocity_roi * ungate_multiplier
-
-            check_url = "READY_TO_LIST" if rest_info["status"] == "ALLOWED" else rest_info["url"]
+            check_url = (
+                "READY_TO_LIST"
+                if gate_status == "ALLOWED"
+                else f"https://sellercentral.amazon.com/hz/approvalrequest/restrictions/approve?asin={asin}"
+            )
 
             candidates.append({
                 "BCI_Item_No": bci_item,
@@ -157,16 +183,17 @@ def optimize_order(budget: float, max_sku_share: float, target_days: int) -> Non
                 "ASIN": asin,
                 "Brand": brand,
                 "Product_Title": title,
-                "Gate_Status": rest_info["status"],
+                "Gate_Status": gate_status,
                 "Seller_Central_Check_URL": check_url,
-                "Case_Pack": pack_qty,
-                "Order_Qty": order_qty,
-                "Unit_Cost": round(cost, 2),
+                "AMZ_Pack_Qty": amz_pack_qty,
+                "BCI_Units_To_Order": bci_order_qty,
+                "AMZ_Sellable_Units": final_amz_units,
+                "True_AMZ_Unit_Cost": true_amz_unit_cost,
                 "Line_Total_Cost": line_cost,
                 "Buy_Box": round(buy_box, 2),
-                "Net_Profit_Unit": round(profit, 2),
+                "True_Net_Profit_Unit": true_net_profit,
                 "Expected_Total_Profit": expected_profit,
-                "ROI_Pct": round(roi * 100, 1),
+                "True_ROI_Pct": round(true_roi * 100, 1),
                 "Est_Days_To_Sell": est_days_to_sell,
                 "Portfolio_Score": round(score, 4),
             })
@@ -178,7 +205,7 @@ def optimize_order(budget: float, max_sku_share: float, target_days: int) -> Non
 
     for item in candidates:
         b_key = item["Brand"].upper()
-        if seen_brands.get(b_key, 0) >= 2:
+        if seen_brands.get(b_key, 0) >= max_per_brand:
             continue
         if spent + item["Line_Total_Cost"] <= budget:
             selected.append(item)
@@ -193,20 +220,29 @@ def optimize_order(budget: float, max_sku_share: float, target_days: int) -> Non
 
     total_profit = sum(x["Expected_Total_Profit"] for x in selected)
     ungate_count = sum(1 for x in selected if x["Gate_Status"] != "ALLOWED")
-    print(f"\n=== BCI OPTIMIZED PURCHASE ORDER (${budget:,.2f} Budget) ===")
-    print(f"SKUs Selected: {len(selected)} across {len(seen_brands)} distinct brands (Skipped {skipped_not_eligible} NOT_ELIGIBLE)")
-    print(f"Total PO Spend: ${spent:,.2f} (${budget - spent:,.2f} buffer remaining)")
-    print(f"Expected Net Profit: ${total_profit:,.2f} ({(total_profit / max(1, spent)) * 100:.1f}% blended ROI)")
-    print(f"Items Requiring Seller Central Click-Check: {ungate_count}")
+    print(f"\n=== TRUE-ECONOMICS BCI PURCHASE ORDER (${budget:,.2f} Budget) ===")
+    print(
+        f"SKUs Selected: {len(selected)} across {len(seen_brands)} distinct brands "
+        f"(Filtered: {skipped['pack_or_margin']} pack/margin, {skipped['high_unit_consumable']} 400u-pet-consumables, "
+        f"{skipped['not_eligible']} NOT_ELIGIBLE, {skipped['hazmat']} hazmat)"
+    )
+    print(f"Total PO Spend: ${spent:,.2f} (${budget - spent:,.2f} buffer)")
+    print(f"Expected Net Profit: ${total_profit:,.2f} ({(total_profit / max(1, spent)) * 100:.1f}% true blended ROI)")
+    print(f"Items Needing Seller Central Click-Check: {ungate_count}")
     print(f"Saved -> {OUT_CSV}\n")
     for idx, s in enumerate(selected, 1):
-        print(f"{idx:2d}. {s['ASIN']} | {s['Brand'][:18]:<18} | Qty: {s['Order_Qty']:3d} | Cost: ${s['Line_Total_Cost']:6.2f} | Profit: ${s['Expected_Total_Profit']:6.2f} ({s['ROI_Pct']}%) | {s['Gate_Status']}")
+        print(
+            f"{idx:2d}. {s['ASIN']} | {s['Brand'][:16]:<16} | Pack:{s['AMZ_Pack_Qty']} | "
+            f"BCI_Qty:{s['BCI_Units_To_Order']:3d} | Cost:${s['Line_Total_Cost']:6.2f} | "
+            f"Profit:${s['Expected_Total_Profit']:6.2f} ({s['True_ROI_Pct']}%) | {s['Gate_Status']}"
+        )
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("--budget", type=float, default=1500.0, help="Total dollar budget for this BCI PO")
-    p.add_argument("--max-sku-share", type=float, default=0.15, help="Max fraction of budget per SKU (default 15%)")
-    p.add_argument("--days", type=int, default=45, help="Target days of supply per SKU (default 45)")
+    p.add_argument("--budget", type=float, default=5000.0, help="Total dollar budget for this BCI PO")
+    p.add_argument("--max-sku-share", type=float, default=0.30, help="Max fraction of budget per SKU (default 30%)")
+    p.add_argument("--days", type=int, default=60, help="Target days of supply per SKU (default 60)")
+    p.add_argument("--max-per-brand", type=int, default=1, help="Max SKUs per brand to maximize ungating breadth (default 1)")
     args = p.parse_args()
-    optimize_order(args.budget, args.max_sku_share, args.days)
+    optimize_order(args.budget, args.max_sku_share, args.days, args.max_per_brand)
