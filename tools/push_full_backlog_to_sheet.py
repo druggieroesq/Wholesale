@@ -2,7 +2,7 @@
 """
 Two-Tier Backlog & Verified Distributor Hit Streamer.
 Supports --wipe-first (invoked by master_orchestrator.py) while strictly enforcing
-the 954-brand IP blocklist and prioritizing all verified distributor matches.
+the 954-brand IP blocklist, SP-API gating/hazmat filters, and true multi-pack unit economics.
 """
 import argparse
 import csv
@@ -59,6 +59,22 @@ def is_blocked(brand: str, title: str, blocked_set: set[str], patterns: list[re.
     return False
 
 
+def infer_amazon_pack_qty(db_pack: int, title: str) -> int:
+    """Use candidate_cache.amazon_pack_qty if > 1, else parse explicit pack counts from title."""
+    if db_pack and db_pack > 1:
+        return db_pack
+    m = re.search(
+        r"(?:\bpack\s*of\s*|\bset\s*of\s*|\(|\[|\b)(\d{1,2})\s*(?:-?\s*pack|\s*-?\s*count|\s*ct\b)",
+        title or "",
+        re.I,
+    )
+    if m:
+        val = int(m.group(1))
+        if 2 <= val <= 36:
+            return val
+    return 1
+
+
 def load_verified_hits() -> dict[str, dict]:
     hits: dict[str, dict] = {}
     if not VERIFIED_CSV.exists():
@@ -93,9 +109,12 @@ def fetch_eligible_leads(
         cur = conn.cursor()
         tables = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'")]
         ordered_tables = [
-            t for t in ("verified_deals", "sourcing_backlog", "keepa_candidates", "asin_candidates")
+            t for t in ("candidate_cache", "verified_deals", "sourcing_backlog", "keepa_candidates", "asin_candidates")
             if t in tables
-        ] + [t for t in tables if t not in {"verified_deals", "sourcing_backlog", "keepa_candidates", "asin_candidates", "sqlite_sequence"}]
+        ] + [
+            t for t in tables
+            if t not in {"candidate_cache", "verified_deals", "sourcing_backlog", "keepa_candidates", "asin_candidates", "sqlite_sequence"}
+        ]
 
         col_aliases = {
             "asin": ["asin"],
@@ -103,12 +122,16 @@ def fetch_eligible_leads(
             "brand": ["brand", "manufacturer"],
             "vendor": ["vendor", "matched_vendor", "supplier", "distributor"],
             "wholesale_cost": ["wholesale_cost", "unit_cost", "promo_unit_cost", "buy_cost", "cost"],
-            "buy_box_price": ["buy_box_price", "buy_box", "current_bb", "effective_bb", "amazon_price"],
+            "buy_box_price": ["current_bb", "buy_box_price", "buy_box", "avg90_bb", "effective_bb", "amazon_price"],
             "net_profit": ["net_profit", "profit"],
-            "monthly_velocity": ["monthly_velocity", "monthly_sold", "est_monthly_sales", "monthly_units"],
+            "monthly_velocity": ["monthly_sold", "monthly_velocity", "est_monthly_sales", "monthly_units"],
             "competitive_fba": ["competitive_fba", "fba_sellers", "fba_count"],
-            "total_sellers": ["total_sellers", "num_sellers", "offer_count"],
-            "pack_count": ["pack_count", "pack_qty", "bundle_qty"],
+            "total_sellers": ["num_sellers", "total_sellers", "offer_count"],
+            "pack_count": ["amazon_pack_qty", "pack_count", "pack_qty", "bundle_qty"],
+            "referral_pct": ["referral_pct"],
+            "fba_fee": ["fba_fee"],
+            "is_hazmat": ["is_hazmat"],
+            "gating_status": ["gating_status"],
             "sales_rank": ["sales_rank", "rank", "bsr"],
             "drops_90": ["drops_90", "sales_rank_drops_90"],
             "notes": ["notes", "match_notes"],
@@ -151,8 +174,18 @@ def fetch_eligible_leads(
     verified_list: list[dict] = []
     backlog_list: list[dict] = []
     blocked_count = 0
+    pack_filtered_count = 0
 
     for asin, item in by_asin.items():
+        if int(float(item.get("is_hazmat") or 0)) == 1:
+            blocked_count += 1
+            continue
+
+        gate_raw = str(item.get("gating_status") or "").upper().strip()
+        if "NOT_ELIGIBLE" in gate_raw or "BLOCKED" in gate_raw:
+            blocked_count += 1
+            continue
+
         brand = str(item.get("brand") or "").strip()
         title = str(item.get("title") or "").strip()
         if is_blocked(brand, title, blocked_set, patterns):
@@ -161,31 +194,51 @@ def fetch_eligible_leads(
 
         hit = verified_hits.get(asin)
         vendor = (hit["vendor"] if hit and hit.get("vendor") else str(item.get("vendor") or "")).strip()
-        wholesale_cost = float((hit["wholesale_cost"] if hit and hit.get("wholesale_cost") else item.get("wholesale_cost")) or 0)
+        raw_unit_cost = float((hit["wholesale_cost"] if hit and hit.get("wholesale_cost") else item.get("wholesale_cost")) or 0)
         buy_box = float((hit["buy_box_price"] if hit and hit.get("buy_box_price") else item.get("buy_box_price")) or 0)
-        net_profit = float((hit["net_profit"] if hit and hit.get("net_profit") else item.get("net_profit")) or 0)
         if buy_box <= 0:
             continue
 
+        pack_count = infer_amazon_pack_qty(int(float(item.get("pack_count") or 1)), title)
+        prep_fee = 1.25 if (pack_count > 1 and raw_unit_cost > 0) else 0.0
+        true_wholesale_cost = round((raw_unit_cost * pack_count) + prep_fee, 2) if raw_unit_cost > 0 else 0.0
+
+        ref_pct = float(item.get("referral_pct") or 0.15)
+        if ref_pct > 1.0:
+            ref_pct /= 100.0
+        fba_fee = float(item.get("fba_fee") or 5.50)
+
+        if true_wholesale_cost > 0:
+            net_profit = round(buy_box - (buy_box * ref_pct) - fba_fee - true_wholesale_cost, 2)
+            roi = net_profit / true_wholesale_cost
+            # Reject negative/thin multi-packs and bogus >250% ROI pack mismatches
+            if net_profit < 2.00 or roi < 0.20 or roi > 2.50:
+                pack_filtered_count += 1
+                continue
+        else:
+            net_profit = round(float((hit["net_profit"] if hit and hit.get("net_profit") else item.get("net_profit")) or 0), 2)
+
         vel = int(float(item.get("monthly_velocity") or 40))
-        fba = int(float(item.get("competitive_fba") if item.get("competitive_fba") is not None else 2))
-        tot = int(float(item.get("total_sellers") or max(3, fba + 1)))
-        pack_count = max(1, int(float(item.get("pack_count") or 1)))
+        tot = int(float(item.get("total_sellers") or 3))
+        fba = int(float(item.get("competitive_fba") if item.get("competitive_fba") is not None else max(1, tot - 1)))
         sales_rank = int(float((hit["sales_rank"] if hit and hit.get("sales_rank") else item.get("sales_rank")) or 0))
         drops_90 = int(float(item.get("drops_90") or 0))
 
+        gate_tag = "OPEN" if "ALLOWED" in gate_raw else ("GATED" if "APPROVAL" in gate_raw else "UNCHECKED")
         notes = str(item.get("notes") or "").strip()
         if hit and vendor:
-            notes = f"MATCHED ({hit['match_type']}) -> {vendor} | {hit['direct_url']}"
+            notes = f"[{gate_tag} | Pack:{pack_count}] MATCHED ({hit['match_type']}) -> {vendor} | {hit['direct_url']}"
+        elif not notes:
+            notes = f"[{gate_tag} | Pack:{pack_count}]"
 
         lead = {
             "asin": asin,
             "title": title,
             "brand": brand,
             "vendor": vendor,
-            "wholesale_cost": round(wholesale_cost, 2),
+            "wholesale_cost": true_wholesale_cost,
             "buy_box_price": round(buy_box, 2),
-            "net_profit": round(net_profit, 2),
+            "net_profit": net_profit,
             "monthly_velocity": vel,
             "competitive_fba": fba,
             "total_sellers": tot,
@@ -203,8 +256,9 @@ def fetch_eligible_leads(
     backlog_list.sort(key=lambda x: x["monthly_velocity"], reverse=True)
     combined = verified_list + backlog_list[:MAX_BACKLOG_ROWS]
     print(
-        f"[SheetPush] Prepared {len(combined)} leads ({len(verified_list)} distributor-matched + "
-        f"{len(combined) - len(verified_list)} backlog; blocked {blocked_count} IP rows).",
+        f"[SheetPush] Prepared {len(combined)} clean leads ({len(verified_list)} distributor-matched + "
+        f"{len(combined) - len(verified_list)} backlog; blocked {blocked_count} IP/hazmat/ineligible rows, "
+        f"filtered {pack_filtered_count} pack-mismatches).",
         flush=True,
     )
     return combined
