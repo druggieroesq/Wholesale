@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
-MRO Wholesale Pipeline — Full 8,000+ Lead Schema-Exact 33-Column Sync (v20.31)
-Syncs ALL non-blocked catalog-matched deals AND unmapped/gated/ungated
-prospecting leads across all ASIN tables in hunter_engine.db using the exact
-33-column (A:AG) layout of 'MRO Wholesale - Sourcing & Buy List Pipeline'.
+MRO Wholesale Pipeline — Schema-Exact 33-Column (A:AG) Google Sheet Sync (v20.32)
+Syncs all catalog-matched deals AND active unmapped/gated/ungated prospecting leads
+(~8,000-12,000 real leads) without Apps Script timeouts.
 """
 
 import json
 import math
 import os
 import re
+import socket
 import sqlite3
 import time
 import urllib.error
@@ -34,9 +34,15 @@ WEBHOOK_ENV_KEYS = (
     "WEBHOOK_URL",
 )
 
-BATCH_SIZE = 400
+BATCH_SIZE = 500
+BRAND_BATCH_SIZE = 500
+HTTP_TIMEOUT_SEC = 180
+MAX_RETRIES = 3
 MAX_PARCEL_WEIGHT_LBS = 50.0
-TARGET_MIN_ROI = 0.40  # 40% target ROI threshold for Max Allowable Buy Cost
+MIN_BUY_BOX = 12.0
+MAX_PROSPECT_BSR = 250000
+MAX_TOTAL_SYNC_ROWS = 12000
+TARGET_MIN_ROI = 0.40
 
 BLOCKED_STATUSES = {
     "REJECTED",
@@ -205,7 +211,7 @@ def normalize_status(raw_gate: str, raw_status: str, has_verified_cost: bool) ->
     return "NEEDS UNGATING", False
 
 
-def collect_all_8000_plus_leads() -> tuple[list[dict], list[list]]:
+def collect_active_leads() -> tuple[list[dict], list[list]]:
     if not DB_PATH.exists():
         raise FileNotFoundError(f"Database not found at {DB_PATH}")
 
@@ -220,11 +226,7 @@ def collect_all_8000_plus_leads() -> tuple[list[dict], list[list]]:
     ]
     merged_by_asin: dict[str, dict] = {}
 
-    # Priority order: load general discovery/cache tables first, overlay verified_deals last
-    ordered_tables = [
-        t for t in tables
-        if t not in ("verified_deals", "sqlite_sequence")
-    ]
+    ordered_tables = [t for t in tables if t not in ("verified_deals", "sqlite_sequence")]
     if "verified_deals" in tables:
         ordered_tables.append("verified_deals")
 
@@ -233,7 +235,6 @@ def collect_all_8000_plus_leads() -> tuple[list[dict], list[list]]:
         if "asin" not in cols:
             continue
         rows = cur.execute(f"SELECT * FROM {tbl}").fetchall()
-        print(f"[DB] Table '{tbl}': {len(rows)} rows")
         for row in rows:
             d = dict(row)
             asin = str(d.get("asin") or d.get("ASIN") or "").strip().upper()
@@ -244,10 +245,9 @@ def collect_all_8000_plus_leads() -> tuple[list[dict], list[list]]:
             merged_by_asin[asin] = {**prev, **overlay, "_source": tbl}
 
     conn.close()
-    print(f"[DB] Total unique ASINs across all tables: {len(merged_by_asin)}")
 
     dict_rows: list[dict] = []
-    drop_counts = {"blocked_status": 0, "blocked_brand": 0, "over_50lb": 0, "empty_stub": 0}
+    drop_counts = {"blocked_status": 0, "blocked_brand": 0, "over_50lb": 0, "low_bb_or_unhydrated": 0}
 
     for asin, r in merged_by_asin.items():
         raw_status = str(first_val(r, ("status", "pipeline_status", "lead_status", "state"), "")).upper().strip()
@@ -282,21 +282,22 @@ def collect_all_8000_plus_leads() -> tuple[list[dict], list[list]]:
         bsr = to_int(first_val(r, ("sales_rank", "bsr", "rank", "BSR"), 0))
         title = str(first_val(r, ("title", "product_title", "item_name", "Title"), ""))[:140]
 
-        # Keep every real product lead (only drop completely empty placeholder rows with no title, price, or BSR)
-        if not title and bb <= 0 and bsr <= 0:
-            drop_counts["empty_stub"] += 1
+        vendor = str(
+            first_val(r, ("matched_vendor", "supplier_name", "vendor", "distributor", "Selected Vendor"), "")
+        ).strip()
+        raw_unit_cost = to_float(first_val(r, ("vendor_unit_cost", "unit_cost", "cost", "wholesale_cost", "Raw Unit Cost"), 0.0))
+        has_verified_cost = raw_unit_cost > 0 and bool(vendor)
+
+        # Keep ALL verified deals + all active prospecting leads (BB >= $12 AND (vel >= 1 OR BSR <= 250k))
+        has_active_demand = (vel >= 1) or (0 < bsr <= MAX_PROSPECT_BSR)
+        if not has_verified_cost and (bb < MIN_BUY_BOX or not has_active_demand):
+            drop_counts["low_bb_or_unhydrated"] += 1
             continue
 
         sellers = to_int(first_val(r, ("num_sellers", "total_sellers", "offer_count", "sellers"), 0))
         fba_sellers = to_int(first_val(r, ("fba_sellers", "num_fba_sellers"), 0))
         pack_qty = max(1, to_int(first_val(r, ("pack_count", "pack_qty", "item_package_quantity", "Pack Qty"), 1)))
         category = str(first_val(r, ("category", "product_group", "department", "Category"), "Industrial & Scientific")).strip()
-
-        vendor = str(
-            first_val(r, ("matched_vendor", "supplier_name", "vendor", "distributor", "Selected Vendor"), "")
-        ).strip()
-        raw_unit_cost = to_float(first_val(r, ("vendor_unit_cost", "unit_cost", "cost", "wholesale_cost", "Raw Unit Cost"), 0.0))
-        has_verified_cost = raw_unit_cost > 0 and bool(vendor)
 
         amz_fees = to_float(first_val(r, ("total_fees", "fba_fees"), 0.0))
         if amz_fees <= 0 and bb > 0:
@@ -344,11 +345,7 @@ def collect_all_8000_plus_leads() -> tuple[list[dict], list[list]]:
             selected_vendor = ""
             suggested_wholesalers = f"{brand} Direct / MRO Distributors (MSC, Grainger, BCI)"
             confidence = "PROSPECT (Needs Quote)"
-            notes = (
-                f"Unmapped Brand Lead | Target buy <= ${max_allowable_buy:.2f} | {sellers} sellers ({fba_sellers} FBA)"
-                if bb > 0
-                else f"Unmapped Brand Lead (Needs BB/Price Hydration) | {sellers} sellers"
-            )
+            notes = f"Unmapped Brand Lead | Target buy <= ${max_allowable_buy:.2f} | {sellers} sellers ({fba_sellers} FBA)"
 
         deal_rating = compute_deal_rating(vel, expected_roi, sellers, fba_sellers, is_ungated)
         q_str = urllib.parse.quote_plus(f"{brand} {title[:45]} wholesale")
@@ -357,7 +354,7 @@ def collect_all_8000_plus_leads() -> tuple[list[dict], list[list]]:
         approval_link = f"https://sellercentral.amazon.com/hz/approvalrequest/restrictions/approve?asin={asin}"
         sns_fit = "Yes" if (0 < bb <= 50.0 and vel >= 30 and wt <= 5.0) else "No"
 
-        row_dict = {
+        dict_rows.append({
             "ASIN": asin,
             "Title": title,
             "Brand": brand,
@@ -395,10 +392,7 @@ def collect_all_8000_plus_leads() -> tuple[list[dict], list[list]]:
             "_fba_sellers": fba_sellers,
             "_is_ungated": is_ungated,
             "_has_verified": has_verified_cost,
-        }
-        dict_rows.append(row_dict)
-
-    print(f"[FILTER] Retained {len(dict_rows)} leads | Dropped: {drop_counts}")
+        })
 
     dict_rows.sort(
         key=lambda x: (
@@ -410,6 +404,10 @@ def collect_all_8000_plus_leads() -> tuple[list[dict], list[list]]:
         reverse=True,
     )
 
+    if len(dict_rows) > MAX_TOTAL_SYNC_ROWS:
+        dict_rows = dict_rows[:MAX_TOTAL_SYNC_ROWS]
+
+    print(f"[FILTER] Syncing {len(dict_rows)} active leads | Dropped: {drop_counts}")
     matrix_2d = [[r[h] for h in SOURCING_HEADERS] for r in dict_rows]
     return dict_rows, matrix_2d
 
@@ -500,6 +498,27 @@ def build_cross_tab_rollups(dict_rows: list[dict]) -> tuple[list[list], list[lis
     return brand_rows_2d, dist_rows_2d
 
 
+def post_with_retry(webhook_url: str, payload: dict, label: str) -> None:
+    raw_bytes = json.dumps(payload).encode("utf-8")
+    for attempt in range(1, MAX_RETRIES + 1):
+        req = urllib.request.Request(
+            webhook_url,
+            data=raw_bytes,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SEC) as resp:
+                body = resp.read().decode("utf-8", errors="ignore")[:160]
+                print(f"  {label} -> HTTP {resp.status} | {body}")
+                return
+        except (TimeoutError, socket.timeout, urllib.error.URLError, urllib.error.HTTPError) as e:
+            print(f"  [RETRY {attempt}/{MAX_RETRIES}] {label} failed: {e}")
+            if attempt == MAX_RETRIES:
+                raise
+            time.sleep(3.0 * attempt)
+
+
 def push_to_google_sheets(dict_rows: list[dict], matrix_2d: list[list], brand_2d: list[list], dist_2d: list[list]) -> None:
     webhook_url = resolve_webhook_url()
     if not webhook_url:
@@ -510,6 +529,7 @@ def push_to_google_sheets(dict_rows: list[dict], matrix_2d: list[list], brand_2d
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     print(f"[SYNC] Pushing {len(clean_dicts)} schema-aligned 33-col rows across {total_batches} batches...")
 
+    # 1. Push Sourcing & Buy List batches (without heavy brand_matrix payload on batch 1 to prevent timeout)
     for b_idx in range(total_batches):
         s_idx = b_idx * BATCH_SIZE
         e_idx = (b_idx + 1) * BATCH_SIZE
@@ -523,27 +543,35 @@ def push_to_google_sheets(dict_rows: list[dict], matrix_2d: list[list], brand_2d
             "leads": clean_dicts[s_idx:e_idx],
             "rows": clean_dicts[s_idx:e_idx],
             "values_2d": matrix_2d[s_idx:e_idx],
-            "brand_matrix": brand_2d if b_idx == 0 else [],
+            "brand_matrix": [],
             "distributor_breakdown": dist_2d if b_idx == 0 else [],
         }
-        req = urllib.request.Request(
-            webhook_url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=90) as resp:
-                body = resp.read().decode("utf-8", errors="ignore")[:180]
-                print(f"  Batch {b_idx + 1}/{total_batches} -> HTTP {resp.status} ({len(clean_dicts[s_idx:e_idx])} rows) | {body}")
-        except urllib.error.HTTPError as e:
-            err_body = e.read().decode("utf-8", errors="ignore")[:300]
-            raise RuntimeError(f"Webhook HTTP {e.code} on batch {b_idx + 1}: {err_body}") from e
-        time.sleep(0.5)
+        post_with_retry(webhook_url, payload, f"Leads Batch {b_idx + 1}/{total_batches} ({len(clean_dicts[s_idx:e_idx])} rows)")
+        time.sleep(0.8)
+
+    # 2. Push Brand Opportunity Matrix separately in chunks so Apps Script never exceeds execution limit
+    total_brand_batches = max(1, math.ceil(len(brand_2d) / BRAND_BATCH_SIZE))
+    for bb_idx in range(total_brand_batches):
+        bs = bb_idx * BRAND_BATCH_SIZE
+        be = (bb_idx + 1) * BRAND_BATCH_SIZE
+        brand_payload = {
+            "action": "sync_brand_matrix",
+            "mode": "replace" if bb_idx == 0 else "append",
+            "batch": bb_idx + 1,
+            "total_batches": total_brand_batches,
+            "updated_at": ts,
+            "leads": [],
+            "rows": [],
+            "values_2d": [],
+            "brand_matrix": brand_2d[bs:be],
+            "distributor_breakdown": [],
+        }
+        post_with_retry(webhook_url, brand_payload, f"Brand Matrix Batch {bb_idx + 1}/{total_brand_batches} ({len(brand_2d[bs:be])} brands)")
+        time.sleep(0.6)
 
 
 if __name__ == "__main__":
-    d_rows, m_2d = collect_all_8000_plus_leads()
+    d_rows, m_2d = collect_active_leads()
     b_2d, dist_2d = build_cross_tab_rollups(d_rows)
     push_to_google_sheets(d_rows, m_2d, b_2d, dist_2d)
     print(f"[DONE] Synced {len(d_rows)} 33-col rows, {len(b_2d)} brands, and {len(dist_2d)} distributors.")
