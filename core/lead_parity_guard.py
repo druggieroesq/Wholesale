@@ -82,7 +82,6 @@ def enforce_catalog_parity(
     if u_cost <= 0.05 or bb < 13.50:
         return False, "Out-of-bounds unit cost or Buy Box < $13.50", {}
 
-    # 1. Size / Volume parity check (blocks 16oz matching 128oz gallon)
     amz_oz = extract_oz_equivalent(amz_title)
     dist_oz = extract_oz_equivalent(dist_title)
     if amz_oz > 0.0 and dist_oz > 0.0:
@@ -90,7 +89,6 @@ def enforce_catalog_parity(
         if ratio < 0.70 or ratio > 1.40:
             return False, f"Volume/size mismatch ({amz_oz}oz vs {dist_oz}oz)", {}
 
-    # 2. Weight parity check (blocks 4oz trial pouch matching 5lb bag)
     a_wt = float(amz_weight_lb or 0.0)
     d_wt = float(dist_weight_lb or 0.0)
     expected_wt = round(d_wt * pk, 2)
@@ -101,7 +99,6 @@ def enforce_catalog_parity(
         if wt_ratio < 0.60 or wt_ratio > 1.50:
             return False, f"Weight parity mismatch ({a_wt}lb vs {expected_wt}lb)", {}
 
-    # 3. True multipack landed COGS
     prep_fee = 1.25 if pk >= 2 else 0.0
     landed_cogs = round((u_cost * pk) + prep_fee, 2)
     if landed_cogs >= bb:
@@ -154,4 +151,3 @@ def sanitize_webhook_lead(lead: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         out["wholesale_cost"] = raw_ws
         out["landed_bundle_cogs"] = raw_ws
     return out
-EOF
