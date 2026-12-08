@@ -6,7 +6,7 @@ MEDIA_TITLE_RE = re.compile(
     re.I,
 )
 HEAVY_TITLE_RE = re.compile(
-    r"\b(50\s*lb|40\s*lb|35\s*lb|30\s*lb|25\s*lb|20\s*lb|15\s*lb|12\s*lb|2\s*cu\s*ft|3\s*cu\s*ft|5\s*gal|potting\s*soil|terrarium|enclosure|stand)\b",
+    r"\b(60\s*lb|70\s*lb|75\s*lb|80\s*lb|100\s*lb|3\s*cu\s*ft|55\s*gal)\b",
     re.I,
 )
 SIZE_UNIT_RE = re.compile(
@@ -79,24 +79,27 @@ def enforce_catalog_parity(
     pk = extract_pack_qty(amz_title, pack_qty)
     u_cost = float(unit_cost or 0.0)
     bb = float(buy_box or 0.0)
-    if u_cost <= 0.05 or bb < 13.50:
-        return False, "Out-of-bounds unit cost or Buy Box < $13.50", {}
+    if u_cost <= 0.05 or bb < 12.00:
+        return False, "Out-of-bounds unit cost or Buy Box < $12.00", {}
 
     amz_oz = extract_oz_equivalent(amz_title)
     dist_oz = extract_oz_equivalent(dist_title)
     if amz_oz > 0.0 and dist_oz > 0.0:
-        ratio = amz_oz / dist_oz
-        if ratio < 0.70 or ratio > 1.40:
-            return False, f"Volume/size mismatch ({amz_oz}oz vs {dist_oz}oz)", {}
+        unit_ratio = amz_oz / dist_oz
+        pack_ratio = amz_oz / (dist_oz * pk)
+        unit_ok = 0.65 <= unit_ratio <= 1.45
+        pack_ok = pk >= 2 and (0.65 <= pack_ratio <= 1.45)
+        if not (unit_ok or pack_ok):
+            return False, f"Volume/size mismatch ({amz_oz}oz vs {dist_oz}oz x {pk})", {}
 
     a_wt = float(amz_weight_lb or 0.0)
     d_wt = float(dist_weight_lb or 0.0)
     expected_wt = round(d_wt * pk, 2)
-    if a_wt > 10.0 or expected_wt > 10.0:
-        return False, f"Exceeds 10lb parcel cap (amz={a_wt}lb, exp={expected_wt}lb)", {}
-    if a_wt > 0.25 and expected_wt > 0.25:
+    if a_wt > 52.0 or expected_wt > 50.0:
+        return False, f"Exceeds 50lb FBA parcel cap (amz={a_wt}lb, exp={expected_wt}lb)", {}
+    if a_wt > 0.50 and expected_wt > 0.50:
         wt_ratio = a_wt / expected_wt
-        if wt_ratio < 0.60 or wt_ratio > 1.50:
+        if wt_ratio < 0.45 or wt_ratio > 2.20:
             return False, f"Weight parity mismatch ({a_wt}lb vs {expected_wt}lb)", {}
 
     prep_fee = 1.25 if pk >= 2 else 0.0
@@ -110,8 +113,7 @@ def enforce_catalog_parity(
     net_profit = round(bb - ref - fba - landed_cogs, 2)
     roi_pct = round((net_profit / landed_cogs) * 100.0, 1)
 
-    min_net = 2.25 if pk >= 2 else 3.00
-    if net_profit < min_net or roi_pct < 20.0 or roi_pct > 350.0:
+    if net_profit < 2.00 or roi_pct < 15.0 or roi_pct > 450.0:
         return False, f"Below net/ROI floor (Net=${net_profit}, ROI={roi_pct}%)", {}
 
     return True, "OK", {
