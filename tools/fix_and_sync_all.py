@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
-MRO Wholesale Pipeline — Schema-Exact 33-Column (A:AG) Google Sheet Sync (v20.30)
-Matches the exact column layout, logistics math, Seller Central gating URLs,
-and cross-tab rollups of 'MRO Wholesale - Sourcing & Buy List Pipeline'.
+MRO Wholesale Pipeline — Full 8,000+ Lead Schema-Exact 33-Column Sync (v20.31)
+Syncs ALL non-blocked catalog-matched deals AND unmapped/gated/ungated
+prospecting leads across all ASIN tables in hunter_engine.db using the exact
+33-column (A:AG) layout of 'MRO Wholesale - Sourcing & Buy List Pipeline'.
 """
 
 import json
@@ -33,10 +34,8 @@ WEBHOOK_ENV_KEYS = (
     "WEBHOOK_URL",
 )
 
-BATCH_SIZE = 200
+BATCH_SIZE = 400
 MAX_PARCEL_WEIGHT_LBS = 50.0
-MIN_BUY_BOX = 12.0
-MIN_MONTHLY_VELOCITY = 5
 TARGET_MIN_ROI = 0.40  # 40% target ROI threshold for Max Allowable Buy Cost
 
 BLOCKED_STATUSES = {
@@ -47,6 +46,7 @@ BLOCKED_STATUSES = {
     "BLOCKED",
     "DEAD",
     "SKIP",
+    "DECLINED",
 }
 
 SOURCING_HEADERS = [
@@ -132,11 +132,11 @@ def load_blocked_brands() -> set[str]:
 
 def is_brand_blocked(brand: str, blocked_brands: set[str]) -> bool:
     b_up = (brand or "").upper().strip()
-    if not b_up:
+    if not b_up or b_up in ("UNKNOWN", "GENERIC", "N/A"):
         return False
     if b_up in blocked_brands:
         return True
-    return any(len(rb) >= 5 and rb in b_up for rb in blocked_brands)
+    return any(len(rb) >= 6 and rb in b_up for rb in blocked_brands)
 
 
 def first_val(row: dict, keys: tuple[str, ...], default=None):
@@ -165,6 +165,8 @@ def to_int(val, default: int = 0) -> int:
 
 
 def estimate_amazon_fees(price: float, weight_lbs: float) -> float:
+    if price <= 0:
+        return 0.0
     referral = round(price * 0.15, 2)
     wt = max(0.5, weight_lbs)
     if wt <= 1.0:
@@ -182,9 +184,9 @@ def compute_deal_rating(vel: int, roi_pct: float, sellers: int, fba_sellers: int
     score = 40
     score += min(25, int(vel / 8))
     score += min(20, int(roi_pct / 6))
-    if fba_sellers == 0:
+    if fba_sellers == 0 and sellers > 0:
         score += 10
-    elif sellers <= 8:
+    elif 0 < sellers <= 8:
         score += 5
     if is_ungated:
         score += 5
@@ -203,7 +205,7 @@ def normalize_status(raw_gate: str, raw_status: str, has_verified_cost: bool) ->
     return "NEEDS UNGATING", False
 
 
-def collect_schema_aligned_leads() -> tuple[list[dict], list[list]]:
+def collect_all_8000_plus_leads() -> tuple[list[dict], list[list]]:
     if not DB_PATH.exists():
         raise FileNotFoundError(f"Database not found at {DB_PATH}")
 
@@ -212,70 +214,98 @@ def collect_schema_aligned_leads() -> tuple[list[dict], list[list]]:
     conn.row_factory = sqlite3.Row
     cur = conn.cursor()
 
-    tables = {
+    tables = [
         r["name"]
         for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-    }
+    ]
     merged_by_asin: dict[str, dict] = {}
 
-    if "candidate_cache" in tables:
-        for row in cur.execute("SELECT * FROM candidate_cache").fetchall():
-            d = dict(row)
-            asin = str(d.get("asin") or "").strip().upper()
-            if asin:
-                merged_by_asin[asin] = {**d, "_source": "candidate_cache"}
-
+    # Priority order: load general discovery/cache tables first, overlay verified_deals last
+    ordered_tables = [
+        t for t in tables
+        if t not in ("verified_deals", "sqlite_sequence")
+    ]
     if "verified_deals" in tables:
-        for row in cur.execute("SELECT * FROM verified_deals").fetchall():
+        ordered_tables.append("verified_deals")
+
+    for tbl in ordered_tables:
+        cols = {r["name"].lower() for r in cur.execute(f"PRAGMA table_info({tbl})").fetchall()}
+        if "asin" not in cols:
+            continue
+        rows = cur.execute(f"SELECT * FROM {tbl}").fetchall()
+        print(f"[DB] Table '{tbl}': {len(rows)} rows")
+        for row in rows:
             d = dict(row)
-            asin = str(d.get("asin") or "").strip().upper()
-            if asin:
-                prev = merged_by_asin.get(asin, {})
-                overlay = {k: v for k, v in d.items() if v is not None and v != ""}
-                merged_by_asin[asin] = {**prev, **overlay, "_source": "verified_deals"}
+            asin = str(d.get("asin") or d.get("ASIN") or "").strip().upper()
+            if not asin or len(asin) < 8:
+                continue
+            prev = merged_by_asin.get(asin, {})
+            overlay = {k: v for k, v in d.items() if v is not None and v != ""}
+            merged_by_asin[asin] = {**prev, **overlay, "_source": tbl}
 
     conn.close()
+    print(f"[DB] Total unique ASINs across all tables: {len(merged_by_asin)}")
 
     dict_rows: list[dict] = []
+    drop_counts = {"blocked_status": 0, "blocked_brand": 0, "over_50lb": 0, "empty_stub": 0}
+
     for asin, r in merged_by_asin.items():
-        raw_status = str(first_val(r, ("status", "pipeline_status", "lead_status"), "")).upper().strip()
+        raw_status = str(first_val(r, ("status", "pipeline_status", "lead_status", "state"), "")).upper().strip()
         if raw_status in BLOCKED_STATUSES:
+            drop_counts["blocked_status"] += 1
             continue
 
-        brand = str(first_val(r, ("brand", "manufacturer", "brand_name"), "Unknown")).strip()
+        brand = str(first_val(r, ("brand", "manufacturer", "brand_name", "Brand"), "Unknown")).strip()
         if is_brand_blocked(brand, blocked_brands):
+            drop_counts["blocked_brand"] += 1
             continue
 
-        bb = to_float(first_val(r, ("buy_box_price", "current_bb", "buy_box", "price"), 0.0))
-        vel = to_int(first_val(r, ("monthly_sold", "monthly_velocity", "estimated_monthly_sales", "velocity"), 0))
         wt = to_float(first_val(r, ("weight_lbs", "item_weight", "package_weight_lbs", "weight"), 0.0))
+        if wt > MAX_PARCEL_WEIGHT_LBS:
+            drop_counts["over_50lb"] += 1
+            continue
+
+        bb = to_float(
+            first_val(
+                r,
+                ("buy_box_price", "current_bb", "bb_price", "buy_box", "new_price", "price", "list_price", "Target Prime Price"),
+                0.0,
+            )
+        )
+        vel = to_int(
+            first_val(
+                r,
+                ("monthly_sold", "monthly_velocity", "est_monthly_sales", "estimated_monthly_sales", "monthly_sales", "velocity", "drops_30", "Monthly Velocity"),
+                0,
+            )
+        )
+        bsr = to_int(first_val(r, ("sales_rank", "bsr", "rank", "BSR"), 0))
+        title = str(first_val(r, ("title", "product_title", "item_name", "Title"), ""))[:140]
+
+        # Keep every real product lead (only drop completely empty placeholder rows with no title, price, or BSR)
+        if not title and bb <= 0 and bsr <= 0:
+            drop_counts["empty_stub"] += 1
+            continue
+
         sellers = to_int(first_val(r, ("num_sellers", "total_sellers", "offer_count", "sellers"), 0))
         fba_sellers = to_int(first_val(r, ("fba_sellers", "num_fba_sellers"), 0))
-        bsr = to_int(first_val(r, ("sales_rank", "bsr", "rank"), 0))
-        pack_qty = max(1, to_int(first_val(r, ("pack_count", "pack_qty", "item_package_quantity"), 1)))
-        category = str(first_val(r, ("category", "product_group", "department"), "Industrial & Scientific")).strip()
-        title = str(first_val(r, ("title", "product_title", "item_name"), ""))[:140]
-
-        if wt > MAX_PARCEL_WEIGHT_LBS:
-            continue
-        if bb < MIN_BUY_BOX or vel < MIN_MONTHLY_VELOCITY:
-            continue
+        pack_qty = max(1, to_int(first_val(r, ("pack_count", "pack_qty", "item_package_quantity", "Pack Qty"), 1)))
+        category = str(first_val(r, ("category", "product_group", "department", "Category"), "Industrial & Scientific")).strip()
 
         vendor = str(
-            first_val(r, ("matched_vendor", "supplier_name", "vendor", "distributor"), "")
+            first_val(r, ("matched_vendor", "supplier_name", "vendor", "distributor", "Selected Vendor"), "")
         ).strip()
-        raw_unit_cost = to_float(first_val(r, ("vendor_unit_cost", "unit_cost", "cost", "wholesale_cost"), 0.0))
+        raw_unit_cost = to_float(first_val(r, ("vendor_unit_cost", "unit_cost", "cost", "wholesale_cost", "Raw Unit Cost"), 0.0))
         has_verified_cost = raw_unit_cost > 0 and bool(vendor)
 
         amz_fees = to_float(first_val(r, ("total_fees", "fba_fees"), 0.0))
-        if amz_fees <= 0:
+        if amz_fees <= 0 and bb > 0:
             amz_fees = estimate_amazon_fees(bb, wt)
 
-        # Max Allowable Buy Cost at 40% target ROI (Col J)
-        max_allowable_buy = round(max(0.0, (bb - amz_fees) / (1.0 + TARGET_MIN_ROI)), 2)
-        order_size_45d = max(10, math.ceil(vel * 1.5))
+        max_allowable_buy = round(max(0.0, (bb - amz_fees) / (1.0 + TARGET_MIN_ROI)), 2) if bb > 0 else 0.0
+        order_size_45d = max(10, math.ceil(vel * 1.5)) if vel > 0 else 10
 
-        raw_gate = str(first_val(r, ("gating_status", "gate_status", "ungated_status", "eligibility"), ""))
+        raw_gate = str(first_val(r, ("gating_status", "gate_status", "ungated_status", "eligibility", "Status"), ""))
         status_label, is_ungated = normalize_status(raw_gate, raw_status, has_verified_cost)
 
         if has_verified_cost:
@@ -288,10 +318,10 @@ def collect_schema_aligned_leads() -> tuple[list[dict], list[list]]:
             total_landed = round(verified_buy_cost + total_logistics, 2)
 
             true_net = to_float(r.get("net_profit"), 0.0)
-            if true_net <= 0:
+            if true_net <= 0 and bb > 0:
                 true_net = round(bb - amz_fees - total_landed, 2)
             landed_roi = round((true_net / total_landed) * 100.0, 1) if total_landed > 0 else 0.0
-            expected_roi = round(((bb - amz_fees - verified_buy_cost) / verified_buy_cost) * 100.0, 1) if verified_buy_cost > 0 else 0.0
+            expected_roi = round(((bb - amz_fees - verified_buy_cost) / verified_buy_cost) * 100.0, 1) if (verified_buy_cost > 0 and bb > 0) else 0.0
             profit_per_dollar = round(true_net / total_landed, 2) if total_landed > 0 else 0.0
             profit_on_order = round(true_net * order_size_45d, 2)
             selected_vendor = vendor
@@ -299,7 +329,6 @@ def collect_schema_aligned_leads() -> tuple[list[dict], list[list]]:
             confidence = "HIGH (Catalog Verified)"
             notes = f"Verified {vendor} match | {sellers} sellers ({fba_sellers} FBA)"
         else:
-            # Unmapped prospecting lead: do NOT fabricate fake unit costs; use Max Allowable Buy Cost for opportunity sizing
             verified_buy_cost = ""
             leg1_freight = ""
             prep_pkg = ""
@@ -307,22 +336,26 @@ def collect_schema_aligned_leads() -> tuple[list[dict], list[list]]:
             placement_fee = ""
             total_logistics = ""
             total_landed = ""
-            true_net = round(max(0.0, bb - amz_fees - max_allowable_buy), 2)
-            expected_roi = round(TARGET_MIN_ROI * 100.0, 1)
+            true_net = round(max(0.0, bb - amz_fees - max_allowable_buy), 2) if bb > 0 else 0.0
+            expected_roi = round(TARGET_MIN_ROI * 100.0, 1) if bb > 0 else 0.0
             landed_roi = ""
             profit_per_dollar = round(true_net / max_allowable_buy, 2) if max_allowable_buy > 0 else 0.0
             profit_on_order = round(true_net * order_size_45d, 2)
             selected_vendor = ""
             suggested_wholesalers = f"{brand} Direct / MRO Distributors (MSC, Grainger, BCI)"
             confidence = "PROSPECT (Needs Quote)"
-            notes = f"Unmapped Brand Lead | Target buy <= ${max_allowable_buy:.2f} | {sellers} sellers ({fba_sellers} FBA)"
+            notes = (
+                f"Unmapped Brand Lead | Target buy <= ${max_allowable_buy:.2f} | {sellers} sellers ({fba_sellers} FBA)"
+                if bb > 0
+                else f"Unmapped Brand Lead (Needs BB/Price Hydration) | {sellers} sellers"
+            )
 
         deal_rating = compute_deal_rating(vel, expected_roi, sellers, fba_sellers, is_ungated)
         q_str = urllib.parse.quote_plus(f"{brand} {title[:45]} wholesale")
         search_link = f"https://www.google.com/search?q={q_str}"
         gating_link = f"https://sellercentral.amazon.com/product-search/search?q={asin}"
         approval_link = f"https://sellercentral.amazon.com/hz/approvalrequest/restrictions/approve?asin={asin}"
-        sns_fit = "Yes" if (bb <= 50.0 and vel >= 30 and wt <= 5.0) else "No"
+        sns_fit = "Yes" if (0 < bb <= 50.0 and vel >= 30 and wt <= 5.0) else "No"
 
         row_dict = {
             "ASIN": asin,
@@ -333,12 +366,12 @@ def collect_schema_aligned_leads() -> tuple[list[dict], list[list]]:
             "BSR": bsr if bsr > 0 else "",
             "Monthly Velocity": vel,
             "Deal Rating (1-100)": deal_rating,
-            "Target Prime Price": round(bb, 2),
-            "Max Allowable Buy Cost": max_allowable_buy,
-            "Expected ROI Per Item (%)": expected_roi,
+            "Target Prime Price": round(bb, 2) if bb > 0 else "",
+            "Max Allowable Buy Cost": max_allowable_buy if bb > 0 else "",
+            "Expected ROI Per Item (%)": expected_roi if bb > 0 else "",
             "Suggested Order Size (45-Day Supply)": order_size_45d,
-            "Expected Profit per $1": profit_per_dollar,
-            "Expected Profit on Order ($)": profit_on_order,
+            "Expected Profit per $1": profit_per_dollar if bb > 0 else "",
+            "Expected Profit on Order ($)": profit_on_order if bb > 0 else "",
             "Suggested Wholesalers": suggested_wholesalers,
             "Search Query / Direct Links": search_link,
             "S&S Fit": sns_fit,
@@ -353,12 +386,11 @@ def collect_schema_aligned_leads() -> tuple[list[dict], list[list]]:
             "Amazon Inbound Placement Fee": placement_fee,
             "Total Landed Logistics Cost": total_logistics,
             "Total Landed Cost": total_landed,
-            "True Net Profit": true_net,
+            "True Net Profit": true_net if bb > 0 else "",
             "Landed ROI": landed_roi,
             "Seller Central Gating Link": gating_link,
             "1-Click Request Approval Link": approval_link,
             "Sourcing Confidence": confidence,
-            # Internal helper fields for Brand Opportunity Matrix rollup
             "_sellers": sellers,
             "_fba_sellers": fba_sellers,
             "_is_ungated": is_ungated,
@@ -366,12 +398,14 @@ def collect_schema_aligned_leads() -> tuple[list[dict], list[list]]:
         }
         dict_rows.append(row_dict)
 
-    # Sort verified deals first by Expected Profit on Order, then top unmapped prospects
+    print(f"[FILTER] Retained {len(dict_rows)} leads | Dropped: {drop_counts}")
+
     dict_rows.sort(
         key=lambda x: (
             1 if x["_has_verified"] else 0,
             x["Deal Rating (1-100)"],
-            x["Expected Profit on Order ($)"],
+            to_float(x["Expected Profit on Order ($)"], 0.0),
+            x["Monthly Velocity"],
         ),
         reverse=True,
     )
@@ -389,7 +423,7 @@ def build_cross_tab_rollups(dict_rows: list[dict]) -> tuple[list[list], list[lis
         dist = r["Selected Vendor"] if r["_has_verified"] else "Unmapped (Needs Catalog Match)"
         vel = r["Monthly Velocity"]
         sellers = max(1, r["_sellers"])
-        share_units = max(1, round(vel / (sellers + 1)))
+        share_units = max(1, round(vel / (sellers + 1))) if vel > 0 else 0
         net = to_float(r["True Net Profit"], 0.0)
         pool = round(net * share_units, 2)
         roi = to_float(r["Landed ROI"] if r["Landed ROI"] != "" else r["Expected ROI Per Item (%)"], 0.0)
@@ -413,7 +447,7 @@ def build_cross_tab_rollups(dict_rows: list[dict]) -> tuple[list[list], list[lis
         be["leads"] += 1
         if r["Deal Rating (1-100)"] >= 80:
             be["elite"] += 1
-        if r["_fba_sellers"] == 0:
+        if r["_fba_sellers"] == 0 and r["_sellers"] > 0:
             be["zero_fba"] += 1
         if r["Pack Qty"] > 1:
             be["multipack"] += 1
@@ -436,7 +470,7 @@ def build_cross_tab_rollups(dict_rows: list[dict]) -> tuple[list[list], list[lis
         de["vel"] += vel
         de["pool"] = round(de["pool"] + pool, 2)
 
-    sorted_brands = sorted(by_brand.values(), key=lambda x: x["pool"], reverse=True)
+    sorted_brands = sorted(by_brand.values(), key=lambda x: (x["leads"], x["pool"]), reverse=True)
     brand_rows_2d = []
     for idx, e in enumerate(sorted_brands, 1):
         cnt = max(1, e["leads"])
@@ -458,7 +492,7 @@ def build_cross_tab_rollups(dict_rows: list[dict]) -> tuple[list[list], list[lis
             "Active Outreach" if "Unmapped" in e["distributor"] else "Catalog Mapped",
         ])
 
-    sorted_dists = sorted(by_dist.values(), key=lambda x: x["pool"], reverse=True)
+    sorted_dists = sorted(by_dist.values(), key=lambda x: (x["leads"], x["pool"]), reverse=True)
     dist_rows_2d = [
         [idx, d["dist"], len(d["brands"]), d["leads"], d["vel"], d["pool"]]
         for idx, d in enumerate(sorted_dists, 1)
@@ -499,17 +533,17 @@ def push_to_google_sheets(dict_rows: list[dict], matrix_2d: list[list], brand_2d
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
+            with urllib.request.urlopen(req, timeout=90) as resp:
                 body = resp.read().decode("utf-8", errors="ignore")[:180]
                 print(f"  Batch {b_idx + 1}/{total_batches} -> HTTP {resp.status} ({len(clean_dicts[s_idx:e_idx])} rows) | {body}")
         except urllib.error.HTTPError as e:
             err_body = e.read().decode("utf-8", errors="ignore")[:300]
             raise RuntimeError(f"Webhook HTTP {e.code} on batch {b_idx + 1}: {err_body}") from e
-        time.sleep(0.4)
+        time.sleep(0.5)
 
 
 if __name__ == "__main__":
-    d_rows, m_2d = collect_schema_aligned_leads()
+    d_rows, m_2d = collect_all_8000_plus_leads()
     b_2d, dist_2d = build_cross_tab_rollups(d_rows)
     push_to_google_sheets(d_rows, m_2d, b_2d, dist_2d)
     print(f"[DONE] Synced {len(d_rows)} 33-col rows, {len(b_2d)} brands, and {len(dist_2d)} distributors.")
