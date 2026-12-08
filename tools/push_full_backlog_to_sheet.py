@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
-Two-Tier Backlog & Verified Distributor Hit Streamer.
+Two-Tier Backlog & Verified Distributor Hit Streamer (v20.25 Compatible).
 Supports --wipe-first (invoked by master_orchestrator.py) while strictly enforcing
-the 954-brand IP blocklist, SP-API gating/hazmat filters, and true multi-pack unit economics.
+the 954-brand IP blocklist, numeric-brand guard, SP-API gating/hazmat filters,
+and true multi-pack unit economics.
 """
 import argparse
 import csv
@@ -23,6 +24,7 @@ DB_PATH = DATA_DIR / "hunter_engine.db"
 VERIFIED_CSV = DATA_DIR / "reports" / "cross_catalog_verified_hits.csv"
 BATCH_SIZE = int(os.getenv("SHEET_PUSH_BATCH_SIZE", "250"))
 MAX_BACKLOG_ROWS = int(os.getenv("MAX_BACKLOG_ROWS", "2500"))
+NUMERIC_BRAND_RE = re.compile(r"^[\d.,\s$%]+$")
 
 
 def load_blocked_brands() -> tuple[set[str], list[re.Pattern]]:
@@ -48,9 +50,27 @@ def load_blocked_brands() -> tuple[set[str], list[re.Pattern]]:
     return raw, patterns
 
 
+def sanitize_brand(raw_brand: str, title: str = "") -> str:
+    b = re.sub(r"^[=+\-@]+", "", str(raw_brand or "")).strip()
+    if not b or NUMERIC_BRAND_RE.match(b) or len(b) < 3 or b.startswith("#"):
+        if title:
+            first_tok = re.sub(r"^[=+\-@]+", "", title.split()[0]).strip(",.-:;()[]")
+            if len(first_tok) >= 3 and not NUMERIC_BRAND_RE.match(first_tok) and not first_tok.startswith("#"):
+                return first_tok
+        return ""
+    return b
+
+
 def is_blocked(brand: str, title: str, blocked_set: set[str], patterns: list[re.Pattern]) -> bool:
     b_norm = re.sub(r"\s+", " ", (brand or "").upper().strip())
-    if not b_norm or b_norm in blocked_set or b_norm in {"GENERIC", "UNKNOWN", "N/A", "NONE"}:
+    if (
+        not b_norm
+        or len(b_norm) < 3
+        or NUMERIC_BRAND_RE.match(b_norm)
+        or b_norm.startswith("#")
+        or b_norm in blocked_set
+        or b_norm in {"PRO", "GENERIC", "UNKNOWN", "UNBRANDED", "N/A", "NONE", "OEM"}
+    ):
         return True
     t_norm = re.sub(r"\s+", " ", (title or "").upper().strip())
     for pat in patterns:
@@ -123,6 +143,7 @@ def fetch_eligible_leads(
             "vendor": ["vendor", "matched_vendor", "supplier", "distributor"],
             "wholesale_cost": ["wholesale_cost", "unit_cost", "promo_unit_cost", "buy_cost", "cost"],
             "buy_box_price": ["current_bb", "buy_box_price", "buy_box", "avg90_bb", "effective_bb", "amazon_price"],
+            "avg90_bb": ["avg90_bb"],
             "net_profit": ["net_profit", "profit"],
             "monthly_velocity": ["monthly_sold", "monthly_velocity", "est_monthly_sales", "monthly_units"],
             "competitive_fba": ["competitive_fba", "fba_sellers", "fba_count"],
@@ -134,6 +155,7 @@ def fetch_eligible_leads(
             "gating_status": ["gating_status"],
             "sales_rank": ["sales_rank", "rank", "bsr"],
             "drops_90": ["drops_90", "sales_rank_drops_90"],
+            "category": ["category_id", "category"],
             "notes": ["notes", "match_notes"],
         }
 
@@ -164,7 +186,6 @@ def fetch_eligible_leads(
                             existing[k] = val
         conn.close()
 
-    # Ensure every CSV verified hit is present even if not yet in DB
     for asin, hit in verified_hits.items():
         existing = by_asin.setdefault(asin, {"asin": asin})
         for k, v in hit.items():
@@ -186,8 +207,8 @@ def fetch_eligible_leads(
             blocked_count += 1
             continue
 
-        brand = str(item.get("brand") or "").strip()
-        title = str(item.get("title") or "").strip()
+        title = re.sub(r"^[=+\-@]+", "", str(item.get("title") or "")).strip()
+        brand = sanitize_brand(str(item.get("brand") or ""), title)
         if is_blocked(brand, title, blocked_set, patterns):
             blocked_count += 1
             continue
@@ -196,6 +217,7 @@ def fetch_eligible_leads(
         vendor = (hit["vendor"] if hit and hit.get("vendor") else str(item.get("vendor") or "")).strip()
         raw_unit_cost = float((hit["wholesale_cost"] if hit and hit.get("wholesale_cost") else item.get("wholesale_cost")) or 0)
         buy_box = float((hit["buy_box_price"] if hit and hit.get("buy_box_price") else item.get("buy_box_price")) or 0)
+        avg90_bb = float(item.get("avg90_bb") or buy_box)
         if buy_box <= 0:
             continue
 
@@ -211,7 +233,6 @@ def fetch_eligible_leads(
         if true_wholesale_cost > 0:
             net_profit = round(buy_box - (buy_box * ref_pct) - fba_fee - true_wholesale_cost, 2)
             roi = net_profit / true_wholesale_cost
-            # Reject negative/thin multi-packs and bogus >250% ROI pack mismatches
             if net_profit < 2.00 or roi < 0.20 or roi > 2.50:
                 pack_filtered_count += 1
                 continue
@@ -224,7 +245,8 @@ def fetch_eligible_leads(
         sales_rank = int(float((hit["sales_rank"] if hit and hit.get("sales_rank") else item.get("sales_rank")) or 0))
         drops_90 = int(float(item.get("drops_90") or 0))
 
-        gate_tag = "OPEN" if "ALLOWED" in gate_raw else ("GATED" if "APPROVAL" in gate_raw else "UNCHECKED")
+        is_ungated = "YES" if ("ALLOWED" in gate_raw or "OPEN" in gate_raw or "UNGATED" in gate_raw) else "NO"
+        gate_tag = "OPEN" if is_ungated == "YES" else ("GATED" if "APPROVAL" in gate_raw else "UNCHECKED")
         notes = str(item.get("notes") or "").strip()
         if hit and vendor:
             notes = f"[{gate_tag} | Pack:{pack_count}] MATCHED ({hit['match_type']}) -> {vendor} | {hit['direct_url']}"
@@ -236,8 +258,14 @@ def fetch_eligible_leads(
             "title": title,
             "brand": brand,
             "vendor": vendor,
+            "category": str(item.get("category") or ""),
             "wholesale_cost": true_wholesale_cost,
+            "landed_bundle_cogs": true_wholesale_cost,
+            "vendor_unit_cost": round(raw_unit_cost, 2) if raw_unit_cost > 0 else 0.0,
             "buy_box_price": round(buy_box, 2),
+            "avg90_bb": round(avg90_bb, 2),
+            "referral_pct": ref_pct,
+            "fba_fee": fba_fee,
             "net_profit": net_profit,
             "monthly_velocity": vel,
             "competitive_fba": fba,
@@ -245,6 +273,8 @@ def fetch_eligible_leads(
             "pack_count": pack_count,
             "sales_rank": sales_rank,
             "drops_90": drops_90,
+            "is_ungated": is_ungated,
+            "is_hazmat": "NO",
             "notes": notes,
         }
         if vendor:
@@ -257,7 +287,7 @@ def fetch_eligible_leads(
     combined = verified_list + backlog_list[:MAX_BACKLOG_ROWS]
     print(
         f"[SheetPush] Prepared {len(combined)} clean leads ({len(verified_list)} distributor-matched + "
-        f"{len(combined) - len(verified_list)} backlog; blocked {blocked_count} IP/hazmat/ineligible rows, "
+        f"{len(combined) - len(verified_list)} backlog; blocked {blocked_count} IP/numeric/hazmat/ineligible rows, "
         f"filtered {pack_filtered_count} pack-mismatches).",
         flush=True,
     )
@@ -286,7 +316,7 @@ def post_json(payload_obj: dict) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--wipe-first", action="store_true", help="Clear unmapped backlog before streaming")
+    parser.add_argument("--wipe-first", action="store_true", help="Clear sheet before streaming fresh backlog")
     args, _ = parser.parse_known_args()
 
     blocked_set, patterns = load_blocked_brands()
@@ -297,7 +327,7 @@ def main() -> None:
 
     if args.wipe_first:
         try:
-            wipe_res = post_json({"action": "WIPE_BACKLOG"})
+            wipe_res = post_json({"action": "WIPE_AND_RESET", "skip_sync": True})
             print(f"[SheetPush] Wipe response: {wipe_res}", flush=True)
         except Exception as exc:
             print(f"[SheetPush] Wipe skipped ({exc}); proceeding with upsert.", flush=True)
