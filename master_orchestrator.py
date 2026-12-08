@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Master Orchestrator & Centralized Telegram Gateway (v7.9.4 Self-Healing Engine)
+Master Orchestrator & Centralized Telegram Gateway (v7.9.5 Self-Healing Engine)
 -------------------------------------------------------------------------------
 Supervises dedicated background workers, persistent volume state, and automated catalog ingestion:
 1. ReverseAmazonHunter         (tools/reverse_amazon_finder.py — 22 Low-Return Root Categories)
@@ -18,7 +18,7 @@ Supervises dedicated background workers, persistent volume state, and automated 
   - PeriodicZoroScoutWorker (auto-scans Zoro.com MRO portal every 12h with SP-API verification)
   - PeriodicSpecialtyScrapersWorker (auto-scrapes Atlantic Spice, JB Tools & Marlo Beauty every 12h)
   - PeriodicBeautyMultipackWorker (hunts 0-FBA Beauty multipacks >=58% ROI every 12h)
-  - PeriodicBacklogSheetSyncWorker (streams full Two-Tier 1,945+ lead backlog without 38-row wipes)
+  - PeriodicBacklogSheetSyncWorker (streams full 12,000-lead Two-Tier + unmapped backlog in 250-row batches without wipes)
   - PeriodicReorderWorker
 """
 
@@ -87,6 +87,7 @@ LEAD_DECISIONS_FILE = DATA_DIR / "lead_decisions.json"
 PRIMARY_IP_FILE = DATA_DIR / "ip_blocklist.json"
 FALLBACK_IP_FILE = ROOT_DIR / "data" / "ip_blocklist.json"
 SAVED_BUY_LIST_CSV = DATA_DIR / "saved_buy_list.csv"
+PERSISTENT_WIPE_MARKER = DATA_DIR / ".sheet_wiped_v2036"
 
 WHOLESALE_INCOMING = CATALOG_DIR / "wholesale_catalogs" / "incoming"
 WHOLESALE_INDEXED = CATALOG_DIR / "wholesale_catalogs" / "indexed"
@@ -143,7 +144,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(b'{"status":"healthy","service":"wholesale_mro_engine","engine":"v7_9_4_self_healing_orchestrator"}')
+            self.wfile.write(b'{"status":"healthy","service":"wholesale_mro_engine","engine":"v7_9_5_self_healing_orchestrator"}')
         else:
             self.send_response(404)
             self.end_headers()
@@ -642,7 +643,6 @@ def sync_distributor_database():
         except Exception as exc:
             logger.warning(f"Drive sync startup notice: {exc}")
 
-    # Ensure BCI Full Inventory workbook is indexed on startup if present
     bci_ingest = ROOT_DIR / "tools" / "ingest_bci_catalog.py"
     bci_index = WHOLESALE_INDEXED / "bci_normalized_index.csv"
     if bci_ingest.exists():
@@ -668,8 +668,9 @@ def sync_distributor_database():
 
 def run_startup_backlog_backfill():
     """
-    Streams the full Two-Tier Wholesale backlog (1,945+ leads) on startup using
-    tools/push_full_backlog_to_sheet.py so the live Google Sheet never gets stuck at 38 rows.
+    Streams the full 12,000-lead Two-Tier Wholesale + unmapped prospecting backlog
+    on startup using 250-row batches. Only passes --wipe-first if the persistent volume
+    marker does not yet exist so container restarts never wipe the sheet back to 100 rows.
     """
     webhook_url = get_verified_webhook_url()
     if not webhook_url:
@@ -678,35 +679,35 @@ def run_startup_backlog_backfill():
     try:
         backlog_script = ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"
         if backlog_script.exists():
-            logger.info("Launching Two-Tier Backlog Streamer on startup (push_full_backlog_to_sheet.py --wipe-first)...")
+            cmd = [sys.executable, "-u", str(backlog_script), "--batch-size", "250", "--max-leads", "12000"]
+            if not PERSISTENT_WIPE_MARKER.exists():
+                cmd.append("--wipe-first")
+                PERSISTENT_WIPE_MARKER.touch()
+            logger.info(f"Launching Full Backlog Streamer on startup: {' '.join(cmd)}")
             log_fp = open(SHEET_SYNC_LOG_FILE, "a")
-            subprocess.Popen(
-                [sys.executable, "-u", str(backlog_script), "--batch-size", "100", "--max-leads", "2000", "--wipe-first"],
-                stdout=log_fp,
-                stderr=log_fp,
-            )
+            subprocess.Popen(cmd, stdout=log_fp, stderr=log_fp)
     except Exception as exc:
         logger.warning(f"Startup backlog backfill notice: {exc}")
 
 
 def run_periodic_backlog_sheet_sync_worker():
-    """Periodically streams the full Two-Tier backlog to Google Sheets every 2h without 38-row wipes."""
+    """Periodically upserts the full 12,000-lead backlog to Google Sheets every 2h without wiping."""
     backlog_script = ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"
     if not backlog_script.exists():
         return
 
-    logger.info(f"Periodic Two-Tier Backlog Sheet Sync ACTIVE (Interval: {BACKLOG_SYNC_INTERVAL_SECONDS}s).")
+    logger.info(f"Periodic Full Backlog Sheet Sync ACTIVE (Interval: {BACKLOG_SYNC_INTERVAL_SECONDS}s).")
     while True:
         time.sleep(BACKLOG_SYNC_INTERVAL_SECONDS)
         try:
-            logger.info("Running scheduled Two-Tier Backlog sync to Google Sheets...")
+            logger.info("Running scheduled 12,000-lead Backlog upsert to Google Sheets...")
             with open(SHEET_SYNC_LOG_FILE, "a") as log_fp:
                 subprocess.run(
-                    [sys.executable, "-u", str(backlog_script), "--batch-size", "100", "--max-leads", "2000"],
+                    [sys.executable, "-u", str(backlog_script), "--batch-size", "250", "--max-leads", "12000"],
                     stdout=log_fp,
                     stderr=log_fp,
                     check=False,
-                    timeout=600,
+                    timeout=1800,
                 )
         except Exception as exc:
             logger.warning(f"Periodic backlog sync notice: {exc}")
@@ -1049,7 +1050,7 @@ def spawn_worker(cmd_args: list, log_file: Path) -> subprocess.Popen:
 
 
 def main():
-    logger.info(f"Initializing Master Pipeline Orchestrator v7.9.4 (DATA_DIR={DATA_DIR} | Webhook={get_verified_webhook_url()})...")
+    logger.info(f"Initializing Master Pipeline Orchestrator v7.9.5 (DATA_DIR={DATA_DIR} | Webhook={get_verified_webhook_url()})...")
 
     load_ip_blocklist_cached()
 
