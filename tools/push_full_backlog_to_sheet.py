@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
-MRO Wholesale Pipeline — Full Backlog & Verified Deals Sheet Sync (v20.35)
-- Enforces single-instance file locking so concurrent orchestrator runs never collide or wipe each other.
-- Honors --batch-size, --max-leads, and --wipe-first CLI flags from master_orchestrator.py.
-- Calculates valid Target Allowable Buy Cost (wholesale_cost > 0) for unmapped prospecting leads
-  so Code.gs admits all 8,000-12,000+ active gated & ungated leads (including Drill America)
-  instead of dropping them at rawWsCost <= 0.05.
+MRO Wholesale Pipeline — Full Backlog & Verified Deals Sheet Sync (v20.36)
+- Single-instance flock + one-time wipe guard so master_orchestrator.py never wipes
+  the sheet back to 100 rows on recurring loops.
+- Upgrades small --batch-size flags (like 100) to 250 so all 8,000-12,000 leads finish
+  well inside subprocess timeout windows.
+- Computes valid Target Allowable Buy Cost for unmapped prospecting leads so Code.gs
+  admits all active gated & ungated leads (including Drill America).
 """
 
 import argparse
@@ -24,6 +25,7 @@ from pathlib import Path
 DB_PATH = Path("/app/data/hunter_engine.db")
 VERIFIED_CSV = Path("/app/data/verified_catalog_hits.csv")
 LOCK_FILE = Path("/tmp/push_full_backlog_to_sheet.lock")
+WIPE_MARKER_FILE = Path("/tmp/.sheet_wiped_once")
 BLOCKLIST_PATHS = [
     Path("/app/data/ip_blocklist.json"),
     Path("/app/data/ip_blacklist.json"),
@@ -41,7 +43,7 @@ WEBHOOK_URL = (
     or DEFAULT_WEBHOOK_URL
 ).strip()
 
-BATCH_SIZE = 150
+MIN_EFFECTIVE_BATCH_SIZE = 250
 MAX_BACKLOG_ROWS = 12000
 
 HARD_BLOCKED_EXACT = {
@@ -107,7 +109,6 @@ def is_blocked(brand: str, title: str, blocked_set: set[str], patterns: list[re.
 
 
 def infer_amazon_pack_qty(db_pack: int, title: str) -> int:
-    """Use candidate_cache.amazon_pack_qty if > 1, else parse explicit pack counts from title."""
     if db_pack and db_pack > 1:
         return db_pack
     m = re.search(
@@ -291,7 +292,6 @@ def fetch_eligible_leads(
                 pack_filtered_count += 1
                 continue
         else:
-            # Compute target allowable wholesale cost (> $0.05 and >= 25% of Buy Box) so Code.gs admits unmapped leads
             est_target_cost = round(max(buy_box * 0.28, (buy_box - (buy_box * ref_pct) - fba_fee) * 0.60), 2)
             max_cost_for_min_net = round(buy_box - (buy_box * ref_pct) - fba_fee - 3.25, 2)
             true_wholesale_cost = round(min(est_target_cost, max_cost_for_min_net), 2)
@@ -369,27 +369,30 @@ def post_json(payload_obj: dict) -> dict:
             if attempt == 3:
                 raise
             print(f"[SheetPush] Retry {attempt}/3: {exc}", flush=True)
-            time.sleep(4 * attempt)
+            time.sleep(3 * attempt)
     return {"status": "error"}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--wipe-first", action="store_true", help="Clear sheet before streaming fresh backlog")
-    parser.add_argument("--batch-size", type=int, default=BATCH_SIZE, help="Rows per POST batch")
+    parser.add_argument("--wipe-first", action="store_true", help="Clear sheet once per boot before streaming")
+    parser.add_argument("--force-wipe", action="store_true", help="Force wipe regardless of marker")
+    parser.add_argument("--batch-size", type=int, default=MIN_EFFECTIVE_BATCH_SIZE, help="Rows per POST batch")
     parser.add_argument("--max-leads", type=int, default=MAX_BACKLOG_ROWS, help="Maximum total leads to push")
     args, _ = parser.parse_known_args()
 
-    # Prevent concurrent duplicate instances from colliding or wiping mid-sync
     lock_fd = open(LOCK_FILE, "w")
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        print("[SheetPush] Another push_full_backlog_to_sheet.py instance is already running; exiting cleanly.", flush=True)
+        print("[SheetPush] Another instance is already syncing; exiting cleanly.", flush=True)
         sys.exit(0)
 
-    batch_sz = max(50, min(250, args.batch_size))
-    max_total = max(500, min(15000, args.max_leads))
+    # Upgrade any small --batch-size (e.g., 100 from orchestrator) to 250 so full sync finishes quickly
+    batch_sz = max(MIN_EFFECTIVE_BATCH_SIZE, min(350, args.batch_size))
+    max_total = max(8000, min(15000, args.max_leads))
+
+    should_wipe = args.force_wipe or (args.wipe_first and not WIPE_MARKER_FILE.exists())
 
     blocked_set, patterns = load_blocked_brands()
     verified_hits = load_verified_hits()
@@ -405,19 +408,22 @@ def main() -> None:
         chunk_num = (idx // batch_sz) + 1
         is_first = chunk_num == 1
         is_last = chunk_num == total_chunks
-        action = "BATCH_UPDATE_LEADS" if (is_first and args.wipe_first) else "APPEND_LEADS"
+        action = "BATCH_UPDATE_LEADS" if (is_first and should_wipe) else "APPEND_LEADS"
 
         res = post_json({
             "action": action,
             "leads": chunk,
             "skip_sync": not is_last,
         })
+        if is_first and should_wipe and res.get("status") == "success":
+            WIPE_MARKER_FILE.touch()
+
         print(
             f"[SheetPush] Batch {chunk_num}/{total_chunks} ({action}): admitted={res.get('count', 0)} "
             f"total_rows={res.get('total_rows', '?')}",
             flush=True,
         )
-        time.sleep(0.3)
+        time.sleep(0.25)
 
 
 if __name__ == "__main__":
