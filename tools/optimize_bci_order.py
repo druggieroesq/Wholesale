@@ -3,8 +3,8 @@
 True-Economics AI Wholesale Portfolio & Multi-Brand/Category Ungating Optimizer for BCI.
 - Unions cross_catalog_verified_hits.csv AND direct normalized UPC/EAN matching from bci_normalized_index.csv.
 - Verifies live BCI stock (qty_on_hand >= order_qty) using exact columns (bci_item, unit_cost, case_qty, qty_on_hand).
-- Maximizes distinct Brands & Categories unlocked (10+ target) with 10-unit door-opener seeds,
-  while capping already-open & fast-moving restocks at a strict 30-day stock ceiling.
+- Phase 1 Quota: Guarantees 10+ distinct Brands & maximum Categories unlocked with 10-unit door-opener seeds.
+- Phase 2 Fill: Deploys remaining ~$5,000 budget into high-ROI 30-day restocks without exceeding 30-day stock max.
 """
 import argparse
 import csv
@@ -96,6 +96,7 @@ def optimize_order(
     budget: float,
     max_sku_share: float,
     target_days: int,
+    target_unlocks: int,
     max_per_brand: int,
     max_ungate_seed_cost: float,
 ) -> None:
@@ -103,7 +104,6 @@ def optimize_order(
     bci_by_upc, bci_by_item = load_bci_index()
     max_spend_per_sku = budget * max_sku_share
 
-    # Build unified raw candidate map keyed by ASIN from both verified CSV & direct BCI UPC join
     raw_matches: dict[str, dict] = {}
 
     if HITS_CSV.exists():
@@ -153,7 +153,7 @@ def optimize_order(
         "out_of_stock": 0,
         "pack_or_margin": 0,
         "high_unit_consumable": 0,
-        "too_expensive_or_slow_seed": 0,
+        "expensive_seed": 0,
     }
 
     for asin, m in raw_matches.items():
@@ -193,7 +193,7 @@ def optimize_order(
         true_net_profit = round(buy_box - (buy_box * ref_pct) - fba_fee - true_amz_unit_cost, 2)
         true_roi = true_net_profit / true_amz_unit_cost
 
-        if true_net_profit < 2.00 or true_roi < 0.22 or true_roi > 4.00:
+        if true_net_profit < 2.00 or true_roi < 0.22 or true_roi > 4.50:
             skipped["pack_or_margin"] += 1
             continue
 
@@ -212,26 +212,32 @@ def optimize_order(
         upc = bci_row.get("upc") or str(db_rec.get("upc") or "")
         cat_id = str(db_rec.get("category_id") or "GENERAL").strip()
 
-        # 30-day stock ceiling based on Buy Box share
+        # Strict 30-day stock ceiling for velocity restocks
         max_30d_units = max(2, math.floor(my_monthly_share * (target_days / 30.0)))
         desired_amz_units = max_30d_units
         order_role = "30D_RESTOCK"
 
+        # Allow 10-unit door-opener seeds for any non-consumable brand under max_ungate_seed_cost
         if is_gated and desired_amz_units < 10:
             ten_unit_cost = 10 * true_amz_unit_cost
-            est_days_10u = (10.0 / max(0.25, my_monthly_share)) * 30.0
-            if ten_unit_cost <= max_ungate_seed_cost and est_days_10u <= 120.0:
+            if ten_unit_cost <= max_ungate_seed_cost and my_monthly_share >= 1.0:
                 desired_amz_units = 10
                 order_role = "10U_UNGATE_SEED"
             else:
-                skipped["too_expensive_or_slow_seed"] += 1
+                skipped["expensive_seed"] += 1
                 continue
 
         raw_bci_units = desired_amz_units * amz_pack_qty
         bci_order_qty = math.ceil(raw_bci_units / bci_case_pack) * bci_case_pack
+
+        # Cap to available BCI QOH if QOH still meets 10-unit gate (or open restock)
         if bci_qoh < bci_order_qty:
-            skipped["out_of_stock"] += 1
-            continue
+            max_qoh_cases = (bci_qoh // bci_case_pack) * bci_case_pack
+            if max_qoh_cases // amz_pack_qty >= (10 if is_gated else 2):
+                bci_order_qty = max_qoh_cases
+            else:
+                skipped["out_of_stock"] += 1
+                continue
 
         final_amz_units = bci_order_qty // amz_pack_qty
         line_cost = round(final_amz_units * true_amz_unit_cost, 2)
@@ -247,8 +253,8 @@ def optimize_order(
         est_days_to_sell = round((final_amz_units / max(0.25, my_monthly_share)) * 30.0, 1)
 
         velocity_roi = true_roi * (30.0 / max(15.0, est_days_to_sell))
-        seed_efficiency = (220.0 / max(40.0, line_cost)) if order_role == "10U_UNGATE_SEED" else 1.0
-        ungate_bonus = 1.75 if is_gated else 1.0
+        seed_efficiency = (250.0 / max(45.0, line_cost)) if order_role == "10U_UNGATE_SEED" else 1.0
+        ungate_bonus = 2.00 if is_gated else 1.0
         score = velocity_roi * ungate_bonus * math.sqrt(seed_efficiency)
 
         check_url = (
@@ -281,21 +287,53 @@ def optimize_order(
             "Portfolio_Score": round(score, 4),
         })
 
-    candidates.sort(key=lambda x: x["Portfolio_Score"], reverse=True)
     selected = []
+    selected_asins: set[str] = set()
     seen_brands: dict[str, int] = {}
     seen_categories: set[str] = set()
     spent = 0.0
 
-    for item in candidates:
-        b_key = item["Brand"].upper()
-        if seen_brands.get(b_key, 0) >= max_per_brand:
-            continue
-        if spent + item["Line_Total_Cost"] <= budget:
-            selected.append(item)
-            seen_brands[b_key] = seen_brands.get(b_key, 0) + 1
-            seen_categories.add(item["Category"])
-            spent += item["Line_Total_Cost"]
+    # PASS 1: Prioritize distinct Brands AND new Categories first until target_unlocks (10+) is reached
+    remaining = sorted(candidates, key=lambda x: x["Portfolio_Score"], reverse=True)
+    while remaining and spent < budget:
+        best_idx = None
+        best_key = None
+        for idx, item in enumerate(remaining):
+            b_key = item["Brand"].upper()
+            if seen_brands.get(b_key, 0) >= 1:
+                continue
+            if spent + item["Line_Total_Cost"] > budget:
+                continue
+            is_new_cat = 1 if item["Category"] not in seen_categories else 0
+            # Favor new categories first while building the 10+ brand/category unlock set
+            rank_tuple = (is_new_cat if len(seen_brands) < target_unlocks else 0, item["Portfolio_Score"])
+            if best_key is None or rank_tuple > best_key:
+                best_key = rank_tuple
+                best_idx = idx
+        if best_idx is None:
+            break
+        chosen = remaining.pop(best_idx)
+        selected.append(chosen)
+        selected_asins.add(chosen["ASIN"])
+        b_key = chosen["Brand"].upper()
+        seen_brands[b_key] = 1
+        seen_categories.add(chosen["Category"])
+        spent += chosen["Line_Total_Cost"]
+
+    # PASS 2: Fill remaining budget up to ~$5,000 with top-scoring 2nd SKUs per brand (30d stock max)
+    if max_per_brand > 1 and spent < budget:
+        for item in sorted(candidates, key=lambda x: x["Portfolio_Score"], reverse=True):
+            if item["ASIN"] in selected_asins:
+                continue
+            b_key = item["Brand"].upper()
+            if seen_brands.get(b_key, 0) >= max_per_brand:
+                continue
+            if spent + item["Line_Total_Cost"] <= budget:
+                selected.append(item)
+                selected_asins.add(item["ASIN"])
+                seen_brands[b_key] = seen_brands.get(b_key, 0) + 1
+                seen_categories.add(item["Category"])
+                spent += item["Line_Total_Cost"]
 
     with open(OUT_CSV, "w", newline="", encoding="utf-8") as f:
         if selected:
@@ -305,11 +343,12 @@ def optimize_order(
 
     total_profit = sum(x["Expected_Total_Profit"] for x in selected)
     ungate_count = sum(1 for x in selected if x["Gate_Status"] != "ALLOWED")
-    print(f"\n=== TRUE-ECONOMICS BCI UNGATING & ROI PORTFOLIO (${budget:,.2f} Budget | {target_days}d Cap) ===")
+    print(f"\n=== TRUE-ECONOMICS BCI 10+ BRAND/CATEGORY UNLOCK PORTFOLIO (${budget:,.2f} Budget | {target_days}d Cap) ===")
     print(
         f"Unlocked Coverage: {len(selected)} SKUs across {len(seen_brands)} DISTINCT BRANDS & {len(seen_categories)} CATEGORIES "
-        f"(Filtered: {skipped['pack_or_margin']} pack/margin, {skipped['high_unit_consumable']} pet-consumables, "
-        f"{skipped['too_expensive_or_slow_seed']} >$280/slow-seed, {skipped['out_of_stock']} OOS, {skipped['not_eligible']} NOT_ELIGIBLE)"
+        f"(Target: {target_unlocks}+ unlocks | Filtered: {skipped['pack_or_margin']} pack/margin, "
+        f"{skipped['high_unit_consumable']} pet-consumables, {skipped['expensive_seed']} >${max_ungate_seed_cost:.0f}-seed, "
+        f"{skipped['out_of_stock']} OOS, {skipped['not_eligible']} NOT_ELIGIBLE)"
     )
     print(f"Total PO Spend: ${spent:,.2f} (${budget - spent:,.2f} buffer)")
     print(f"Expected Net Profit: ${total_profit:,.2f} ({(total_profit / max(1, spent)) * 100:.1f}% true blended ROI)")
@@ -325,10 +364,18 @@ def optimize_order(
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("--budget", type=float, default=2500.0, help="Total dollar budget for this BCI PO (default 2500)")
-    p.add_argument("--max-sku-share", type=float, default=0.25, help="Max fraction of budget per SKU (default 25%)")
+    p.add_argument("--budget", type=float, default=5000.0, help="Total dollar budget for this BCI PO (default 5000)")
+    p.add_argument("--max-sku-share", type=float, default=0.22, help="Max fraction of budget per SKU (default 22%)")
     p.add_argument("--days", type=int, default=30, help="Max days of supply for standard restocks (default 30)")
-    p.add_argument("--max-per-brand", type=int, default=1, help="Max SKUs per brand to maximize ungating breadth (default 1)")
-    p.add_argument("--max-seed-cost", type=float, default=280.0, help="Max dollar spend for a 10-unit ungating seed SKU (default 280)")
+    p.add_argument("--target-unlocks", type=int, default=12, help="Minimum distinct brands/categories to unlock first (default 12)")
+    p.add_argument("--max-per-brand", type=int, default=2, help="Max SKUs per brand after 10+ unlock pass (default 2)")
+    p.add_argument("--max-seed-cost", type=float, default=350.0, help="Max dollar spend for a 10-unit ungating seed SKU (default 350)")
     args = p.parse_args()
-    optimize_order(args.budget, args.max_sku_share, args.days, args.max_per_brand, args.max_seed_cost)
+    optimize_order(
+        args.budget,
+        args.max_sku_share,
+        args.days,
+        args.target_unlocks,
+        args.max_per_brand,
+        args.max_seed_cost,
+    )
