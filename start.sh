@@ -51,17 +51,16 @@ if old in txt:
 EOF
 fi
 
-if [ -f /app/tools/install_permanent_parity_guards.py ]; then
-  python3 -u /app/tools/install_permanent_parity_guards.py >> /app/data/reports/parity_guard.log 2>&1 || true
+if [ -f /app/tools/fix_and_sync_all.py ]; then
+  python3 -u /app/tools/fix_and_sync_all.py >> /app/data/reports/parity_guard.log 2>&1 || true
 fi
 
-if [ -f /app/tools/refresh_clean_sheet_bci.py ]; then
-  python3 -u /app/tools/refresh_clean_sheet_bci.py >> /app/data/reports/sheet_sync.log 2>&1 || true
+# 4. Launch weekly catalog refresh and background daemons cleanly
+WEEKLY_PID=""
+if [ -f /app/tools/weekly_catalog_refresh.py ]; then
+  python3 -u /app/tools/weekly_catalog_refresh.py >> /app/data/reports/weekly_refresh.log 2>&1 &
+  WEEKLY_PID=$!
 fi
-
-# 4. Launch background daemons cleanly with trap cleanup on container shutdown
-python3 -u /app/tools/auto_cross_catalog_matcher_daemon.py --interval 1800 > /app/data/reports/cross_catalog_daemon.log 2>&1 &
-MATCHER_PID=$!
 
 RESTRICTIONS_PID=""
 if [ -f /app/tools/sp_api_restrictions_daemon.py ]; then
@@ -73,8 +72,8 @@ VERIFIED_SYNC_PID=""
 (
   while true; do
     sleep 1800
-    if [ -f /app/tools/refresh_clean_sheet_bci.py ]; then
-      python3 -u /app/tools/refresh_clean_sheet_bci.py >> /app/data/reports/sheet_sync.log 2>&1 || true
+    if [ -f /app/tools/fix_and_sync_all.py ]; then
+      python3 -u /app/tools/fix_and_sync_all.py >> /app/data/reports/parity_guard.log 2>&1 || true
     elif [ -f /app/tools/sync_verified_hits_to_sheets.py ]; then
       python3 -u /app/tools/sync_verified_hits_to_sheets.py >> /app/data/reports/sheet_sync.log 2>&1 || true
     fi
@@ -88,7 +87,7 @@ if [ -f /app/tools/push_full_backlog_to_sheet.py ]; then
   SHEET_PID=$!
 fi
 
-trap "kill $MATCHER_PID $RESTRICTIONS_PID $VERIFIED_SYNC_PID $SHEET_PID 2>/dev/null || true" EXIT INT TERM
+trap "kill $WEEKLY_PID $RESTRICTIONS_PID $VERIFIED_SYNC_PID $SHEET_PID 2>/dev/null || true" EXIT INT TERM
 
 # 5. Launch primary foreground orchestrator
 exec python3 -u /app/master_orchestrator.py
