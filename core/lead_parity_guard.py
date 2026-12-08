@@ -1,5 +1,3 @@
-mkdir -p /app/core
-cat << 'EOF' > /app/core/lead_parity_guard.py
 import re
 from typing import Any, Dict, Optional, Tuple
 
