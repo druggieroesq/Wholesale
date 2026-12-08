@@ -35,7 +35,7 @@ EOF
 # 2. Sync all incoming wholesale CSV catalogs into indexed/
 cp -f /app/data/catalogs/wholesale_catalogs/incoming/*.csv /app/data/catalogs/wholesale_catalogs/indexed/ 2>/dev/null || true
 
-# 3. Defensive guards for typing.Optional and unlocked_at schema safety
+# 3. Defensive guards for typing.Optional, unlocked_at schema safety, and permanent catalog parity
 grep -q "Optional" /app/tools/auto_cross_catalog_matcher_daemon.py 2>/dev/null || \
   sed -i '1i from typing import Optional' /app/tools/auto_cross_catalog_matcher_daemon.py
 
@@ -49,6 +49,14 @@ new = '(prev["unlocked_at"] if (prev and "unlocked_at" in prev.keys() and prev["
 if old in txt:
     p.write_text(txt.replace(old, new))
 EOF
+fi
+
+if [ -f /app/tools/install_permanent_parity_guards.py ]; then
+  python3 -u /app/tools/install_permanent_parity_guards.py >> /app/data/reports/parity_guard.log 2>&1 || true
+fi
+
+if [ -f /app/tools/refresh_clean_sheet_bci.py ]; then
+  python3 -u /app/tools/refresh_clean_sheet_bci.py >> /app/data/reports/sheet_sync.log 2>&1 || true
 fi
 
 # 4. Launch background daemons cleanly with trap cleanup on container shutdown
@@ -65,7 +73,9 @@ VERIFIED_SYNC_PID=""
 (
   while true; do
     sleep 1800
-    if [ -f /app/tools/sync_verified_hits_to_sheets.py ]; then
+    if [ -f /app/tools/refresh_clean_sheet_bci.py ]; then
+      python3 -u /app/tools/refresh_clean_sheet_bci.py >> /app/data/reports/sheet_sync.log 2>&1 || true
+    elif [ -f /app/tools/sync_verified_hits_to_sheets.py ]; then
       python3 -u /app/tools/sync_verified_hits_to_sheets.py >> /app/data/reports/sheet_sync.log 2>&1 || true
     fi
   done
