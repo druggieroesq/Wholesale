@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
 """
-tools/reverse_amazon_finder.py (v20.18)
+tools/reverse_amazon_finder.py (v20.19)
 ---------------------------------------
-Reverse Amazon Hunter & Autonomous Sourcing Daemon (20,000-Lead Scale + Brand Concentration Edition):
+Reverse Amazon Hunter & Autonomous Sourcing Daemon (20,000-Lead Scale + 10-lb Standard-Size Edition):
 1. 22 Low-Return Commercial & Consumable Root Categories (< 5.0% FBA Return Rate)
 2. Expanded 5-Slice Keepa Product Finder (BSR 500 to 115,000 | 0-4 FBA | 2-15 Total Sellers):
-   - Directly filters `current_COUNT_FBA_lte: 4` so Keepa stops wasting tokens on 1-FBA listings
-   - Unlocks deep-tail 0-FBA + 3-15 FBM wholesale listings up to BSR 115,000
-   - Scales backlog push ceiling to `--max-leads 20000` so Brand Opportunity Matrix aggregates full brand depth
-3. Multipack Loophole + Two-Tier Profit Gates:
-   - Verified Multipack Loophole (Pack >= 2): >= $2.25/unit net profit, >= $180/mo pool, 0 (>=2 FBM) or 2-4 FBA
-   - Verified Single-Unit Catalog Match (Pack == 1): >= $3.00/unit net profit, >= $250/mo pool, 0 (>=3 FBM) or 2-4 FBA
-   - Caches qualifying unmapped Keepa discoveries into candidate_cache so push_full_backlog_to_sheet.py
+  - Directly filters `current_COUNT_FBA_lte: 4` so Keepa stops wasting tokens on 1-FBA listings
+  - Unlocks deep-tail 0-FBA + 3-15 FBM wholesale listings up to BSR 115,000
+  - Scales backlog push ceiling to `--max-leads 20000` so Brand Opportunity Matrix aggregates full brand depth
+3. Strict 10.0-lb & Large Standard-Size (18" x 14" x 8") Enforcement:
+  - Blocks heavy/bulky bags, soil, litter, pitch forks, crates, and multipacks exceeding 10.0 lbs
+4. Multipack Loophole + Two-Tier Profit Gates:
+  - Verified Multipack Loophole (Pack >= 2): >= $2.25/unit net profit, >= $180/mo pool, 0 (>=2 FBM) or 2-4 FBA
+  - Verified Single-Unit Catalog Match (Pack == 1): >= $3.00/unit net profit, >= $250/mo pool, 0 (>=3 FBM) or 2-4 FBA
+  - Caches qualifying unmapped Keepa discoveries into candidate_cache so push_full_backlog_to_sheet.py
      can evaluate them against >= $5.00/unit & >= $500/mo pool gates up to 20,000 leads.
-4. Recursive Catalog Indexer across all subfolders + 925-brand Unicode-normalized IP/PL shield + Media Gate awareness.
+5. Recursive Catalog Indexer across all subfolders + 925-brand Unicode-normalized IP/PL shield + Media Gate awareness.
 """
 
 import os
@@ -74,7 +76,12 @@ PRIMARY_IP_FILE = DATA_DIR / "ip_blocklist.json"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 CATALOG_BASE_DIR.mkdir(parents=True, exist_ok=True)
 
-STRICT_MAX_WEIGHT_LBS = 20.0
+# Permanent 10.0 lb & Large Standard-Size Limits (prevents oversized FBA & freight penalties)
+STRICT_MAX_WEIGHT_LBS = 10.0
+STRICT_MAX_LONGEST_IN = 18.0
+STRICT_MAX_MEDIAN_IN = 14.0
+STRICT_MAX_SHORTEST_IN = 8.0
+
 STRICT_MIN_WHOLESALE_COST = 0.50
 STRICT_MAX_WHOLESALE_COST = 85.00
 MIN_REVIEW_RATING = 3.8
@@ -106,6 +113,14 @@ HIGH_RETURN_TITLE_RE = re.compile(
     r"\b(shirt|t-shirt|hoodie|jacket|pants|shorts|leggings|socks|shoes|sneakers|boots|"
     r"sandals|slippers|hat|beanie|gloves apparel|jersey|dress|skirt|bra|underwear|"
     r"ceiling fan|chandelier|pendant light|floor lamp|table lamp|area rug|curtain|bedsheet)\b",
+    re.IGNORECASE
+)
+
+# Block heavy, bulky, and oversized items even when Keepa packageWeight is missing
+OVERSIZE_HEAVY_RE = re.compile(
+    r"\b(potting\s*soil|planting\s*mix|mulch|litter|peat|manure|gravel|sand|rock|salt|"
+    r"cu\s*ft|cubic\s*feet|pitch\s*fork|shovel|rake|wheelbarrow|kennel|crate|"
+    r"50\s*lb|40\s*lb|35\s*lb|30\s*lb|25\s*lb|20\s*lb|15\s*lb|5\s*gal)\b",
     re.IGNORECASE
 )
 
@@ -412,16 +427,18 @@ class DatabaseManager:
                 INSERT INTO candidate_cache (
                     asin, title, brand, category_id, upc, ean, mpn, sales_rank,
                     drops_90, monthly_sold, avg90_bb, current_bb, weight_lbs,
-                    referral_pct, fba_fee, num_sellers, amazon_pack_qty,
+                    max_dim_in, referral_pct, fba_fee, num_sellers, amazon_pack_qty,
                     is_hazmat, last_evaluated, status, drop_reason,
                     wholesale_cost, matched_vendor
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(asin) DO UPDATE SET
                     sales_rank = excluded.sales_rank,
                     drops_90 = excluded.drops_90,
                     monthly_sold = excluded.monthly_sold,
                     avg90_bb = excluded.avg90_bb,
                     current_bb = excluded.current_bb,
+                    weight_lbs = excluded.weight_lbs,
+                    max_dim_in = excluded.max_dim_in,
                     num_sellers = excluded.num_sellers,
                     amazon_pack_qty = excluded.amazon_pack_qty,
                     last_evaluated = excluded.last_evaluated,
@@ -434,7 +451,7 @@ class DatabaseManager:
                 data.get("upc", ""), data.get("ean", ""), data.get("mpn", ""), data.get("sales_rank", 0),
                 data.get("drops_90", 0), data.get("monthly_sold", 0), data.get("avg90_bb", 0.0),
                 data.get("current_bb", 0.0), data.get("weight_lbs", 0.0),
-                data.get("referral_pct", 0.15), data.get("fba_fee", 4.15),
+                data.get("max_dim_in", 0.0), data.get("referral_pct", 0.15), data.get("fba_fee", 4.15),
                 data.get("num_sellers", 0), data.get("amazon_pack_qty", 1),
                 1 if data.get("is_hazmat") else 0, now, status, drop_reason,
                 data.get("wholesale_cost"), data.get("matched_vendor")
@@ -479,7 +496,7 @@ class IndustrialCatalogEngine:
         self.catalog_brand_mpns: Dict[str, Dict[str, Any]] = {}
 
     def build_index(self):
-        logger.info("Recursively indexing all distributor catalogs (MSC Direct, Midland Metal, Ferguson, Fastenal, MRO, Beauty, Frontier Co-op, Atlantic Spice, EE Dist, PetEdge)...")
+        logger.info("Recursively indexing all distributor catalogs (MSC Direct, Midland Metal, Ferguson, Fastenal, MRO, Beauty, Frontier Co-op, Atlantic Spice, EE Dist, PetEdge, BCI)...")
         self.catalog_barcodes.clear()
         self.catalog_brand_mpns.clear()
 
@@ -624,6 +641,10 @@ class ReverseAmazonHunter:
             self.db.cache_candidate(asin, {"title": title, "brand": brand}, "HIGH_RETURN_CATEGORY", "Apparel/Footwear/Decor high-return item")
             return None
 
+        if OVERSIZE_HEAVY_RE.search(title):
+            self.db.cache_candidate(asin, {"title": title, "brand": brand}, "OVERWEIGHT", "Heavy/oversize keyword filter")
+            return None
+
         stats = product.get("stats") or {}
         current_prices = stats.get("current") or []
         avg90_prices = stats.get("avg90") or []
@@ -647,9 +668,30 @@ class ReverseAmazonHunter:
         if monthly_units < 25:
             return None
 
-        pkg_weight_g = product.get("packageWeight") or 0
+        pkg_weight_g = product.get("packageWeight") or product.get("itemWeight") or 0
         weight_lbs = round(pkg_weight_g / 453.592, 2)
-        if weight_lbs > STRICT_MAX_WEIGHT_LBS:
+        dims_in = sorted(
+            [
+                round((product.get("packageLength") or 0) / 25.4, 2),
+                round((product.get("packageWidth") or 0) / 25.4, 2),
+                round((product.get("packageHeight") or 0) / 25.4, 2),
+            ],
+            reverse=True,
+        )
+        max_dim_in = dims_in[0]
+
+        if (
+            weight_lbs > STRICT_MAX_WEIGHT_LBS
+            or dims_in[0] > STRICT_MAX_LONGEST_IN
+            or dims_in[1] > STRICT_MAX_MEDIAN_IN
+            or dims_in[2] > STRICT_MAX_SHORTEST_IN
+        ):
+            self.db.cache_candidate(
+                asin,
+                {"title": title, "brand": brand, "weight_lbs": weight_lbs, "max_dim_in": max_dim_in},
+                "OVERWEIGHT",
+                f"Exceeds 10lb / standard-size ({weight_lbs}lb, {dims_in[0]}x{dims_in[1]}x{dims_in[2]}in)",
+            )
             return None
 
         curr_bb_cents = current_prices[18] if len(current_prices) > 18 and current_prices[18] and current_prices[18] > 0 else 0
@@ -683,6 +725,16 @@ class ReverseAmazonHunter:
             self.db.cache_candidate(asin, {"title": title, "brand": brand}, "STRUCTURAL_REJECT", f"Pack qty {amazon_pack_qty} exceeds 48-unit ceiling")
             return None
 
+        total_pack_weight_lbs = round(weight_lbs * amazon_pack_qty, 2)
+        if total_pack_weight_lbs > STRICT_MAX_WEIGHT_LBS:
+            self.db.cache_candidate(
+                asin,
+                {"title": title, "brand": brand, "weight_lbs": total_pack_weight_lbs, "max_dim_in": max_dim_in},
+                "OVERWEIGHT",
+                f"Multipack weight {total_pack_weight_lbs}lb > {STRICT_MAX_WEIGHT_LBS}lb",
+            )
+            return None
+
         upc_list = product.get("upcList") or []
         ean_list = product.get("eanList") or []
         codes = list(set([str(c) for c in (upc_list + ean_list) if c]))
@@ -709,14 +761,15 @@ class ReverseAmazonHunter:
 
         s_meta = SECTOR_DEFINITIONS.get(sector_id, {"ref_fee": 0.15, "name": "Commercial Wholesale"})
         referral_fee = round(buy_box_price * s_meta["ref_fee"], 2)
-        fba_fee = round(3.86 + (weight_lbs * 0.45), 2)
+        fba_fee = round(3.86 + (total_pack_weight_lbs * 0.45), 2)
 
         base_meta = {
             "title": title, "brand": brand, "category_id": sector_id,
             "upc": primary_upc, "mpn": str(part_num), "sales_rank": current_bsr,
             "is_hazmat": is_hazmat, "monthly_sold": monthly_units,
             "drops_90": drops_90, "avg90_bb": avg90_bb, "current_bb": current_bb,
-            "weight_lbs": weight_lbs, "referral_pct": s_meta["ref_fee"], "fba_fee": fba_fee,
+            "weight_lbs": total_pack_weight_lbs, "max_dim_in": max_dim_in,
+            "referral_pct": s_meta["ref_fee"], "fba_fee": fba_fee,
             "num_sellers": total_sellers, "amazon_pack_qty": amazon_pack_qty
         }
 
@@ -750,7 +803,7 @@ class ReverseAmazonHunter:
         logistics = get_logistics_profile(vendor)
         multipack_prep_buffer = 0.75 if is_multipack_loophole else 0.00
         prep_base = logistics["prep_base"] + (0.60 if is_hazmat else 0.0) + multipack_prep_buffer
-        inbound_freight = round(weight_lbs * (logistics["freight_per_lb"] + (0.20 if is_hazmat else 0.0)), 2)
+        inbound_freight = round(total_pack_weight_lbs * (logistics["freight_per_lb"] + (0.20 if is_hazmat else 0.0)), 2)
         total_prep = round(prep_base + inbound_freight + 0.27, 2)
 
         total_overhead = referral_fee + fba_fee + total_prep + round(buy_box_price * 0.03, 2)
@@ -794,7 +847,7 @@ class ReverseAmazonHunter:
             "monthly_units": monthly_units, "our_share_velocity": int(effective_share_velocity),
             "competitive_fba": competitive_fba, "total_sellers": total_sellers,
             "drops_90": drops_90, "pack_count": amazon_pack_qty,
-            "days_to_fba": days_to_fba, "is_hazmat": is_hazmat, "weight_lbs": weight_lbs,
+            "days_to_fba": days_to_fba, "is_hazmat": is_hazmat, "weight_lbs": total_pack_weight_lbs,
             "order_url": f"https://www.amazon.com/dp/{asin}",
             "seller_check_url": f"https://sellercentral.amazon.com/product-search/search?q={asin}",
             "seller_approval_url": f"https://sellercentral.amazon.com/hz/approvalrequest/restrictions/approve?asin={asin}",
@@ -895,7 +948,7 @@ class ReverseAmazonHunter:
         return []
 
     def run_sweep(self):
-        logger.info("Executing 5-slice expanded sweep across 22 low-return categories (BSR 500–115k | 0–4 FBA | up to 20k backlog sync)...")
+        logger.info("Executing 5-slice expanded sweep across 22 low-return categories (BSR 500–115k | 0–4 FBA | <= 10.0 lbs standard-size)...")
         if not KEEPA_API_KEY:
             logger.warning("No KEEPA_API_KEY configured.")
             return
@@ -966,7 +1019,7 @@ class ReverseAmazonHunter:
                 logger.debug(f"Post-sweep backlog sync notice: {exc}")
 
     def start(self):
-        logger.info("Hunter Engine v20.18 Active — 22 Low-Return Root Categories + 5 BSR/FBA Slices + Multipack Loophole + 925-Brand Shield + 20k Backlog Sync.")
+        logger.info("Hunter Engine v20.19 Active — 22 Low-Return Root Categories + 5 BSR/FBA Slices + <=10lb Standard-Size + 925-Brand Shield.")
         while True:
             try:
                 self.run_sweep()
