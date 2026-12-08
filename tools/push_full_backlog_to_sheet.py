@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """
-MRO Wholesale Pipeline — Full Backlog & Verified Deals Sheet Sync (v20.36)
-- Single-instance flock + one-time wipe guard so master_orchestrator.py never wipes
-  the sheet back to 100 rows on recurring loops.
-- Upgrades small --batch-size flags (like 100) to 250 so all 8,000-12,000 leads finish
-  well inside subprocess timeout windows.
-- Computes valid Target Allowable Buy Cost for unmapped prospecting leads so Code.gs
-  admits all active gated & ungated leads (including Drill America).
+MRO Wholesale Pipeline — Uncapped Continuous Growth Sheet Sync (v20.37)
+- Never wipes existing leads on the sheet (100% non-destructive APPEND_LEADS).
+- Tracks synced ASINs in SQLite (sheet_synced_leads) so after the initial 12,000+ lead
+  load, every subsequent sweep appends ONLY newly discovered ASINs in seconds—allowing
+  the pipeline and Brand Opportunity Matrix to grow continuously without limits.
 """
 
 import argparse
@@ -18,14 +16,13 @@ import re
 import sqlite3
 import sys
 import time
-import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 DB_PATH = Path("/app/data/hunter_engine.db")
 VERIFIED_CSV = Path("/app/data/verified_catalog_hits.csv")
 LOCK_FILE = Path("/tmp/push_full_backlog_to_sheet.lock")
-WIPE_MARKER_FILE = Path("/tmp/.sheet_wiped_once")
 BLOCKLIST_PATHS = [
     Path("/app/data/ip_blocklist.json"),
     Path("/app/data/ip_blacklist.json"),
@@ -43,8 +40,8 @@ WEBHOOK_URL = (
     or DEFAULT_WEBHOOK_URL
 ).strip()
 
-MIN_EFFECTIVE_BATCH_SIZE = 250
-MAX_BACKLOG_ROWS = 12000
+DEFAULT_BATCH_SIZE = 250
+DEFAULT_MAX_LEADS = 50000
 
 HARD_BLOCKED_EXACT = {
     "LITTLE GIANT",
@@ -146,11 +143,41 @@ def load_verified_hits() -> dict[str, dict]:
     return hits
 
 
+def ensure_sync_tracking_table(conn: sqlite3.Connection) -> set[str]:
+    cur = conn.cursor()
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sheet_synced_leads (
+            asin TEXT PRIMARY KEY,
+            brand TEXT,
+            vendor TEXT,
+            synced_at TEXT
+        )
+        """
+    )
+    conn.commit()
+    rows = cur.execute("SELECT asin FROM sheet_synced_leads").fetchall()
+    return {str(r[0]).strip().upper() for r in rows if r and r[0]}
+
+
+def record_synced_asins(conn: sqlite3.Connection, batch: list[dict]) -> None:
+    if not batch:
+        return
+    now_iso = datetime.now(timezone.utc).isoformat()
+    cur = conn.cursor()
+    cur.executemany(
+        "INSERT OR REPLACE INTO sheet_synced_leads (asin, brand, vendor, synced_at) VALUES (?, ?, ?, ?)",
+        [(item["asin"], item["brand"], item["vendor"], now_iso) for item in batch],
+    )
+    conn.commit()
+
+
 def fetch_eligible_leads(
     blocked_set: set[str],
     patterns: list[re.Pattern],
     verified_hits: dict[str, dict],
-    max_backlog: int = MAX_BACKLOG_ROWS,
+    already_synced: set[str],
+    max_leads: int = DEFAULT_MAX_LEADS,
 ) -> list[dict]:
     by_asin: dict[str, dict] = {}
     if DB_PATH.exists():
@@ -162,7 +189,15 @@ def fetch_eligible_leads(
             if t in tables
         ] + [
             t for t in tables
-            if t not in {"candidate_cache", "verified_deals", "sourcing_backlog", "keepa_candidates", "asin_candidates", "sqlite_sequence"}
+            if t not in {
+                "candidate_cache",
+                "verified_deals",
+                "sourcing_backlog",
+                "keepa_candidates",
+                "asin_candidates",
+                "sheet_synced_leads",
+                "sqlite_sequence",
+            }
         ]
 
         col_aliases = {
@@ -225,9 +260,13 @@ def fetch_eligible_leads(
     verified_list: list[dict] = []
     backlog_list: list[dict] = []
     blocked_count = 0
-    pack_filtered_count = 0
+    skipped_already_synced = 0
 
     for asin, item in by_asin.items():
+        if asin in already_synced:
+            skipped_already_synced += 1
+            continue
+
         if int(float(item.get("is_hazmat") or 0)) == 1:
             blocked_count += 1
             continue
@@ -256,7 +295,7 @@ def fetch_eligible_leads(
         raw_unit_cost = float((hit["wholesale_cost"] if hit and hit.get("wholesale_cost") else item.get("wholesale_cost")) or 0)
         buy_box = float((hit["buy_box_price"] if hit and hit.get("buy_box_price") else item.get("buy_box_price")) or 0)
         avg90_bb = float(item.get("avg90_bb") or buy_box)
-        if buy_box < 13.50:
+        if buy_box < 12.00:
             continue
 
         pack_count = infer_amazon_pack_qty(int(float(item.get("pack_count") or 1)), title)
@@ -271,9 +310,9 @@ def fetch_eligible_leads(
         if raw_vel > 0:
             vel = raw_vel
         elif drops_90 > 0:
-            vel = max(15, round((drops_90 / 3.0) * 1.15))
-        elif 0 < sales_rank <= 250000:
-            vel = 20
+            vel = max(5, round((drops_90 / 3.0) * 1.15))
+        elif 0 < sales_rank <= 500000:
+            vel = 10
         else:
             continue
 
@@ -288,18 +327,17 @@ def fetch_eligible_leads(
             true_wholesale_cost = round((raw_unit_cost * pack_count) + prep_fee, 2)
             net_profit = round(buy_box - (buy_box * ref_pct) - fba_fee - true_wholesale_cost, 2)
             roi = net_profit / true_wholesale_cost if true_wholesale_cost > 0 else 0.0
-            if net_profit < 2.25 or roi < 0.18 or roi > 3.50:
-                pack_filtered_count += 1
+            if net_profit < 2.00 or roi < 0.15 or roi > 3.50:
                 continue
         else:
-            est_target_cost = round(max(buy_box * 0.28, (buy_box - (buy_box * ref_pct) - fba_fee) * 0.60), 2)
-            max_cost_for_min_net = round(buy_box - (buy_box * ref_pct) - fba_fee - 3.25, 2)
+            est_target_cost = round(max(buy_box * 0.25, (buy_box - (buy_box * ref_pct) - fba_fee) * 0.62), 2)
+            max_cost_for_min_net = round(buy_box - (buy_box * ref_pct) - fba_fee - 2.25, 2)
             true_wholesale_cost = round(min(est_target_cost, max_cost_for_min_net), 2)
             if true_wholesale_cost <= 0.50:
                 continue
             raw_unit_cost = round(true_wholesale_cost / pack_count, 2)
             net_profit = round(buy_box - (buy_box * ref_pct) - fba_fee - true_wholesale_cost, 2)
-            if net_profit < 3.00:
+            if net_profit < 2.00:
                 continue
 
         is_ungated = "YES" if ("ALLOWED" in gate_raw or "OPEN" in gate_raw or "UNGATED" in gate_raw) else "NO"
@@ -343,11 +381,11 @@ def fetch_eligible_leads(
 
     verified_list.sort(key=lambda x: x["monthly_velocity"], reverse=True)
     backlog_list.sort(key=lambda x: x["monthly_velocity"], reverse=True)
-    combined = verified_list + backlog_list[:max_backlog]
+    combined = (verified_list + backlog_list)[:max_leads]
     print(
-        f"[SheetPush] Prepared {len(combined)} clean leads ({len(verified_list)} distributor-matched + "
-        f"{len(combined) - len(verified_list)} unmapped prospecting; blocked {blocked_count} IP/numeric/hazmat/ineligible rows, "
-        f"filtered {pack_filtered_count} pack-mismatches).",
+        f"[SheetPush] Prepared {len(combined)} NEW leads ({len(verified_list)} distributor-matched + "
+        f"{len(backlog_list)} unmapped prospecting | skipped {skipped_already_synced} already-synced, "
+        f"blocked {blocked_count} IP/hazmat/ineligible).",
         flush=True,
     )
     return combined
@@ -375,55 +413,63 @@ def post_json(payload_obj: dict) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--wipe-first", action="store_true", help="Clear sheet once per boot before streaming")
-    parser.add_argument("--force-wipe", action="store_true", help="Force wipe regardless of marker")
-    parser.add_argument("--batch-size", type=int, default=MIN_EFFECTIVE_BATCH_SIZE, help="Rows per POST batch")
-    parser.add_argument("--max-leads", type=int, default=MAX_BACKLOG_ROWS, help="Maximum total leads to push")
+    parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE, help="Rows per POST batch")
+    parser.add_argument("--max-leads", type=int, default=DEFAULT_MAX_LEADS, help="Maximum new leads to append per run")
+    parser.add_argument("--reset-tracker", action="store_true", help="Re-evaluate all DB ASINs without wiping sheet")
     args, _ = parser.parse_known_args()
 
     lock_fd = open(LOCK_FILE, "w")
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        print("[SheetPush] Another instance is already syncing; exiting cleanly.", flush=True)
+        print("[SheetPush] Another sync instance is already running; exiting cleanly.", flush=True)
         sys.exit(0)
 
-    # Upgrade any small --batch-size (e.g., 100 from orchestrator) to 250 so full sync finishes quickly
-    batch_sz = max(MIN_EFFECTIVE_BATCH_SIZE, min(350, args.batch_size))
-    max_total = max(8000, min(15000, args.max_leads))
+    batch_sz = max(200, min(350, args.batch_size))
+    max_total = max(12000, args.max_leads)
 
-    should_wipe = args.force_wipe or (args.wipe_first and not WIPE_MARKER_FILE.exists())
+    conn = sqlite3.connect(str(DB_PATH))
+    if args.reset_tracker:
+        conn.execute("DROP TABLE IF EXISTS sheet_synced_leads")
+        conn.commit()
+    already_synced = ensure_sync_tracking_table(conn)
 
     blocked_set, patterns = load_blocked_brands()
     verified_hits = load_verified_hits()
-    leads = fetch_eligible_leads(blocked_set, patterns, verified_hits, max_backlog=max_total)
+    leads = fetch_eligible_leads(
+        blocked_set,
+        patterns,
+        verified_hits,
+        already_synced=already_synced,
+        max_leads=max_total,
+    )
     if not leads:
+        print("[SheetPush] No new unsynced ASINs to append right now.", flush=True)
+        conn.close()
         return
 
-    leads = leads[:max_total]
     total_chunks = (len(leads) + batch_sz - 1) // batch_sz
-
     for idx in range(0, len(leads), batch_sz):
         chunk = leads[idx : idx + batch_sz]
         chunk_num = (idx // batch_sz) + 1
-        is_first = chunk_num == 1
         is_last = chunk_num == total_chunks
-        action = "BATCH_UPDATE_LEADS" if (is_first and should_wipe) else "APPEND_LEADS"
 
         res = post_json({
-            "action": action,
+            "action": "APPEND_LEADS",
             "leads": chunk,
             "skip_sync": not is_last,
         })
-        if is_first and should_wipe and res.get("status") == "success":
-            WIPE_MARKER_FILE.touch()
+        if res.get("status") == "success":
+            record_synced_asins(conn, chunk)
 
         print(
-            f"[SheetPush] Batch {chunk_num}/{total_chunks} ({action}): admitted={res.get('count', 0)} "
+            f"[SheetPush] Batch {chunk_num}/{total_chunks} (APPEND_LEADS): admitted={res.get('count', 0)} "
             f"total_rows={res.get('total_rows', '?')}",
             flush=True,
         )
         time.sleep(0.25)
+
+    conn.close()
 
 
 if __name__ == "__main__":
