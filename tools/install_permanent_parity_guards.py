@@ -1,4 +1,3 @@
-cat << 'EOF' > /app/tools/install_permanent_parity_guards.py
 import os
 import re
 import json
