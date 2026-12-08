@@ -1,4 +1,3 @@
-cat << 'EOF' > /app/data/build_bci_po_fast.py
 import csv
 import math
 import sqlite3
