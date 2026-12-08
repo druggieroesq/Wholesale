@@ -1,6 +1,5 @@
 import csv
 import os
-import re
 import signal
 import sqlite3
 import subprocess
@@ -10,179 +9,19 @@ from pathlib import Path
 import requests
 
 sys.path.insert(0, "/app")
+from core.lead_parity_guard import (
+    enforce_catalog_parity,
+    extract_pack_qty,
+    is_blocked_media_or_heavy,
+    sanitize_webhook_lead,
+)
 
 DB_PATH = "/app/data/hunter_engine.db"
 BCI_CSV = "/app/data/catalogs/wholesale_catalogs/indexed/bci_normalized_index.csv"
 CLEAN_CSV = "/app/data/bci_clean_verified.csv"
-GUARD_PATH = Path("/app/core/lead_parity_guard.py")
-
-GUARD_CODE = '''import re
-from typing import Any, Dict, Optional, Tuple
-
-MEDIA_TITLE_RE = re.compile(
-    r"\\b(blu-?ray|dvd|4k\\s*uhd|ultra\\s*hd|box\\s*set|complete\\s*series|season\\s*\\d+|feature\\s*film|widescreen|soundtrack|vinyl\\s*lp)\\b",
-    re.I,
-)
-HEAVY_TITLE_RE = re.compile(
-    r"\\b(50\\s*lb|60\\s*lb|70\\s*lb|80\\s*lb|100\\s*lb|3\\s*cu\\s*ft|5\\s*gal|55\\s*gal)\\b",
-    re.I,
-)
-SIZE_UNIT_RE = re.compile(
-    r"(\\d+(?:\\.\\d+)?)\\s*(oz|fl\\s*oz|lb|lbs|pound|gal|gallon|qt|quart)\\b",
-    re.I,
-)
-PACK_TITLE_RE = re.compile(
-    r"(?:(\\d{1,2})\\s*[- ]*(?:pack|pk|count|ct|pcs|pieces|set|bundle)|pack\\s*of\\s*(\\d{1,2})|set\\s*of\\s*(\\d{1,2}))",
-    re.I,
-)
 
 
-def extract_pack_qty(title: str, explicit_qty: Any = 1) -> int:
-    try:
-        eq = int(float(explicit_qty or 1))
-    except (TypeError, ValueError):
-        eq = 1
-    if 2 <= eq <= 48:
-        return eq
-    m = PACK_TITLE_RE.search(str(title or ""))
-    if m:
-        val = int(m.group(1) or m.group(2) or m.group(3))
-        if 2 <= val <= 48:
-            return val
-    return 1
-
-
-def extract_oz_equivalent(text: str) -> float:
-    m = SIZE_UNIT_RE.search(str(text or ""))
-    if not m:
-        return 0.0
-    val = float(m.group(1))
-    unit = m.group(2).lower().replace(" ", "")
-    if unit in ("oz", "floz"):
-        return val
-    if unit in ("lb", "lbs", "pound"):
-        return val * 16.0
-    if unit in ("gal", "gallon"):
-        return val * 128.0
-    if unit in ("qt", "quart"):
-        return val * 32.0
-    return 0.0
-
-
-def is_blocked_media_or_heavy(title: str, category: str = "") -> bool:
-    t = str(title or "")
-    c = str(category or "").lower()
-    if "movies & tv" in c or "cds & vinyl" in c:
-        return True
-    if MEDIA_TITLE_RE.search(t) or HEAVY_TITLE_RE.search(t):
-        return True
-    return False
-
-
-def enforce_catalog_parity(
-    amz_title: str,
-    dist_title: str,
-    unit_cost: float,
-    buy_box: float,
-    pack_qty: int = 1,
-    amz_weight_lb: float = 0.0,
-    dist_weight_lb: float = 0.0,
-    referral_pct: float = 0.15,
-    fba_fee: float = 0.0,
-    category: str = "",
-) -> Tuple[bool, str, Dict[str, float]]:
-    if is_blocked_media_or_heavy(amz_title, category) or is_blocked_media_or_heavy(dist_title, ""):
-        return False, "Blocked media/heavy item", {}
-
-    pk = extract_pack_qty(amz_title, pack_qty)
-    u_cost = float(unit_cost or 0.0)
-    bb = float(buy_box or 0.0)
-    if u_cost <= 0.05 or bb < 12.00:
-        return False, "Out-of-bounds unit cost or Buy Box < $12.00", {}
-
-    # Volume/size parity: allow Amazon title to state either per-unit size OR total multipack size
-    amz_oz = extract_oz_equivalent(amz_title)
-    dist_oz = extract_oz_equivalent(dist_title)
-    if amz_oz > 0.0 and dist_oz > 0.0:
-        unit_ratio = amz_oz / dist_oz
-        pack_ratio = amz_oz / (dist_oz * pk)
-        unit_ok = 0.65 <= unit_ratio <= 1.45
-        pack_ok = pk >= 2 and (0.65 <= pack_ratio <= 1.45)
-        if not (unit_ok or pack_ok):
-            return False, f"Volume/size mismatch ({amz_oz}oz vs {dist_oz}oz x {pk})", {}
-
-    # Standard FBA non-heavy-bulky cap is 50 lb; enforce 45 lb cap & account for multipack weight
-    a_wt = float(amz_weight_lb or 0.0)
-    d_wt = float(dist_weight_lb or 0.0)
-    expected_wt = round(d_wt * pk, 2)
-    if a_wt > 45.0 or expected_wt > 45.0:
-        return False, f"Exceeds 45lb parcel cap (amz={a_wt}lb, exp={expected_wt}lb)", {}
-    if a_wt > 0.50 and expected_wt > 0.50:
-        wt_ratio = a_wt / expected_wt
-        if wt_ratio < 0.45 or wt_ratio > 2.20:
-            return False, f"Weight parity mismatch ({a_wt}lb vs {expected_wt}lb)", {}
-
-    prep_fee = 1.25 if pk >= 2 else 0.0
-    landed_cogs = round((u_cost * pk) + prep_fee, 2)
-    if landed_cogs >= bb:
-        return False, f"Landed COGS ${landed_cogs} >= Buy Box ${bb}", {}
-
-    ref = bb * (float(referral_pct) if referral_pct else 0.15)
-    eff_wt = max(a_wt, expected_wt)
-    fba = float(fba_fee) if fba_fee and float(fba_fee) > 0 else max(4.25, 4.75 + max(0.0, eff_wt - 1.0) * 0.45, bb * 0.17)
-    net_profit = round(bb - ref - fba - landed_cogs, 2)
-    roi_pct = round((net_profit / landed_cogs) * 100.0, 1)
-
-    if net_profit < 2.00 or roi_pct < 15.0 or roi_pct > 450.0:
-        return False, f"Below net/ROI floor (Net=${net_profit}, ROI={roi_pct}%)", {}
-
-    return True, "OK", {
-        "pack_count": pk,
-        "vendor_unit_cost": round(u_cost, 2),
-        "landed_bundle_cogs": landed_cogs,
-        "net_profit": net_profit,
-        "roi_pct": roi_pct,
-        "effective_weight_lb": eff_wt,
-    }
-
-
-def sanitize_webhook_lead(lead: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    title = str(lead.get("title") or "")
-    category = str(lead.get("category") or "")
-    if is_blocked_media_or_heavy(title, category):
-        return None
-
-    pk = extract_pack_qty(title, lead.get("pack_count") or lead.get("amazon_pack_qty") or lead.get("pack_size") or 1)
-    raw_ws = float(lead.get("wholesale_cost") or lead.get("landed_bundle_cogs") or lead.get("cost") or 0.0)
-    unit_ws = float(lead.get("vendor_unit_cost") or 0.0)
-
-    if unit_ws > 0.0 and pk >= 2 and raw_ws < (unit_ws * pk * 0.90):
-        raw_ws = round((unit_ws * pk) + 1.25, 2)
-    elif unit_ws <= 0.0 and raw_ws > 0.0:
-        unit_ws = round(raw_ws / pk, 2)
-
-    bb = float(lead.get("buy_box_price") or lead.get("effective_bb") or lead.get("current_bb") or 0.0)
-    if raw_ws > 0.0 and bb > 0.0 and raw_ws >= bb:
-        return None
-
-    out = dict(lead)
-    out["pack_count"] = pk
-    if unit_ws > 0.0:
-        out["vendor_unit_cost"] = unit_ws
-    if raw_ws > 0.0:
-        out["wholesale_cost"] = raw_ws
-        out["landed_bundle_cogs"] = raw_ws
-    return out
-'''
-
-
-def step1_write_clean_guard():
-    GUARD_PATH.parent.mkdir(parents=True, exist_ok=True)
-    GUARD_PATH.write_text(GUARD_CODE.strip() + "\n", encoding="utf-8")
-    print("[1/5] Wrote clean /app/core/lead_parity_guard.py", flush=True)
-
-
-def step2_patch_daemons():
+def step1_patch_daemons():
     matcher_p = Path("/app/tools/auto_cross_catalog_matcher_daemon.py")
     if matcher_p.exists():
         m_txt = matcher_p.read_text(encoding="utf-8")
@@ -215,7 +54,7 @@ def step2_patch_daemons():
             if old_block in m_txt:
                 m_txt = m_txt.replace(old_block, new_block, 1)
             matcher_p.write_text(m_txt, encoding="utf-8")
-            print("[2/5] Patched /app/tools/auto_cross_catalog_matcher_daemon.py", flush=True)
+            print("[1/4] Patched /app/tools/auto_cross_catalog_matcher_daemon.py", flush=True)
 
     finder_p = Path("/app/tools/reverse_amazon_finder.py")
     if finder_p.exists():
@@ -246,10 +85,10 @@ def step2_patch_daemons():
                 '        wholesale_cost = round(cat_match["unit_cost"] * amazon_pack_qty, 2)'
             )
             finder_p.write_text(header + f_txt.replace(target, replacement, 1), encoding="utf-8")
-            print("[2/5] Patched /app/tools/reverse_amazon_finder.py", flush=True)
+            print("[1/4] Patched /app/tools/reverse_amazon_finder.py", flush=True)
 
 
-def step3_restart_matcher_daemon():
+def step2_restart_matcher_daemon():
     for pid in os.listdir("/proc"):
         if pid.isdigit() and int(pid) > 1:
             try:
@@ -268,14 +107,16 @@ def step3_restart_matcher_daemon():
         stderr=subprocess.STDOUT,
         start_new_session=True,
     )
-    print(f"[3/5] Running patched matcher daemon PID {proc.pid}", flush=True)
+    print(f"[2/4] Running patched matcher daemon PID {proc.pid}", flush=True)
 
 
-def step4_recover_and_audit_bci():
-    from core.lead_parity_guard import enforce_catalog_parity, extract_pack_qty
+def step3_recover_and_audit_bci():
+    if not Path(DB_PATH).exists() or not Path(BCI_CSV).exists():
+        print("[3/4] Missing DB or BCI catalog CSV; skipping BCI audit.", flush=True)
+        return
 
     stop = {"for", "and", "with", "the", "pack", "count", "inch", "dogs", "cats", "pet", "all", "new", "natural", "organic"}
-    by_upc, by_brand, all_rows = {}, {}, []
+    by_upc, by_brand = {}, {}
     with open(BCI_CSV, newline="", encoding="utf-8-sig") as f:
         for r in csv.DictReader(f):
             u = "".join(c for c in str(r.get("upc") or "") if c.isdigit()).lstrip("0")
@@ -284,7 +125,6 @@ def step4_recover_and_audit_bci():
             b = (r.get("brand") or "").strip().upper()
             if b:
                 by_brand.setdefault(b, []).append(r)
-            all_rows.append(r)
 
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
@@ -292,8 +132,8 @@ def step4_recover_and_audit_bci():
 
     vd_cols = {r[1] for r in cur.execute("PRAGMA table_info(verified_deals)").fetchall()}
     cache_rows = [dict(r) for r in cur.execute("SELECT * FROM candidate_cache").fetchall()]
-    cache_map = {str(r["asin"]).strip().upper(): r for r in cache_rows if r.get("asin")}
-    vd_by_asin = {str(r["asin"]).strip().upper(): dict(r) for r in cur.execute("SELECT * FROM verified_deals").fetchall() if r.get("asin")}
+    cache_map = {str(r["asin"]).strip().upper(): r for r in cache_rows if r["asin"]}
+    vd_by_asin = {str(r["asin"]).strip().upper(): dict(r) for r in cur.execute("SELECT * FROM verified_deals").fetchall() if r["asin"]}
 
     def find_bci_match(rec: dict):
         u = "".join(c for c in str(rec.get("upc") or "") if c.isdigit()).lstrip("0")
@@ -322,7 +162,6 @@ def step4_recover_and_audit_bci():
         best.sort(key=lambda x: -x[0])
         return best[0][1]
 
-    # Re-evaluate existing BCI verified_deals AND recover any valid BCI matches from candidate_cache
     candidate_asins = set()
     for asin, vd in vd_by_asin.items():
         if "bci" in str(vd.get("vendor") or "").lower():
@@ -416,7 +255,6 @@ def step4_recover_and_audit_bci():
             "title": m.get("title"),
         })
 
-    # Purge any remaining media traps
     cur.execute("""
         DELETE FROM verified_deals
         WHERE LOWER(title) LIKE '%blu-ray%' OR LOWER(title) LIKE '%dvd%'
@@ -431,12 +269,10 @@ def step4_recover_and_audit_bci():
             w.writeheader()
             w.writerows(clean_bci_rows)
 
-    print(f"[4/5] Restored & verified {len(valid_asins)} BCI leads in verified_deals: {sorted(valid_asins)}", flush=True)
+    print(f"[3/4] Restored & verified {len(valid_asins)} BCI leads in verified_deals: {sorted(valid_asins)}", flush=True)
 
 
-def step5_sync_full_google_sheet():
-    from core.lead_parity_guard import extract_pack_qty, is_blocked_media_or_heavy, sanitize_webhook_lead
-
+def step4_sync_full_google_sheet():
     try:
         from config import get_verified_webhook_url
         webhook_url = get_verified_webhook_url()
@@ -449,7 +285,7 @@ def step5_sync_full_google_sheet():
         )
 
     if not webhook_url:
-        print("[5/5] No webhook URL found; skipping Google Sheet sync.", flush=True)
+        print("[4/4] No webhook URL found; skipping Google Sheet sync.", flush=True)
         return
 
     conn = sqlite3.connect(DB_PATH)
@@ -459,10 +295,9 @@ def step5_sync_full_google_sheet():
     cc_all = [dict(r) for r in cur.execute("SELECT * FROM candidate_cache").fetchall()]
     conn.close()
 
-    cache_map = {str(r["asin"]).strip().upper(): r for r in cc_all if r.get("asin")}
+    cache_map = {str(r["asin"]).strip().upper(): r for r in cc_all if r["asin"]}
     leads, seen = [], set()
 
-    # 1. All verified_deals first (including all restored BCI deals)
     for vd in vd_all:
         asin = str(vd.get("asin") or "").strip().upper()
         if not asin or asin in seen:
@@ -498,7 +333,6 @@ def step5_sync_full_google_sheet():
             seen.add(asin)
             leads.append(item)
 
-    # 2. All qualified candidate_cache backlog rows so the full sourcing pipeline stays populated
     for cc in cc_all:
         asin = str(cc.get("asin") or "").strip().upper()
         if not asin or asin in seen:
@@ -540,7 +374,7 @@ def step5_sync_full_google_sheet():
             leads.append(item)
 
     bci_count = sum(1 for x in leads if "bci" in str(x.get("vendor") or "").lower())
-    print(f"[5/5] Syncing {len(leads)} total pipeline leads ({bci_count} BCI) to Google Sheet in 250-row batches...", flush=True)
+    print(f"[4/4] Syncing {len(leads)} total pipeline leads ({bci_count} BCI) to Google Sheet in 250-row batches...", flush=True)
 
     chunk_size = 250
     for i in range(0, len(leads), chunk_size):
@@ -557,10 +391,7 @@ def step5_sync_full_google_sheet():
 
 
 if __name__ == "__main__":
-    step1_write_clean_guard()
-    step2_patch_daemons()
-    step3_restart_matcher_daemon()
-    step4_recover_and_audit_bci()
-    step5_sync_full_google_sheet()
-EOF
-python3 -u /app/tools/fix_and_sync_all.py | tee -a /app/data/reports/parity_guard.log
+    step1_patch_daemons()
+    step2_restart_matcher_daemon()
+    step3_recover_and_audit_bci()
+    step4_sync_full_google_sheet()
