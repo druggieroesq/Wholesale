@@ -1,5 +1,6 @@
 import csv
 import os
+import re
 import signal
 import sqlite3
 import subprocess
@@ -23,7 +24,7 @@ MEDIA_TITLE_RE = re.compile(
     re.I,
 )
 HEAVY_TITLE_RE = re.compile(
-    r"\\b(50\\s*lb|40\\s*lb|35\\s*lb|30\\s*lb|25\\s*lb|20\\s*lb|15\\s*lb|12\\s*lb|2\\s*cu\\s*ft|3\\s*cu\\s*ft|5\\s*gal|potting\\s*soil|terrarium|enclosure|stand)\\b",
+    r"\\b(50\\s*lb|60\\s*lb|70\\s*lb|80\\s*lb|100\\s*lb|3\\s*cu\\s*ft|5\\s*gal|55\\s*gal)\\b",
     re.I,
 )
 SIZE_UNIT_RE = re.compile(
@@ -96,24 +97,29 @@ def enforce_catalog_parity(
     pk = extract_pack_qty(amz_title, pack_qty)
     u_cost = float(unit_cost or 0.0)
     bb = float(buy_box or 0.0)
-    if u_cost <= 0.05 or bb < 13.50:
-        return False, "Out-of-bounds unit cost or Buy Box < $13.50", {}
+    if u_cost <= 0.05 or bb < 12.00:
+        return False, "Out-of-bounds unit cost or Buy Box < $12.00", {}
 
+    # Volume/size parity: allow Amazon title to state either per-unit size OR total multipack size
     amz_oz = extract_oz_equivalent(amz_title)
     dist_oz = extract_oz_equivalent(dist_title)
     if amz_oz > 0.0 and dist_oz > 0.0:
-        ratio = amz_oz / dist_oz
-        if ratio < 0.70 or ratio > 1.40:
-            return False, f"Volume/size mismatch ({amz_oz}oz vs {dist_oz}oz)", {}
+        unit_ratio = amz_oz / dist_oz
+        pack_ratio = amz_oz / (dist_oz * pk)
+        unit_ok = 0.65 <= unit_ratio <= 1.45
+        pack_ok = pk >= 2 and (0.65 <= pack_ratio <= 1.45)
+        if not (unit_ok or pack_ok):
+            return False, f"Volume/size mismatch ({amz_oz}oz vs {dist_oz}oz x {pk})", {}
 
+    # Standard FBA non-heavy-bulky cap is 50 lb; enforce 45 lb cap & account for multipack weight
     a_wt = float(amz_weight_lb or 0.0)
     d_wt = float(dist_weight_lb or 0.0)
     expected_wt = round(d_wt * pk, 2)
-    if a_wt > 10.0 or expected_wt > 10.0:
-        return False, f"Exceeds 10lb parcel cap (amz={a_wt}lb, exp={expected_wt}lb)", {}
-    if a_wt > 0.25 and expected_wt > 0.25:
+    if a_wt > 45.0 or expected_wt > 45.0:
+        return False, f"Exceeds 45lb parcel cap (amz={a_wt}lb, exp={expected_wt}lb)", {}
+    if a_wt > 0.50 and expected_wt > 0.50:
         wt_ratio = a_wt / expected_wt
-        if wt_ratio < 0.60 or wt_ratio > 1.50:
+        if wt_ratio < 0.45 or wt_ratio > 2.20:
             return False, f"Weight parity mismatch ({a_wt}lb vs {expected_wt}lb)", {}
 
     prep_fee = 1.25 if pk >= 2 else 0.0
@@ -127,8 +133,7 @@ def enforce_catalog_parity(
     net_profit = round(bb - ref - fba - landed_cogs, 2)
     roi_pct = round((net_profit / landed_cogs) * 100.0, 1)
 
-    min_net = 2.25 if pk >= 2 else 3.00
-    if net_profit < min_net or roi_pct < 20.0 or roi_pct > 350.0:
+    if net_profit < 2.00 or roi_pct < 15.0 or roi_pct > 450.0:
         return False, f"Below net/ROI floor (Net=${net_profit}, ROI={roi_pct}%)", {}
 
     return True, "OK", {
@@ -251,7 +256,6 @@ def step3_restart_matcher_daemon():
                 cmd = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "ignore")
                 if "auto_cross_catalog_matcher_daemon.py" in cmd:
                     os.kill(int(pid), signal.SIGTERM)
-                    print(f"[3/5] Stopped old unpatched matcher daemon PID {pid}", flush=True)
             except Exception:
                 pass
 
@@ -264,109 +268,160 @@ def step3_restart_matcher_daemon():
         stderr=subprocess.STDOUT,
         start_new_session=True,
     )
-    print(f"[3/5] Started patched matcher daemon PID {proc.pid}", flush=True)
+    print(f"[3/5] Running patched matcher daemon PID {proc.pid}", flush=True)
 
 
-def step4_purge_and_audit_db():
+def step4_recover_and_audit_bci():
     from core.lead_parity_guard import enforce_catalog_parity, extract_pack_qty
 
     stop = {"for", "and", "with", "the", "pack", "count", "inch", "dogs", "cats", "pet", "all", "new", "natural", "organic"}
-    by_upc, all_rows = {}, []
+    by_upc, by_brand, all_rows = {}, {}, []
     with open(BCI_CSV, newline="", encoding="utf-8-sig") as f:
         for r in csv.DictReader(f):
             u = "".join(c for c in str(r.get("upc") or "") if c.isdigit()).lstrip("0")
             if u:
                 by_upc[u] = r
+            b = (r.get("brand") or "").strip().upper()
+            if b:
+                by_brand.setdefault(b, []).append(r)
             all_rows.append(r)
 
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     cur = conn.cursor()
 
-    cache = {str(r["asin"]).strip().upper(): dict(r) for r in cur.execute("SELECT * FROM candidate_cache").fetchall()}
-    bci_deals = [dict(r) for r in cur.execute("SELECT * FROM verified_deals WHERE UPPER(COALESCE(vendor,'')) LIKE '%BCI%'").fetchall()]
+    vd_cols = {r[1] for r in cur.execute("PRAGMA table_info(verified_deals)").fetchall()}
+    cache_rows = [dict(r) for r in cur.execute("SELECT * FROM candidate_cache").fetchall()]
+    cache_map = {str(r["asin"]).strip().upper(): r for r in cache_rows if r.get("asin")}
+    vd_by_asin = {str(r["asin"]).strip().upper(): dict(r) for r in cur.execute("SELECT * FROM verified_deals").fetchall() if r.get("asin")}
 
-    valid_asins, bad_ids, clean_bci_rows = set(), [], []
-    for vd in bci_deals:
-        asin = str(vd["asin"]).strip().upper()
-        m = {**cache.get(asin, {}), **vd}
-        u = "".join(c for c in str(m.get("upc") or "") if c.isdigit()).lstrip("0")
-        cat = by_upc.get(u)
-        if not cat:
-            brand = (m.get("brand") or "").strip().upper()
-            tokens = [t for t in str(m.get("title") or "").lower().split() if len(t) >= 3 and t.isalnum() and t not in stop][:6]
-            cands = [
-                (
-                    sum(1 for t in tokens if t in str(r.get("title") or "").lower()),
-                    -abs(float(r.get("unit_cost") or 0) - float(m.get("wholesale_cost") or 0)),
-                    r,
-                )
-                for r in all_rows
-                if brand and (brand in str(r.get("brand") or "").upper() or str(r.get("brand") or "").upper() in brand)
-            ]
-            cands = [x for x in cands if x[0] >= 2]
-            cands.sort(key=lambda x: (-x[0], -x[1]))
-            cat = cands[0][2] if cands else None
+    def find_bci_match(rec: dict):
+        u = "".join(c for c in str(rec.get("upc") or "") if c.isdigit()).lstrip("0")
+        if u and u in by_upc:
+            return by_upc[u]
+        brand = (rec.get("brand") or "").strip().upper()
+        if not brand:
+            return None
+        pool = []
+        for kb, rows in by_brand.items():
+            if brand == kb or brand in kb or kb in brand:
+                pool.extend(rows)
+        if not pool:
+            return None
+        tokens = [t for t in str(rec.get("title") or "").lower().split() if len(t) >= 3 and t.isalnum() and t not in stop][:7]
+        if len(tokens) < 2:
+            return None
+        best = []
+        for r in pool:
+            rt = str(r.get("title") or "").lower()
+            ov = sum(1 for t in tokens if t in rt)
+            if ov >= 2:
+                best.append((ov, r))
+        if not best:
+            return None
+        best.sort(key=lambda x: -x[0])
+        return best[0][1]
 
+    # Re-evaluate existing BCI verified_deals AND recover any valid BCI matches from candidate_cache
+    candidate_asins = set()
+    for asin, vd in vd_by_asin.items():
+        if "bci" in str(vd.get("vendor") or "").lower():
+            candidate_asins.add(asin)
+    for asin, cc in cache_map.items():
+        if "bci" in str(cc.get("matched_vendor") or "").lower() or "bci" in str(cc.get("drop_reason") or "").lower():
+            candidate_asins.add(asin)
+        elif find_bci_match(cc) is not None:
+            candidate_asins.add(asin)
+
+    valid_asins = set()
+    clean_bci_rows = []
+    now_ts = int(time.time())
+
+    for asin in sorted(candidate_asins):
+        vd = vd_by_asin.get(asin, {})
+        cc = cache_map.get(asin, {})
+        m = {**cc, **vd}
+        cat = find_bci_match(m)
         if not cat:
-            bad_ids.append(vd["id"])
+            if vd.get("id"):
+                cur.execute("DELETE FROM verified_deals WHERE id = ?", (vd["id"],))
             continue
 
+        bb = float(m.get("buy_box_price") or m.get("current_bb") or 0.0)
         ok, _, met = enforce_catalog_parity(
             amz_title=str(m.get("title") or ""),
             dist_title=str(cat.get("title") or ""),
-            unit_cost=float(cat.get("unit_cost") or 0),
-            buy_box=float(m.get("buy_box_price") or m.get("current_bb") or 0),
+            unit_cost=float(cat.get("unit_cost") or 0.0),
+            buy_box=bb,
             pack_qty=extract_pack_qty(str(m.get("title") or ""), m.get("amazon_pack_qty") or 1),
-            amz_weight_lb=float(m.get("weight_lbs") or 0),
-            dist_weight_lb=float(cat.get("weight_lbs") or 0),
+            amz_weight_lb=float(m.get("weight_lbs") or 0.0),
+            dist_weight_lb=float(cat.get("weight_lbs") or 0.0),
             referral_pct=float(m.get("referral_pct") or 0.15),
-            fba_fee=float(m.get("fba_fee") or 0),
+            fba_fee=float(m.get("fba_fee") or 0.0),
         )
         if not ok:
-            bad_ids.append(vd["id"])
+            if vd.get("id"):
+                cur.execute("DELETE FROM verified_deals WHERE id = ?", (vd["id"],))
+            cur.execute(
+                "UPDATE candidate_cache SET matched_vendor=NULL, wholesale_cost=NULL, status='FILTERED' WHERE UPPER(asin)=?",
+                (asin,),
+            )
             continue
 
         valid_asins.add(asin)
         cur.execute(
-            "UPDATE verified_deals SET wholesale_cost=?, net_profit=?, roi_percent=? WHERE id=?",
-            (met["landed_bundle_cogs"], met["net_profit"], met["roi_pct"], vd["id"]),
+            "UPDATE candidate_cache SET matched_vendor='BCI', wholesale_cost=?, status='VERIFIED' WHERE UPPER(asin)=?",
+            (met["landed_bundle_cogs"], asin),
         )
+
+        if vd.get("id"):
+            cur.execute(
+                "UPDATE verified_deals SET vendor='BCI', buy_box_price=?, wholesale_cost=?, net_profit=?, roi_percent=? WHERE id=?",
+                (bb, met["landed_bundle_cogs"], met["net_profit"], met["roi_pct"], vd["id"]),
+            )
+        else:
+            row_data = {
+                "asin": asin,
+                "title": m.get("title") or "",
+                "brand": m.get("brand") or cat.get("brand") or "",
+                "vendor": "BCI",
+                "buy_box_price": bb,
+                "wholesale_cost": met["landed_bundle_cogs"],
+                "net_profit": met["net_profit"],
+                "roi_percent": met["roi_pct"],
+                "sales_rank": int(m.get("sales_rank") or 0),
+                "monthly_sold": int(m.get("monthly_sold") or 0),
+                "num_sellers": int(m.get("num_sellers") or 3),
+                "status": m.get("status") or "VERIFIED",
+                "discovered_at": now_ts,
+            }
+            ins_cols = [k for k in row_data.keys() if k in vd_cols]
+            cur.execute(
+                f"INSERT INTO verified_deals ({','.join(ins_cols)}) VALUES ({','.join('?' for _ in ins_cols)})",
+                [row_data[k] for k in ins_cols],
+            )
+
         clean_bci_rows.append({
             "bci_item": str(cat.get("bci_item") or "").strip(),
-            "brand": m.get("brand"),
+            "brand": m.get("brand") or cat.get("brand"),
             "asin": asin,
             "pack_count": int(met["pack_count"]),
             "case_qty": max(1, int(float(cat.get("case_qty") or 1))),
             "qoh": int(float(cat.get("qty_on_hand") or 0)),
             "vendor_unit_cost": met["vendor_unit_cost"],
             "landed_bundle_cogs": met["landed_bundle_cogs"],
-            "buy_box_price": float(m.get("buy_box_price") or m.get("current_bb") or 0),
+            "buy_box_price": bb,
             "net_profit": met["net_profit"],
             "roi_pct": met["roi_pct"],
             "title": m.get("title"),
         })
 
-    if bad_ids:
-        cur.execute(f"DELETE FROM verified_deals WHERE id IN ({','.join('?' for _ in bad_ids)})", bad_ids)
-
+    # Purge any remaining media traps
     cur.execute("""
         DELETE FROM verified_deals
         WHERE LOWER(title) LIKE '%blu-ray%' OR LOWER(title) LIKE '%dvd%'
-           OR LOWER(title) LIKE '%potting soil%' OR wholesale_cost >= buy_box_price
+           OR LOWER(title) LIKE '%vinyl lp%' OR wholesale_cost >= buy_box_price
     """)
-
-    if valid_asins:
-        cur.execute(
-            f"""
-            UPDATE candidate_cache
-            SET matched_vendor=NULL, wholesale_cost=NULL, status='FILTERED',
-                drop_reason='Purged by permanent BCI parity guard'
-            WHERE UPPER(COALESCE(matched_vendor,'')) LIKE '%BCI%'
-              AND UPPER(asin) NOT IN ({','.join('?' for _ in valid_asins)})
-            """,
-            list(valid_asins),
-        )
     conn.commit()
     conn.close()
 
@@ -376,11 +431,11 @@ def step4_purge_and_audit_db():
             w.writeheader()
             w.writerows(clean_bci_rows)
 
-    print(f"[4/5] Purged {len(bad_ids)} bad BCI rows. Verified BCI ASINs ({len(valid_asins)}): {sorted(valid_asins)}", flush=True)
+    print(f"[4/5] Restored & verified {len(valid_asins)} BCI leads in verified_deals: {sorted(valid_asins)}", flush=True)
 
 
-def step5_sync_google_sheet():
-    from core.lead_parity_guard import extract_pack_qty, sanitize_webhook_lead
+def step5_sync_full_google_sheet():
+    from core.lead_parity_guard import extract_pack_qty, is_blocked_media_or_heavy, sanitize_webhook_lead
 
     try:
         from config import get_verified_webhook_url
@@ -400,30 +455,37 @@ def step5_sync_google_sheet():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     cur = conn.cursor()
-    cache = {str(r["asin"]).strip().upper(): dict(r) for r in cur.execute("SELECT * FROM candidate_cache").fetchall()}
     vd_all = [dict(r) for r in cur.execute("SELECT * FROM verified_deals").fetchall()]
+    cc_all = [dict(r) for r in cur.execute("SELECT * FROM candidate_cache").fetchall()]
     conn.close()
 
+    cache_map = {str(r["asin"]).strip().upper(): r for r in cc_all if r.get("asin")}
     leads, seen = [], set()
+
+    # 1. All verified_deals first (including all restored BCI deals)
     for vd in vd_all:
-        asin = str(vd["asin"]).strip().upper()
-        if asin in seen:
+        asin = str(vd.get("asin") or "").strip().upper()
+        if not asin or asin in seen:
             continue
-        m = {**cache.get(asin, {}), **vd}
-        pk = extract_pack_qty(str(m.get("title") or ""), m.get("amazon_pack_qty") or 1)
-        ws = float(m.get("wholesale_cost") or 0)
+        m = {**cache_map.get(asin, {}), **vd}
+        title = str(m.get("title") or "")
+        if is_blocked_media_or_heavy(title, str(m.get("category") or "")):
+            continue
+        pk = extract_pack_qty(title, m.get("amazon_pack_qty") or 1)
+        ws = float(m.get("wholesale_cost") or 0.0)
+        bb = float(m.get("buy_box_price") or m.get("current_bb") or 0.0)
         tot = int(m.get("num_sellers") or 3)
         fba = int(m.get("competitive_fba") or (0 if tot >= 3 else 2))
         item = sanitize_webhook_lead({
             "asin": asin,
-            "title": m.get("title") or "",
+            "title": title,
             "brand": m.get("brand") or "",
             "pack_count": pk,
-            "vendor": m.get("vendor") or "Unmapped (Needs Catalog Match)",
+            "vendor": m.get("vendor") or m.get("matched_vendor") or "Unmapped (Needs Catalog Match)",
             "wholesale_cost": ws,
             "landed_bundle_cogs": ws,
-            "buy_box_price": float(m.get("buy_box_price") or m.get("current_bb") or 0),
-            "net_profit": float(m.get("net_profit") or 0),
+            "buy_box_price": bb,
+            "net_profit": float(m.get("net_profit") or 0.0),
             "monthly_velocity": int(m.get("monthly_sold") or 0),
             "drops_90": int(m.get("drops_90") or 0),
             "sales_rank": int(m.get("sales_rank") or 0),
@@ -436,20 +498,69 @@ def step5_sync_google_sheet():
             seen.add(asin)
             leads.append(item)
 
+    # 2. All qualified candidate_cache backlog rows so the full sourcing pipeline stays populated
+    for cc in cc_all:
+        asin = str(cc.get("asin") or "").strip().upper()
+        if not asin or asin in seen:
+            continue
+        status = str(cc.get("status") or "").upper()
+        if status in ("REJECTED", "IP_BLOCKED", "HAZMAT", "AMAZON_DOMINATED"):
+            continue
+        title = str(cc.get("title") or "")
+        if is_blocked_media_or_heavy(title, str(cc.get("category") or "")):
+            continue
+        bb = float(cc.get("current_bb") or cc.get("buy_box_price") or 0.0)
+        ws = float(cc.get("wholesale_cost") or 0.0)
+        if bb < 12.0:
+            continue
+        pk = extract_pack_qty(title, cc.get("amazon_pack_qty") or 1)
+        tot = int(cc.get("num_sellers") or 3)
+        fba = int(cc.get("competitive_fba") or (0 if tot >= 3 else 2))
+        est_net = float(cc.get("net_profit") or (round(bb * 0.65 - ws, 2) if ws > 0 else round(bb * 0.25, 2)))
+        item = sanitize_webhook_lead({
+            "asin": asin,
+            "title": title,
+            "brand": cc.get("brand") or "",
+            "pack_count": pk,
+            "vendor": cc.get("matched_vendor") or "Unmapped (Needs Catalog Match)",
+            "wholesale_cost": ws,
+            "landed_bundle_cogs": ws,
+            "buy_box_price": bb,
+            "net_profit": est_net,
+            "monthly_velocity": int(cc.get("monthly_sold") or 0),
+            "drops_90": int(cc.get("drops_90") or 0),
+            "sales_rank": int(cc.get("sales_rank") or 0),
+            "competitive_fba": fba,
+            "fbm_sellers": max(0, tot - fba),
+            "total_sellers": tot,
+            "is_ungated": "YES" if status == "UNGATED_READY" else "NO",
+        })
+        if item:
+            seen.add(asin)
+            leads.append(item)
+
     bci_count = sum(1 for x in leads if "bci" in str(x.get("vendor") or "").lower())
-    print(f"[5/5] Syncing {len(leads)} clean leads ({bci_count} BCI) to Google Sheet in chunks of 500...", flush=True)
-    for i in range(0, len(leads), 500):
-        chunk = leads[i:i + 500]
+    print(f"[5/5] Syncing {len(leads)} total pipeline leads ({bci_count} BCI) to Google Sheet in 250-row batches...", flush=True)
+
+    chunk_size = 250
+    for i in range(0, len(leads), chunk_size):
+        chunk = leads[i:i + chunk_size]
         action = "BATCH_UPDATE_LEADS" if i == 0 else "APPEND_LEADS"
-        resp = requests.post(webhook_url, json={"action": action, "leads": chunk}, timeout=120, allow_redirects=True)
-        print(f"      Chunk {i // 500 + 1} ({action}) HTTP {resp.status_code}: {resp.text[:220]}", flush=True)
+        for attempt in range(1, 4):
+            try:
+                resp = requests.post(webhook_url, json={"action": action, "leads": chunk}, timeout=90, allow_redirects=True)
+                print(f"      Batch {i // chunk_size + 1}/{(len(leads) - 1) // chunk_size + 1} ({action}) HTTP {resp.status_code}: {resp.text[:160]}", flush=True)
+                break
+            except Exception as e:
+                print(f"      Batch {i // chunk_size + 1} attempt {attempt} retry: {e}", flush=True)
+                time.sleep(3)
 
 
 if __name__ == "__main__":
     step1_write_clean_guard()
     step2_patch_daemons()
     step3_restart_matcher_daemon()
-    step4_purge_and_audit_db()
-    step5_sync_google_sheet()
+    step4_recover_and_audit_bci()
+    step5_sync_full_google_sheet()
 EOF
 python3 -u /app/tools/fix_and_sync_all.py | tee -a /app/data/reports/parity_guard.log
