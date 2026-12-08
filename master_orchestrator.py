@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Master Orchestrator & Centralized Telegram Gateway (v7.9.5 Self-Healing Engine)
--------------------------------------------------------------------------------
-Supervises dedicated background workers, persistent volume state, and automated catalog ingestion:
+Master Orchestrator & Centralized Telegram Gateway (v7.9.6 Continuous Uncapped Growth Engine)
+------------------------------------------------------------------------------------------
+Supervises dedicated background workers, persistent volume state, and continuous sheet growth:
 1. ReverseAmazonHunter         (tools/reverse_amazon_finder.py — 22 Low-Return Root Categories)
 2. CrossCatalogMatcher         (tools/auto_cross_catalog_matcher_daemon.py --interval 1800)
 3. WebDistributorScout         (tools/web_distributor_scout.py)
@@ -18,7 +18,7 @@ Supervises dedicated background workers, persistent volume state, and automated 
   - PeriodicZoroScoutWorker (auto-scans Zoro.com MRO portal every 12h with SP-API verification)
   - PeriodicSpecialtyScrapersWorker (auto-scrapes Atlantic Spice, JB Tools & Marlo Beauty every 12h)
   - PeriodicBeautyMultipackWorker (hunts 0-FBA Beauty multipacks >=58% ROI every 12h)
-  - PeriodicBacklogSheetSyncWorker (streams full 12,000-lead Two-Tier + unmapped backlog in 250-row batches without wipes)
+  - PeriodicBacklogSheetSyncWorker (appends newly discovered leads every 30m with zero wipes or row caps)
   - PeriodicReorderWorker
 """
 
@@ -70,7 +70,6 @@ else:
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip().strip('"').strip("'")
 BUY_LIST_WEBHOOK_URL = get_verified_webhook_url()
 
-# Prefer Railway persistent volume (/app/data) when mounted, fallback to local ./data
 _env_data_dir = os.getenv("DATA_DIR", "").strip()
 if _env_data_dir and Path(_env_data_dir).exists():
     DATA_DIR = Path(_env_data_dir)
@@ -87,7 +86,6 @@ LEAD_DECISIONS_FILE = DATA_DIR / "lead_decisions.json"
 PRIMARY_IP_FILE = DATA_DIR / "ip_blocklist.json"
 FALLBACK_IP_FILE = ROOT_DIR / "data" / "ip_blocklist.json"
 SAVED_BUY_LIST_CSV = DATA_DIR / "saved_buy_list.csv"
-PERSISTENT_WIPE_MARKER = DATA_DIR / ".sheet_wiped_v2036"
 
 WHOLESALE_INCOMING = CATALOG_DIR / "wholesale_catalogs" / "incoming"
 WHOLESALE_INDEXED = CATALOG_DIR / "wholesale_catalogs" / "indexed"
@@ -109,8 +107,7 @@ EE_DIST_INTERVAL_SECONDS = int(os.getenv("EE_DIST_INTERVAL_SECONDS", 43200))
 ZORO_INTERVAL_SECONDS = int(os.getenv("ZORO_INTERVAL_SECONDS", 43200))
 SPECIALTY_INTERVAL_SECONDS = int(os.getenv("SPECIALTY_INTERVAL_SECONDS", 43200))
 BEAUTY_MULTIPACK_INTERVAL_SECONDS = int(os.getenv("BEAUTY_MULTIPACK_INTERVAL_SECONDS", 43200))
-BACKLOG_SYNC_INTERVAL_SECONDS = int(os.getenv("BACKLOG_SYNC_INTERVAL_SECONDS", 7200))
-MIN_SHEET_ACTIVE_ROWS = int(os.getenv("MIN_SHEET_ACTIVE_ROWS", 250))
+BACKLOG_SYNC_INTERVAL_SECONDS = int(os.getenv("BACKLOG_SYNC_INTERVAL_SECONDS", 1800))
 
 EXTRA_DIRECT_BRAND_BLOCKS = {
     "JAKE SALES", "TOTOLY JAKE", "ICARCOVER", "SUMMIT HYDRAULICS",
@@ -144,7 +141,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(b'{"status":"healthy","service":"wholesale_mro_engine","engine":"v7_9_5_self_healing_orchestrator"}')
+            self.wfile.write(b'{"status":"healthy","service":"wholesale_mro_engine","engine":"v7_9_6_continuous_growth"}')
         else:
             self.send_response(404)
             self.end_headers()
@@ -666,55 +663,54 @@ def sync_distributor_database():
                 logger.warning(f"Distributor sync notice ({name}): {exc}")
 
 
-def run_startup_backlog_backfill():
-    """
-    Streams the full 12,000-lead Two-Tier Wholesale + unmapped prospecting backlog
-    on startup using 250-row batches. Only passes --wipe-first if the persistent volume
-    marker does not yet exist so container restarts never wipe the sheet back to 100 rows.
-    """
-    webhook_url = get_verified_webhook_url()
-    if not webhook_url:
-        return
-
-    try:
-        backlog_script = ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"
-        if backlog_script.exists():
-            cmd = [sys.executable, "-u", str(backlog_script), "--batch-size", "250", "--max-leads", "12000"]
-            if not PERSISTENT_WIPE_MARKER.exists():
-                cmd.append("--wipe-first")
-                PERSISTENT_WIPE_MARKER.touch()
-            logger.info(f"Launching Full Backlog Streamer on startup: {' '.join(cmd)}")
+def trigger_incremental_sheet_append():
+    """Launches a non-blocking incremental APPEND_LEADS pass whenever new products are discovered."""
+    backlog_script = ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"
+    if backlog_script.exists():
+        try:
             log_fp = open(SHEET_SYNC_LOG_FILE, "a")
-            subprocess.Popen(cmd, stdout=log_fp, stderr=log_fp)
-    except Exception as exc:
-        logger.warning(f"Startup backlog backfill notice: {exc}")
+            subprocess.Popen(
+                [sys.executable, "-u", str(backlog_script), "--batch-size", "250", "--max-leads", "50000"],
+                stdout=log_fp,
+                stderr=log_fp,
+            )
+        except Exception as exc:
+            logger.warning(f"Incremental sheet append notice: {exc}")
+
+
+def run_startup_backlog_backfill():
+    """Streams all unsynced leads (12,000+) on startup without ever wiping existing rows."""
+    if not get_verified_webhook_url():
+        return
+    logger.info("Launching uncapped incremental Backlog Streamer on startup (APPEND_LEADS, --max-leads 50000)...")
+    trigger_incremental_sheet_append()
 
 
 def run_periodic_backlog_sheet_sync_worker():
-    """Periodically upserts the full 12,000-lead backlog to Google Sheets every 2h without wiping."""
+    """Periodically appends newly discovered leads every 30m so the sheet and Brand Matrix grow continuously."""
     backlog_script = ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"
     if not backlog_script.exists():
         return
 
-    logger.info(f"Periodic Full Backlog Sheet Sync ACTIVE (Interval: {BACKLOG_SYNC_INTERVAL_SECONDS}s).")
+    logger.info(f"Periodic Uncapped Sheet Growth Sync ACTIVE (Interval: {BACKLOG_SYNC_INTERVAL_SECONDS}s).")
     while True:
         time.sleep(BACKLOG_SYNC_INTERVAL_SECONDS)
         try:
-            logger.info("Running scheduled 12,000-lead Backlog upsert to Google Sheets...")
+            logger.info("Running scheduled incremental APPEND_LEADS sweep to Google Sheets...")
             with open(SHEET_SYNC_LOG_FILE, "a") as log_fp:
                 subprocess.run(
-                    [sys.executable, "-u", str(backlog_script), "--batch-size", "250", "--max-leads", "12000"],
+                    [sys.executable, "-u", str(backlog_script), "--batch-size", "250", "--max-leads", "50000"],
                     stdout=log_fp,
                     stderr=log_fp,
                     check=False,
-                    timeout=1800,
+                    timeout=3600,
                 )
         except Exception as exc:
             logger.warning(f"Periodic backlog sync notice: {exc}")
 
 
 def trigger_candidate_rescore():
-    logger.info("Triggering cross-catalog matcher and candidate re-score against updated catalog index...")
+    logger.info("Triggering cross-catalog matcher, candidate re-score, and incremental sheet append...")
     matcher_script = ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"
     if matcher_script.exists():
         try:
@@ -727,11 +723,12 @@ def trigger_candidate_rescore():
         "from tools.reverse_amazon_finder import ReverseAmazonHunter; "
         "h = ReverseAmazonHunter(); h.run_sweep()"
     )
-    cmd = [sys.executable, "-c", script]
     try:
-        subprocess.Popen(cmd)
+        subprocess.Popen([sys.executable, "-c", script])
     except Exception as e:
         logger.warning(f"Failed to trigger background re-score: {e}")
+
+    trigger_incremental_sheet_append()
 
 
 def run_periodic_ee_distribution_worker():
@@ -810,6 +807,7 @@ def run_periodic_zoro_scout_worker():
             )
             if res.returncode == 0:
                 logger.info("Zoro.com MRO portal scan pass completed successfully.")
+                trigger_incremental_sheet_append()
             else:
                 logger.warning(f"Zoro scout exited with code {res.returncode}:\n{res.stderr or res.stdout}")
         except Exception as e:
@@ -877,6 +875,7 @@ def run_periodic_beauty_multipack_worker():
             )
             if res.returncode == 0:
                 logger.info("Beauty Multipack sweep completed successfully.")
+                trigger_incremental_sheet_append()
             else:
                 logger.warning(f"Beauty Multipack scout exited with code {res.returncode}:\n{res.stderr or res.stdout}")
         except Exception as exc:
@@ -1050,7 +1049,7 @@ def spawn_worker(cmd_args: list, log_file: Path) -> subprocess.Popen:
 
 
 def main():
-    logger.info(f"Initializing Master Pipeline Orchestrator v7.9.5 (DATA_DIR={DATA_DIR} | Webhook={get_verified_webhook_url()})...")
+    logger.info(f"Initializing Master Pipeline Orchestrator v7.9.6 (DATA_DIR={DATA_DIR} | Webhook={get_verified_webhook_url()})...")
 
     load_ip_blocklist_cached()
 
