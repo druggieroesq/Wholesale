@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-MRO Wholesale Pipeline — Uncapped Continuous Growth Sheet Sync (v20.39)
+MRO Wholesale Pipeline — Uncapped Continuous Growth Sheet Sync (v20.45)
+- Supports DISABLE_BACKLOG_SYNC=1 Railway env toggle for instant pause/resume.
 - Never wipes existing leads on the sheet (100% non-destructive APPEND_LEADS).
-- Ingests SQLite tables + verified_catalog_hits.csv + all Zoro & Grainger report files.
-- Tracks synced ASINs in SQLite (sheet_synced_leads) so every sweep appends ONLY new ASINs.
+- Ingests SQLite tables + verified_catalog_hits.csv + all distributor report files (PetEdge, Contarmarket, Zoro, Grainger, BCI, Frontier, EE, MSC, Ferguson).
+- Tracks synced ASINs in SQLite (sheet_synced_leads) with WAL + 30s timeout so every sweep appends ONLY new ASINs.
 """
 
 import argparse
@@ -56,6 +57,43 @@ HARD_BLOCKED_EXACT = {
     "ZIPPYPAWS",
     "ZIPPY PAWS",
 }
+
+VENDOR_FILE_KEYWORDS = (
+    "zoro",
+    "grainger",
+    "petedge",
+    "contar",
+    "frontier",
+    "eedist",
+    "ee_dist",
+    "msc",
+    "ferguson",
+    "bci",
+    "cross_catalog_verified",
+)
+
+
+def _infer_vendor_from_filename(fname: str) -> str:
+    fn = fname.lower()
+    if "petedge" in fn:
+        return "PetEdge"
+    if "contar" in fn:
+        return "Contarmarket"
+    if "frontier" in fn:
+        return "Frontier Co-op"
+    if "eedist" in fn or "ee_dist" in fn:
+        return "EE Distribution"
+    if "msc" in fn:
+        return "MSC Direct"
+    if "ferguson" in fn:
+        return "Ferguson"
+    if "bci" in fn:
+        return "BCI"
+    if "zoro" in fn:
+        return "Zoro"
+    if "grainger" in fn:
+        return "Grainger"
+    return ""
 
 
 def load_blocked_brands() -> tuple[set[str], list[re.Pattern]]:
@@ -132,10 +170,21 @@ def _normalize_hit_record(r: dict, default_vendor: str = "") -> dict | None:
         or r.get("source")
         or default_vendor
     ).strip()
-    if not vendor and "zoro" in str(r.get("direct_url") or r.get("url") or "").lower():
-        vendor = "Zoro"
-    if not vendor and "grainger" in str(r.get("direct_url") or r.get("url") or "").lower():
-        vendor = "Grainger"
+    url_lower = str(r.get("direct_url") or r.get("url") or "").lower()
+    if not vendor:
+        for kw, label in (
+            ("petedge", "PetEdge"),
+            ("contar", "Contarmarket"),
+            ("frontier", "Frontier Co-op"),
+            ("eedistribution", "EE Distribution"),
+            ("mscdirect", "MSC Direct"),
+            ("ferguson", "Ferguson"),
+            ("zoro", "Zoro"),
+            ("grainger", "Grainger"),
+        ):
+            if kw in url_lower:
+                vendor = label
+                break
     return {
         "asin": asin,
         "title": str(r.get("title") or r.get("product_title") or "").strip(),
@@ -161,15 +210,14 @@ def load_verified_hits() -> dict[str, dict]:
                 if rec:
                     hits[rec["asin"]] = rec
 
-    # Also ingest any Zoro / Grainger scout or catalog hit files in /app/data and /app/data/reports
     for search_dir in (DATA_DIR, REPORTS_DIR):
         if not search_dir.exists():
             continue
         for fp in search_dir.glob("*"):
             fname = fp.name.lower()
-            if not ("zoro" in fname or "grainger" in fname):
+            if not any(k in fname for k in VENDOR_FILE_KEYWORDS):
                 continue
-            default_v = "Zoro" if "zoro" in fname else "Grainger"
+            default_v = _infer_vendor_from_filename(fname)
             try:
                 if fp.suffix.lower() == ".csv":
                     with open(fp, newline="", encoding="utf-8-sig") as f:
@@ -194,6 +242,8 @@ def load_verified_hits() -> dict[str, dict]:
 
 def ensure_sync_tracking_table(conn: sqlite3.Connection) -> set[str]:
     cur = conn.cursor()
+    cur.execute("PRAGMA journal_mode=WAL")
+    cur.execute("PRAGMA busy_timeout=30000")
     cur.execute(
         """
         CREATE TABLE IF NOT EXISTS sheet_synced_leads (
@@ -213,12 +263,20 @@ def record_synced_asins(conn: sqlite3.Connection, batch: list[dict]) -> None:
     if not batch:
         return
     now_iso = datetime.now(timezone.utc).isoformat()
-    cur = conn.cursor()
-    cur.executemany(
-        "INSERT OR REPLACE INTO sheet_synced_leads (asin, brand, vendor, synced_at) VALUES (?, ?, ?, ?)",
-        [(item["asin"], item["brand"], item["vendor"], now_iso) for item in batch],
-    )
-    conn.commit()
+    for attempt in range(1, 5):
+        try:
+            cur = conn.cursor()
+            cur.executemany(
+                "INSERT OR REPLACE INTO sheet_synced_leads (asin, brand, vendor, synced_at) VALUES (?, ?, ?, ?)",
+                [(item["asin"], item["brand"], item["vendor"], now_iso) for item in batch],
+            )
+            conn.commit()
+            return
+        except sqlite3.OperationalError as exc:
+            if "locked" in str(exc).lower() and attempt < 4:
+                time.sleep(1.5 * attempt)
+                continue
+            raise
 
 
 def fetch_eligible_leads(
@@ -230,7 +288,7 @@ def fetch_eligible_leads(
 ) -> list[dict]:
     by_asin: dict[str, dict] = {}
     if DB_PATH.exists():
-        conn = sqlite3.connect(str(DB_PATH))
+        conn = sqlite3.connect(str(DB_PATH), timeout=30.0)
         cur = conn.cursor()
         tables = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'")]
         ordered_tables = [
@@ -458,7 +516,7 @@ def post_json(payload_obj: dict) -> dict:
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=180) as resp:
+            with urllib.request.urlopen(req, timeout=300) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except Exception as exc:
             if attempt == 3:
@@ -469,6 +527,10 @@ def post_json(payload_obj: dict) -> dict:
 
 
 def main() -> None:
+    if os.environ.get("DISABLE_BACKLOG_SYNC", "0").strip().lower() in {"1", "true", "yes"}:
+        print("[SheetPush] DISABLE_BACKLOG_SYNC is active; exiting cleanly.", flush=True)
+        return
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE, help="Rows per POST batch")
     parser.add_argument("--max-leads", type=int, default=DEFAULT_MAX_LEADS, help="Maximum new leads to append per run")
@@ -482,10 +544,10 @@ def main() -> None:
         print("[SheetPush] Another sync instance is already running; exiting cleanly.", flush=True)
         sys.exit(0)
 
-    batch_sz = max(200, min(350, args.batch_size))
+    batch_sz = max(25, min(350, args.batch_size))
     max_total = max(12000, args.max_leads)
 
-    conn = sqlite3.connect(str(DB_PATH))
+    conn = sqlite3.connect(str(DB_PATH), timeout=30.0)
     if args.reset_tracker:
         conn.execute("DROP TABLE IF EXISTS sheet_synced_leads")
         conn.commit()
