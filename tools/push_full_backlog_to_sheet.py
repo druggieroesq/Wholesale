@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """
-MRO Wholesale Pipeline — Uncapped Continuous Growth Sheet Sync (v20.37)
+MRO Wholesale Pipeline — Uncapped Continuous Growth Sheet Sync (v20.39)
 - Never wipes existing leads on the sheet (100% non-destructive APPEND_LEADS).
-- Tracks synced ASINs in SQLite (sheet_synced_leads) so after the initial 12,000+ lead
-  load, every subsequent sweep appends ONLY newly discovered ASINs in seconds—allowing
-  the pipeline and Brand Opportunity Matrix to grow continuously without limits.
+- Ingests SQLite tables + verified_catalog_hits.csv + all Zoro & Grainger report files.
+- Tracks synced ASINs in SQLite (sheet_synced_leads) so every sweep appends ONLY new ASINs.
 """
 
 import argparse
@@ -22,6 +21,8 @@ from pathlib import Path
 
 DB_PATH = Path("/app/data/hunter_engine.db")
 VERIFIED_CSV = Path("/app/data/verified_catalog_hits.csv")
+DATA_DIR = Path("/app/data")
+REPORTS_DIR = Path("/app/data/reports")
 LOCK_FILE = Path("/tmp/push_full_backlog_to_sheet.lock")
 BLOCKLIST_PATHS = [
     Path("/app/data/ip_blocklist.json"),
@@ -120,26 +121,74 @@ def infer_amazon_pack_qty(db_pack: int, title: str) -> int:
     return 1
 
 
+def _normalize_hit_record(r: dict, default_vendor: str = "") -> dict | None:
+    asin = str(r.get("asin") or r.get("ASIN") or "").strip().upper()
+    if not asin or len(asin) != 10:
+        return None
+    vendor = str(
+        r.get("matched_vendor")
+        or r.get("vendor")
+        or r.get("distributor")
+        or r.get("source")
+        or default_vendor
+    ).strip()
+    if not vendor and "zoro" in str(r.get("direct_url") or r.get("url") or "").lower():
+        vendor = "Zoro"
+    if not vendor and "grainger" in str(r.get("direct_url") or r.get("url") or "").lower():
+        vendor = "Grainger"
+    return {
+        "asin": asin,
+        "title": str(r.get("title") or r.get("product_title") or "").strip(),
+        "brand": str(r.get("brand") or r.get("manufacturer") or "").strip(),
+        "vendor": vendor,
+        "wholesale_cost": float(r.get("wholesale_cost") or r.get("unit_cost") or r.get("zoro_price") or r.get("grainger_price") or r.get("cost") or 0),
+        "buy_box_price": float(r.get("buy_box") or r.get("buy_box_price") or r.get("current_bb") or r.get("amazon_price") or 0),
+        "net_profit": float(r.get("net_profit") or r.get("profit") or 0),
+        "sales_rank": int(float(r.get("sales_rank") or r.get("bsr") or r.get("rank") or 0)),
+        "monthly_velocity": int(float(r.get("monthly_velocity") or r.get("monthly_sold") or 0)),
+        "competitive_fba": int(float(r["competitive_fba"])) if r.get("competitive_fba") not in (None, "") else None,
+        "match_type": str(r.get("match_type") or "CATALOG").strip(),
+        "direct_url": str(r.get("direct_url") or r.get("zoro_url") or r.get("grainger_url") or r.get("url") or "").strip(),
+    }
+
+
 def load_verified_hits() -> dict[str, dict]:
     hits: dict[str, dict] = {}
-    if not VERIFIED_CSV.exists():
-        return hits
-    with open(VERIFIED_CSV, newline="", encoding="utf-8-sig") as f:
-        for r in csv.DictReader(f):
-            asin = (r.get("asin") or "").strip().upper()
-            if asin:
-                hits[asin] = {
-                    "asin": asin,
-                    "title": (r.get("title") or "").strip(),
-                    "brand": (r.get("brand") or "").strip(),
-                    "vendor": (r.get("matched_vendor") or "").strip(),
-                    "wholesale_cost": float(r.get("wholesale_cost") or 0),
-                    "buy_box_price": float(r.get("buy_box") or 0),
-                    "net_profit": float(r.get("net_profit") or 0),
-                    "sales_rank": int(float(r.get("sales_rank") or 0)),
-                    "match_type": (r.get("match_type") or "CATALOG").strip(),
-                    "direct_url": (r.get("direct_url") or "").strip(),
-                }
+    if VERIFIED_CSV.exists():
+        with open(VERIFIED_CSV, newline="", encoding="utf-8-sig") as f:
+            for r in csv.DictReader(f):
+                rec = _normalize_hit_record(r)
+                if rec:
+                    hits[rec["asin"]] = rec
+
+    # Also ingest any Zoro / Grainger scout or catalog hit files in /app/data and /app/data/reports
+    for search_dir in (DATA_DIR, REPORTS_DIR):
+        if not search_dir.exists():
+            continue
+        for fp in search_dir.glob("*"):
+            fname = fp.name.lower()
+            if not ("zoro" in fname or "grainger" in fname):
+                continue
+            default_v = "Zoro" if "zoro" in fname else "Grainger"
+            try:
+                if fp.suffix.lower() == ".csv":
+                    with open(fp, newline="", encoding="utf-8-sig") as f:
+                        for r in csv.DictReader(f):
+                            rec = _normalize_hit_record(r, default_vendor=default_v)
+                            if rec and (rec["asin"] not in hits or not hits[rec["asin"]].get("vendor")):
+                                hits[rec["asin"]] = rec
+                elif fp.suffix.lower() == ".json":
+                    raw = json.loads(fp.read_text(encoding="utf-8"))
+                    items = raw if isinstance(raw, list) else list(raw.values()) if isinstance(raw, dict) else []
+                    for r in items:
+                        if not isinstance(r, dict):
+                            continue
+                        rec = _normalize_hit_record(r, default_vendor=default_v)
+                        if rec and (rec["asin"] not in hits or not hits[rec["asin"]].get("vendor")):
+                            hits[rec["asin"]] = rec
+            except Exception as exc:
+                print(f"[SheetPush] Warn reading {fp.name}: {exc}", flush=True)
+
     return hits
 
 
@@ -185,13 +234,15 @@ def fetch_eligible_leads(
         cur = conn.cursor()
         tables = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'")]
         ordered_tables = [
-            t for t in ("candidate_cache", "verified_deals", "sourcing_backlog", "keepa_candidates", "asin_candidates")
+            t for t in ("verified_deals", "zoro_leads", "grainger_leads", "candidate_cache", "sourcing_backlog", "keepa_candidates", "asin_candidates")
             if t in tables
         ] + [
             t for t in tables
             if t not in {
-                "candidate_cache",
                 "verified_deals",
+                "zoro_leads",
+                "grainger_leads",
+                "candidate_cache",
                 "sourcing_backlog",
                 "keepa_candidates",
                 "asin_candidates",
@@ -205,7 +256,7 @@ def fetch_eligible_leads(
             "title": ["title", "product_title"],
             "brand": ["brand", "manufacturer"],
             "vendor": ["vendor", "matched_vendor", "supplier", "distributor"],
-            "wholesale_cost": ["wholesale_cost", "unit_cost", "promo_unit_cost", "buy_cost", "cost"],
+            "wholesale_cost": ["wholesale_cost", "unit_cost", "promo_unit_cost", "buy_cost", "zoro_price", "grainger_price", "cost"],
             "buy_box_price": ["current_bb", "buy_box_price", "buy_box", "avg90_bb", "effective_bb", "amazon_price"],
             "avg90_bb": ["avg90_bb"],
             "net_profit": ["net_profit", "profit"],
@@ -245,6 +296,10 @@ def fetch_eligible_leads(
                 if not asin or len(asin) != 10:
                     continue
                 existing = by_asin.setdefault(asin, {"asin": asin})
+                if "zoro" in table.lower() and not existing.get("vendor"):
+                    existing["vendor"] = "Zoro"
+                elif "grainger" in table.lower() and not existing.get("vendor"):
+                    existing["vendor"] = "Grainger"
                 for k, val in rec.items():
                     if k != "asin" and val not in (None, "", 0, 0.0):
                         if k not in existing or existing[k] in (None, "", 0, 0.0):
@@ -306,7 +361,7 @@ def fetch_eligible_leads(
 
         sales_rank = int(float((hit["sales_rank"] if hit and hit.get("sales_rank") else item.get("sales_rank")) or 0))
         drops_90 = int(float(item.get("drops_90") or 0))
-        raw_vel = int(float(item.get("monthly_velocity") or 0))
+        raw_vel = int(float((hit["monthly_velocity"] if hit and hit.get("monthly_velocity") else item.get("monthly_velocity")) or 0))
         if raw_vel > 0:
             vel = raw_vel
         elif drops_90 > 0:
@@ -314,10 +369,12 @@ def fetch_eligible_leads(
         elif 0 < sales_rank <= 500000:
             vel = 10
         else:
-            continue
+            vel = 10 if vendor else 0
+            if vel == 0:
+                continue
 
         tot = int(float(item.get("total_sellers") or 3))
-        raw_fba = item.get("competitive_fba")
+        raw_fba = hit.get("competitive_fba") if hit and hit.get("competitive_fba") is not None else item.get("competitive_fba")
         fba = int(float(raw_fba)) if raw_fba is not None else max(0, min(3, tot - 1))
         if fba == 0 and tot < 3:
             tot = 3

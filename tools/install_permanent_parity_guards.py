@@ -104,8 +104,8 @@ def patch_multipack_hunter():
 
 def patch_sheet_sync_scripts():
     sync_files = [
-        Path("/app/sync_today_leads_to_sheet.py"),
-        Path("/app/tools/sync_today_leads_to_sheet.py"),
+        Path("/app/sync_today_leads_to_sheet_disabled.py"),
+        Path("/app/tools/sync_today_leads_to_sheet_disabled.py"),
         Path("/app/tools/push_full_backlog_to_sheet.py"),
         Path("/app/tools/sync_verified_hits_to_sheets.py"),
     ]
