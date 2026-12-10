@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """
 Contarmarket Authenticated Distributor Scraper (ContarPlus+ Member Pricing + Volume Tiers)
+- Auto-discovered every 7 days by tools/weekly_catalog_refresh.py (scrape_*.py).
 - Authenticates via CONTARMARKET_COOKIE (or CONTARMARKET_EMAIL / CONTARMARKET_PASSWORD).
-- Extracts logged-in ContarPlus+ pricing, volume discount break tiers, and live stock availability.
-- Enriches barcodes via Keepa and pushes qualifying $500+/mo Our-Share leads to Code.gs v20.51.
+- Defaults to fetching logged-in member variant pricing (/products/<handle>.js) on every run.
+- Extracts volume discount break tiers, live stock availability, and Keepa ASIN matches.
+- Enforces the $500/mo Our-Share viability gate and pushes 40-col rows to Code.gs v20.51.
 """
 
 import argparse
@@ -198,7 +200,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Authenticated Contarmarket deal & volume-discount scraper")
     parser.add_argument("--contarpay-credit", type=float, default=0.02, help="Extra ACH/Zelle credit (default 0.02 = 2%)")
     parser.add_argument("--inbound-per-unit", type=float, default=0.35, help="Inbound shipping/prep per unit ($)")
-    parser.add_argument("--fetch-member-js", action="store_true", help="Query /products/<handle>.js for logged-in member price")
+    parser.add_argument(
+        "--no-member-js",
+        action="store_false",
+        dest="fetch_member_js",
+        default=True,
+        help="Disable /products/<handle>.js logged-in price lookup (enabled by default for weekly runs)",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Do not post to Google Sheets webhook")
     args = parser.parse_args()
 
