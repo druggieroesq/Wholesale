@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
 """
-Zoro Authenticated Account Scraper (ZORO_PROXY + Cookie Parser + 2-Step Playwright Auto-Login)
+Zoro Authenticated Account Scraper (Patchright Stealth + ZORO_PROXY Residential + 2-Step Login)
 - Auto-discovered every 7 days by tools/weekly_catalog_refresh.py (scrape_*.py).
-- Supports optional ZORO_PROXY (http://user:pass@host:port) for residential IP routing on Railway.
-- Authenticates via ZORO_COOKIE (Base64 JSON, raw Cookie-Editor JSON, or 'k=v' header string)
-  or falls back to Zoro's 2-step login (Email -> Continue -> Password -> Sign In) using
-  ZORO_EMAIL and ZORO_PASSWORD.
-- Crawls /deals/, Zoro Select, Janitorial, Safety, Plumbing, Electrical, Adhesives, and Packaging.
-- Extracts UPC/GTIN/MPN from JSON-LD & HTML specs, caches metadata in /app/data/zoro_upc_cache.json,
-  matches via Keepa API, and enforces the $500/mo Our-Share viability gate before pushing to Code.gs.
+- Uses Patchright (CDP-leak-patched Chromium) + ZORO_PROXY (sticky US residential IP) to pass
+  Akamai Bot Manager and DataDome on Railway.
+- Authenticates via ZORO_COOKIE or Zoro's 2-step login (ZORO_EMAIL -> Continue -> ZORO_PASSWORD).
+- Extracts UPC/GTIN/MPN & live account pricing, matches via Keepa API, and enforces the $500/mo
+  Our-Share viability gate before pushing to Code.gs.
 """
 
 import argparse
@@ -48,8 +46,18 @@ TARGET_PATHS = [
 ]
 
 
+def _get_sync_playwright():
+    try:
+        from patchright.sync_api import sync_playwright  # type: ignore
+        print("[STEALTH] Using Patchright (CDP-patched Chromium).")
+        return sync_playwright
+    except ImportError:
+        from playwright.sync_api import sync_playwright  # type: ignore
+        print("[STEALTH] Using standard Playwright (install 'patchright' for Akamai/DataDome bypass).")
+        return sync_playwright
+
+
 def parse_cookie_input(raw: str) -> List[Dict[str, Any]]:
-    """Convert Base64 JSON, raw Cookie-Editor JSON array, or 'k=v; k2=v2' header string into Playwright cookies."""
     raw = (raw or "").strip()
     if not raw:
         return []
@@ -157,8 +165,8 @@ def extract_pack_count(text: str) -> int:
 
 def _is_page_logged_in(page: Any) -> bool:
     try:
-        page.goto(f"{BASE_SITE}/account/", wait_until="domcontentloaded", timeout=25000)
-        page.wait_for_timeout(2000)
+        page.goto(f"{BASE_SITE}/account/", wait_until="domcontentloaded", timeout=30000)
+        page.wait_for_timeout(2500)
         html_low = page.content().lower()
         return "login" not in page.url.lower() and any(
             m in html_low for m in ("sign out", "log out", "order history", "tax exemption", "my account")
@@ -168,14 +176,13 @@ def _is_page_logged_in(page: Any) -> bool:
 
 
 def _perform_two_step_login(page: Any, email: str, password: str) -> bool:
-    """Handle Zoro's 2-step login: Step 1 Email -> Continue -> Step 2 Password -> Sign In."""
     try:
-        print("[AUTH] Attempting 2-step Zoro login via Playwright...")
-        page.goto(f"{BASE_SITE}/account/login/", wait_until="domcontentloaded", timeout=30000)
-        page.wait_for_timeout(2000)
+        print("[AUTH] Attempting 2-step Zoro login...")
+        page.goto(f"{BASE_SITE}/account/login/", wait_until="domcontentloaded", timeout=35000)
+        page.wait_for_timeout(2500)
 
         email_input = page.locator('input[type="email"], input[name*="email" i], input[id*="email" i]').first
-        email_input.wait_for(state="visible", timeout=15000)
+        email_input.wait_for(state="visible", timeout=20000)
         email_input.fill(email)
 
         pass_input = page.locator('input[type="password"], input[name*="password" i]').first
@@ -184,17 +191,17 @@ def _perform_two_step_login(page: Any, email: str, password: str) -> bool:
                 'button[type="submit"], button:has-text("Continue"), button:has-text("Next"), button:has-text("Sign In")'
             ).first
             cont_btn.click()
-            page.wait_for_timeout(2500)
+            page.wait_for_timeout(3000)
 
-        pass_input.wait_for(state="visible", timeout=15000)
+        pass_input.wait_for(state="visible", timeout=20000)
         pass_input.fill(password)
 
         submit_btn = page.locator('button[type="submit"], button:has-text("Sign In"), button:has-text("Log In")').first
         submit_btn.click()
-        page.wait_for_timeout(4500)
+        page.wait_for_timeout(5000)
         return _is_page_logged_in(page)
     except Exception as exc:
-        print(f"[WARN] 2-step Playwright login failed: {exc}")
+        print(f"[WARN] 2-step login failed: {exc}")
         return False
 
 
@@ -269,8 +276,8 @@ def parse_product_html(url: str, html: str) -> Optional[Dict[str, Any]]:
     }
 
 
-def crawl_zoro_with_playwright(max_pages_per_cat: int, max_fetches: int) -> Tuple[List[Dict[str, Any]], bool]:
-    from playwright.sync_api import sync_playwright  # type: ignore
+def crawl_zoro_with_browser(max_pages_per_cat: int, max_fetches: int) -> Tuple[List[Dict[str, Any]], bool]:
+    sync_playwright = _get_sync_playwright()
 
     raw_cookie = ZORO_COOKIE
     if not raw_cookie and ZORO_COOKIE_CACHE_FILE.exists():
@@ -284,12 +291,14 @@ def crawl_zoro_with_playwright(max_pages_per_cat: int, max_fetches: int) -> Tupl
 
     launch_kwargs: Dict[str, Any] = {
         "headless": True,
-        "args": ["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"],
+        "args": ["--no-sandbox", "--disable-dev-shm-usage"],
     }
     proxy_cfg = build_playwright_proxy(ZORO_PROXY)
     if proxy_cfg:
         launch_kwargs["proxy"] = proxy_cfg
-        print(f"[NET] Routing Zoro Playwright through proxy: {proxy_cfg['server']}")
+        print(f"[NET] Routing Zoro browser through residential proxy: {proxy_cfg['server']}")
+    else:
+        print("[WARN] ZORO_PROXY is not set — Railway datacenter IP may trigger Akamai/DataDome 403.")
 
     urls: set[str] = set()
     results: List[Dict[str, Any]] = []
@@ -298,16 +307,15 @@ def crawl_zoro_with_playwright(max_pages_per_cat: int, max_fetches: int) -> Tupl
     with sync_playwright() as p:
         browser = p.chromium.launch(**launch_kwargs)
         context = browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             viewport={"width": 1440, "height": 900},
+            locale="en-US",
+            timezone_id="America/New_York",
         )
-        context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
         if pw_cookies:
             context.add_cookies(pw_cookies)
 
         page = context.new_page()
 
-        # Verify existing cookies first, then fall back to 2-step email/password login
         if pw_cookies and _is_page_logged_in(page):
             logged_in = True
             print("[AUTH] Verified active logged-in Zoro account via cookies!")
@@ -316,15 +324,14 @@ def crawl_zoro_with_playwright(max_pages_per_cat: int, max_fetches: int) -> Tupl
             if logged_in:
                 print("[AUTH] Successfully logged in via 2-step email/password!")
 
-        # Discover product URLs
         for path in TARGET_PATHS:
             found_in_cat = 0
             for pg in range(1, max_pages_per_cat + 1):
                 sep = "&" if "?" in path else "?"
                 target = f"{BASE_SITE}{path}{sep}page={pg}" if pg > 1 else f"{BASE_SITE}{path}"
                 try:
-                    resp = page.goto(target, wait_until="domcontentloaded", timeout=25000)
-                    page.wait_for_timeout(2000)
+                    resp = page.goto(target, wait_until="domcontentloaded", timeout=30000)
+                    page.wait_for_timeout(2500)
                     status = resp.status if resp else 0
                     html = page.content()
                     if status == 403 or "access denied" in html.lower():
@@ -348,8 +355,8 @@ def crawl_zoro_with_playwright(max_pages_per_cat: int, max_fetches: int) -> Tupl
 
         for idx, u in enumerate(sorted_urls, 1):
             try:
-                page.goto(u, wait_until="domcontentloaded", timeout=20000)
-                page.wait_for_timeout(900)
+                page.goto(u, wait_until="domcontentloaded", timeout=25000)
+                page.wait_for_timeout(1000)
                 parsed = parse_product_html(u, page.content())
                 if parsed:
                     results.append(parsed)
@@ -358,7 +365,6 @@ def crawl_zoro_with_playwright(max_pages_per_cat: int, max_fetches: int) -> Tupl
             except Exception:
                 continue
 
-        # Save refreshed session cookies to persistent volume
         try:
             fresh = context.cookies("https://www.zoro.com")
             if fresh:
@@ -442,7 +448,7 @@ def main() -> None:
     args = parser.parse_args()
 
     cache = load_cache()
-    raw_items, is_logged_in = crawl_zoro_with_playwright(args.max_pages, args.max_fetches)
+    raw_items, is_logged_in = crawl_zoro_with_browser(args.max_pages, args.max_fetches)
     parsed_items: Dict[str, Dict[str, Any]] = {}
 
     for res in raw_items:
