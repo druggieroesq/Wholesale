@@ -3,9 +3,8 @@
 Zoro Reverse-Sourcing Finder via Keepa Product Finder API (Zero zoro.com Scraping)
 - Filename kept as tools/scrape_zoro_deals.py so tools/weekly_catalog_refresh.py
   auto-discovers and runs it every 7 days without hitting zoro.com's WAF.
-- Queries Keepa's POST /query (Product Finder) across Zoro's core MRO & industrial brands
-  (Zoro Select, Dayton, Westward, 3M, Brady, Hubbell, Loctite, Rubbermaid Commercial, etc.)
-  to surface high-velocity, multi-seller Amazon ASINs.
+- Includes automatic Keepa 429 rate-limit backoff (waits for token refill and retries)
+  and uses perPage=50 by default (~11 tokens per finder query).
 - Calculates exact FBA fees, Our-Share monthly velocity ($500+/mo profit gate), and the
   Maximum Target Zoro Unit Cost needed to achieve your target ROI, then pushes leads to
   Google Sheets with direct Zoro MPN/UPC search links.
@@ -28,7 +27,6 @@ WEBHOOK_URL = os.getenv(
 KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "").strip()
 SEEN_ASINS_FILE = Path("/app/data/zoro_keepa_seen_asins.json")
 
-# Core brands heavily stocked by Zoro (including Grainger/Zoro house brands Dayton & Westward)
 DEFAULT_ZORO_BRANDS = [
     "Zoro Select",
     "Dayton",
@@ -80,7 +78,46 @@ def extract_pack_count(text: str) -> int:
     return 1
 
 
-def query_keepa_finder(brands: List[str], per_page: int = 150) -> List[str]:
+def keepa_request_with_retry(
+    method: str,
+    url: str,
+    params: Dict[str, Any],
+    json_body: Optional[Dict[str, Any]] = None,
+    max_retries: int = 4,
+) -> Dict[str, Any]:
+    """Execute a Keepa API call, sleeping and retrying automatically on HTTP 429."""
+    for attempt in range(1, max_retries + 1):
+        if method == "POST":
+            resp = requests.post(
+                url,
+                params=params,
+                json=json_body,
+                headers={"Content-Type": "application/json"},
+                timeout=45,
+            )
+        else:
+            resp = requests.get(url, params=params, timeout=35)
+
+        if resp.status_code == 429:
+            wait_sec = 65
+            try:
+                err_data = resp.json()
+                refill_ms = int(err_data.get("refillIn") or 0)
+                if refill_ms > 0:
+                    wait_sec = max(15, int(refill_ms / 1000) + 5)
+            except Exception:
+                pass
+            print(f"[KEEPA-429] Token bucket empty (attempt {attempt}/{max_retries}). Waiting {wait_sec}s for refill...")
+            time.sleep(wait_sec)
+            continue
+
+        resp.raise_for_status()
+        return resp.json()
+
+    raise RuntimeError("Keepa API rate limit (429) persisted after max retries.")
+
+
+def query_keepa_finder(brands: List[str], per_page: int = 50) -> List[str]:
     """Use Keepa Product Finder (POST /query) to find active, multi-seller ASINs for Zoro brands."""
     if not KEEPA_API_KEY:
         print("[ERROR] KEEPA_API_KEY is not set.")
@@ -101,15 +138,7 @@ def query_keepa_finder(brands: List[str], per_page: int = 150) -> List[str]:
     }
 
     try:
-        resp = requests.post(
-            url,
-            params=params,
-            json=selection,
-            headers={"Content-Type": "application/json"},
-            timeout=45,
-        )
-        resp.raise_for_status()
-        data = resp.json()
+        data = keepa_request_with_retry("POST", url, params=params, json_body=selection)
         asin_list = data.get("asinList") or []
         tokens_left = data.get("tokensLeft")
         print(
@@ -123,12 +152,12 @@ def query_keepa_finder(brands: List[str], per_page: int = 150) -> List[str]:
 
 
 def fetch_keepa_products(asins: List[str]) -> List[Dict[str, Any]]:
-    """Hydrate candidate ASINs in batches of 50 with 90-day stats & Buy Box data."""
+    """Hydrate candidate ASINs in batches of 25 with 90-day stats & Buy Box data."""
     if not KEEPA_API_KEY or not asins:
         return []
     products: List[Dict[str, Any]] = []
-    for i in range(0, len(asins), 50):
-        batch = asins[i : i + 50]
+    for i in range(0, len(asins), 25):
+        batch = asins[i : i + 25]
         params = {
             "key": KEEPA_API_KEY,
             "domain": 1,
@@ -137,17 +166,15 @@ def fetch_keepa_products(asins: List[str]) -> List[Dict[str, Any]]:
             "buybox": 1,
         }
         try:
-            resp = requests.get("https://api.keepa.com/product", params=params, timeout=30)
-            resp.raise_for_status()
-            payload = resp.json()
+            payload = keepa_request_with_retry("GET", "https://api.keepa.com/product", params=params)
             products.extend(payload.get("products") or [])
             print(
-                f"[KEEPA-PRODUCT] Hydrated batch {i // 50 + 1} ({len(batch)} ASINs) | "
+                f"[KEEPA-PRODUCT] Hydrated batch {i // 25 + 1} ({len(batch)} ASINs) | "
                 f"tokensLeft={payload.get('tokensLeft')}"
             )
         except Exception as exc:
             print(f"[WARN] Keepa product batch failed: {exc}")
-        time.sleep(0.6)
+        time.sleep(2.0)
     return products
 
 
@@ -159,7 +186,7 @@ def main() -> None:
         default=",".join(DEFAULT_ZORO_BRANDS),
         help="Comma-separated Zoro brands to search in Keepa",
     )
-    parser.add_argument("--per-page", type=int, default=150, help="Max ASINs to pull from Keepa Finder (default 150)")
+    parser.add_argument("--per-page", type=int, default=50, help="Max ASINs to pull from Keepa Finder (default 50)")
     parser.add_argument(
         "--target-roi",
         type=float,
@@ -193,7 +220,6 @@ def main() -> None:
         current = stats.get("current") or []
         avg90 = stats.get("avg90") or []
 
-        # Index 18 = Buy Box shipping-included; Index 1 = Lowest New
         bb_cents = (
             current[18]
             if len(current) > 18 and current[18] and current[18] > 0
