@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-Contarmarket Authenticated Distributor Scraper (HTML Metafield UPC + Auto Estimate -> Exact ContarPlus+)
-- Crawls active Contarmarket collections (member-deals, deals, volume-discount, price-drop, clearance,
-  best-seller, wholesale-products-to-resale, all-products).
+Contarmarket Authenticated Distributor Scraper (HTML Metafield UPC + Exact Badge & Auto Estimate->Live ContarPlus+)
+- Auto-discovered every 7 days by tools/weekly_catalog_refresh.py (scrape_*.py).
+- Crawls reseller-deals, member-deals, deals, volume-discount, price-drop, clearance, best-seller,
+  wholesale-products-to-resale, and all-products.
 - Extracts UPCs from variant.barcode, tags, body_html, AND /products/<handle> HTML metafields
-  (with persistent JSON caching at /app/data/contarmarket_upc_cache.json for fast weekly runs).
-- Auto-switches between Pre-Subscription Estimate Mode and Exact Live ContarPlus+ pricing.
-- Enforces the $500/mo Our-Share viability gate and pushes 40-col rows to Code.gs v20.51.
+  (persisted in /app/data/contarmarket_upc_cache.json).
+- Parses exact ContarPlus prices ("ContarPlus$27.07", "ContarPlus -5%", "ContarPlus$0.36 back") from product pages
+  when not subscribed yet, and switches automatically to 100% live /products/<handle>.js member prices once active.
 """
 
 import argparse
@@ -32,6 +33,7 @@ UPC_CACHE_FILE = Path("/app/data/contarmarket_upc_cache.json")
 
 BASE_SITE = "https://www.contarmarket.com"
 TARGET_COLLECTIONS = [
+    "reseller-deals",
     "member-deals",
     "deals",
     "volume-discount",
@@ -171,6 +173,7 @@ def parse_volume_tier(tags: List[str], body_html: str) -> Tuple[int, float]:
 
 
 def parse_contarplus_from_text(blob: str, pack_price: float) -> Tuple[float, str]:
+    """Parse exact ContarPlus badges: 'ContarPlus -5%', 'ContarPlus$27.07', or 'ContarPlus$0.36 back'."""
     m_pct = re.search(r"ContarPlus\s*[-−]\s*(\d+(?:\.\d+)?)\s*%", blob, re.I)
     if m_pct:
         pct = float(m_pct.group(1)) / 100.0
@@ -183,6 +186,13 @@ def parse_contarplus_from_text(blob: str, pack_price: float) -> Tuple[float, str
         pct = min(0.40, amt / pack_price)
         if pct >= 0.01:
             return pct, f"Badge ContarPlus -${amt:.2f}"
+
+    m_back = re.search(r"ContarPlus\s*\$(\d+(?:\.\d+)?)\s*back", blob, re.I)
+    if m_back and pack_price > 0:
+        credit_amt = float(m_back.group(1))
+        pct = min(0.10, credit_amt / pack_price)
+        if pct >= 0.005:
+            return pct, f"Badge ContarPlus ${credit_amt:.2f} Credit"
 
     m_price = re.search(r"ContarPlus\s*\$(\d+(?:\.\d+)?)", blob, re.I)
     if m_price and pack_price > 0:
@@ -198,7 +208,6 @@ def parse_contarplus_from_text(blob: str, pack_price: float) -> Tuple[float, str
 def inspect_product_page(
     handle: str, pack_price: float, is_member_active: bool, cookie_header: str
 ) -> Tuple[str, str, Dict[int, float], float, str]:
-    """Fetch /products/<handle> HTML & .js to extract metafield UPC + live/badge ContarPlus pricing."""
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     }
@@ -327,7 +336,7 @@ def main() -> None:
     parser.add_argument("--est-general-disc", type=float, default=0.06, help="Conservative ContarPlus estimate before subscribing (default 0.06 = 6%%)")
     parser.add_argument("--contarpay-credit", type=float, default=0.02, help="Extra ACH/Zelle credit (default 0.02 = 2%%)")
     parser.add_argument("--inbound-per-unit", type=float, default=0.35, help="Inbound shipping/prep per unit ($)")
-    parser.add_argument("--max-html-fetches", type=int, default=600, help="Max uncached /products/<handle> HTML lookups per run")
+    parser.add_argument("--max-html-fetches", type=int, default=800, help="Max uncached /products/<handle> HTML lookups per run")
     parser.add_argument("--dry-run", action="store_true", help="Do not post to Google Sheets webhook")
     args = parser.parse_args()
 
@@ -350,7 +359,6 @@ def main() -> None:
                 p["_collection"] = col
                 raw_products[handle] = p
 
-    # Identify handles that need HTML page inspection (uncached UPC or active member price lookup)
     handles_to_fetch: List[Tuple[str, float]] = []
     for handle, p in raw_products.items():
         tags = [str(t) for t in (p.get("tags") or [])]
@@ -371,7 +379,10 @@ def main() -> None:
             if len(handles_to_fetch) < args.max_html_fetches:
                 handles_to_fetch.append((handle, first_price))
 
-    print(f"[INFO] Unique products: {len(raw_products)} | Cached UPCs: {sum(1 for v in upc_cache.values() if v)} | Fetching HTML for {len(handles_to_fetch)} handles...")
+    print(
+        f"[INFO] Unique products: {len(raw_products)} | Cached UPCs: {sum(1 for v in upc_cache.values() if v)} "
+        f"| Fetching HTML for {len(handles_to_fetch)} handles..."
+    )
 
     html_meta: Dict[str, Tuple[Dict[int, float], float, str]] = {}
     if handles_to_fetch:
@@ -383,7 +394,7 @@ def main() -> None:
             }
             for fut in as_completed(futures):
                 h, found_upc, v_prices, b_disc, b_label = fut.result()
-                upc_cache[h] = found_upc  # stores "" if product genuinely has no UPC so we don't re-scrape it
+                upc_cache[h] = found_upc
                 html_meta[h] = (v_prices, b_disc, b_label)
         save_upc_cache(upc_cache)
 
@@ -424,9 +435,9 @@ def main() -> None:
                 if html_disc > 0:
                     member_disc = html_disc
                     cp_label = f"EST. CONTARPLUS ({html_label})"
-                elif col == "member-deals":
+                elif col in ("member-deals", "reseller-deals"):
                     member_disc = 0.10
-                    cp_label = "EST. CONTARPLUS (-10% Member-Deals)"
+                    cp_label = f"EST. CONTARPLUS (-10% {col})"
                 else:
                     member_disc = args.est_general_disc
                     cp_label = f"EST. CONTARPLUS (-{int(member_disc * 100)}% Est.)"
