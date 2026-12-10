@@ -1,29 +1,36 @@
 #!/usr/bin/env python3
 """
-Zoro Authenticated Account Scraper (Cookie-Editor JSON + 2-Step Playwright Auto-Login + Full Chromium Crawl)
+Zoro Authenticated Account Scraper (ZORO_PROXY + Cookie Parser + 2-Step Playwright Auto-Login)
 - Auto-discovered every 7 days by tools/weekly_catalog_refresh.py (scrape_*.py).
-- Uses Playwright Chromium for both authentication AND catalog/product scraping so Akamai WAF never blocks
-  Railway datacenter requests.
-- Supports Zoro's 2-step login (Email -> Continue -> Password -> Sign In) when ZORO_COOKIE expires.
+- Supports optional ZORO_PROXY (http://user:pass@host:port) for residential IP routing on Railway.
+- Authenticates via ZORO_COOKIE (Base64 JSON, raw Cookie-Editor JSON, or 'k=v' header string)
+  or falls back to Zoro's 2-step login (Email -> Continue -> Password -> Sign In) using
+  ZORO_EMAIL and ZORO_PASSWORD.
+- Crawls /deals/, Zoro Select, Janitorial, Safety, Plumbing, Electrical, Adhesives, and Packaging.
+- Extracts UPC/GTIN/MPN from JSON-LD & HTML specs, caches metadata in /app/data/zoro_upc_cache.json,
+  matches via Keepa API, and enforces the $500/mo Our-Share viability gate before pushing to Code.gs.
 """
 
 import argparse
+import base64
 import json
 import os
 from pathlib import Path
 import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 import requests
 
 WEBHOOK_URL = os.getenv(
     "WEBHOOK_URL",
     "https://script.google.com/macros/s/AKfycbwwRsM3DWfYtE0D_Tr6cmayvo-twV8gXMLo0MzT8bvqbqsIRFbWIJpoQRW7TzDcxR9Y/exec",
 )
-KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "")
+KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "").strip()
 ZORO_COOKIE = os.getenv("ZORO_COOKIE", "").strip()
 ZORO_EMAIL = os.getenv("ZORO_EMAIL", "").strip()
 ZORO_PASSWORD = os.getenv("ZORO_PASSWORD", "").strip()
+ZORO_PROXY = os.getenv("ZORO_PROXY", "").strip()
 
 ZORO_CACHE_FILE = Path("/app/data/zoro_upc_cache.json")
 ZORO_COOKIE_CACHE_FILE = Path("/app/data/zoro_session_cookies.json")
@@ -42,14 +49,22 @@ TARGET_PATHS = [
 
 
 def parse_cookie_input(raw: str) -> List[Dict[str, Any]]:
-    """Convert Cookie-Editor JSON array OR 'k=v; k2=v2' header string into Playwright cookie dicts."""
+    """Convert Base64 JSON, raw Cookie-Editor JSON array, or 'k=v; k2=v2' header string into Playwright cookies."""
     raw = (raw or "").strip()
     if not raw:
         return []
 
+    if not raw.startswith("[") and "=" not in raw[:40]:
+        try:
+            raw = base64.b64decode(raw).decode("utf-8").strip()
+        except Exception as exc:
+            print(f"[WARN] Could not Base64-decode ZORO_COOKIE: {exc}")
+
     if raw.startswith("["):
         try:
             arr = json.loads(raw)
+            if isinstance(arr, dict):
+                arr = [arr]
             pw_cookies = []
             for item in arr:
                 name = str(item.get("name") or "").strip()
@@ -70,7 +85,7 @@ def parse_cookie_input(raw: str) -> List[Dict[str, Any]]:
                 pw_cookies.append(c)
             return pw_cookies
         except Exception as exc:
-            print(f"[WARN] Could not parse ZORO_COOKIE as JSON: {exc}")
+            print(f"[WARN] Could not parse ZORO_COOKIE JSON: {exc}")
 
     if raw.lower().startswith("cookie:"):
         raw = raw.split(":", 1)[1].strip()
@@ -88,6 +103,21 @@ def parse_cookie_input(raw: str) -> List[Dict[str, Any]]:
                     "secure": True,
                 })
     return pw_cookies
+
+
+def build_playwright_proxy(proxy_url: str) -> Optional[Dict[str, str]]:
+    if not proxy_url:
+        return None
+    pr = urlparse(proxy_url)
+    if not pr.hostname or not pr.port:
+        print("[WARN] ZORO_PROXY format invalid (expected http://user:pass@host:port) — ignoring proxy.")
+        return None
+    cfg: Dict[str, str] = {"server": f"{pr.scheme or 'http'}://{pr.hostname}:{pr.port}"}
+    if pr.username:
+        cfg["username"] = pr.username
+    if pr.password:
+        cfg["password"] = pr.password
+    return cfg
 
 
 def load_cache() -> Dict[str, Dict[str, Any]]:
@@ -148,7 +178,6 @@ def _perform_two_step_login(page: Any, email: str, password: str) -> bool:
         email_input.wait_for(state="visible", timeout=15000)
         email_input.fill(email)
 
-        # If password field isn't visible yet, click Continue / Next first
         pass_input = page.locator('input[type="password"], input[name*="password" i]').first
         if not pass_input.is_visible():
             cont_btn = page.locator(
@@ -253,15 +282,21 @@ def crawl_zoro_with_playwright(max_pages_per_cat: int, max_fetches: int) -> Tupl
     pw_cookies = parse_cookie_input(raw_cookie)
     print(f"[AUTH] Parsed {len(pw_cookies)} cookies from ZORO_COOKIE / cache.")
 
+    launch_kwargs: Dict[str, Any] = {
+        "headless": True,
+        "args": ["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"],
+    }
+    proxy_cfg = build_playwright_proxy(ZORO_PROXY)
+    if proxy_cfg:
+        launch_kwargs["proxy"] = proxy_cfg
+        print(f"[NET] Routing Zoro Playwright through proxy: {proxy_cfg['server']}")
+
     urls: set[str] = set()
     results: List[Dict[str, Any]] = []
     logged_in = False
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=True,
-            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"],
-        )
+        browser = p.chromium.launch(**launch_kwargs)
         context = browser.new_context(
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             viewport={"width": 1440, "height": 900},
@@ -272,7 +307,7 @@ def crawl_zoro_with_playwright(max_pages_per_cat: int, max_fetches: int) -> Tupl
 
         page = context.new_page()
 
-        # Verify login or fall back to 2-step login
+        # Verify existing cookies first, then fall back to 2-step email/password login
         if pw_cookies and _is_page_logged_in(page):
             logged_in = True
             print("[AUTH] Verified active logged-in Zoro account via cookies!")
@@ -281,7 +316,7 @@ def crawl_zoro_with_playwright(max_pages_per_cat: int, max_fetches: int) -> Tupl
             if logged_in:
                 print("[AUTH] Successfully logged in via 2-step email/password!")
 
-        # Discover product URLs via Chromium
+        # Discover product URLs
         for path in TARGET_PATHS:
             found_in_cat = 0
             for pg in range(1, max_pages_per_cat + 1):
@@ -323,7 +358,7 @@ def crawl_zoro_with_playwright(max_pages_per_cat: int, max_fetches: int) -> Tupl
             except Exception:
                 continue
 
-        # Persist refreshed cookies for next weekly run
+        # Save refreshed session cookies to persistent volume
         try:
             fresh = context.cookies("https://www.zoro.com")
             if fresh:
@@ -393,8 +428,13 @@ def fetch_keepa_by_upcs(upcs: List[str]) -> Dict[str, Dict[str, Any]]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Zoro Authenticated Account & Weekly Deals Scraper")
-    parser.add_argument("--fallback-reseller-discount", type=float, default=0.10, help="Reseller discount estimate when unauthenticated")
-    parser.add_argument("--ach-discount", type=float, default=0.01, help="Net 30 ACH payment discount (default 0.01 = 1%%)")
+    parser.add_argument(
+        "--fallback-reseller-discount",
+        type=float,
+        default=0.10,
+        help="Reseller discount estimate ONLY when unauthenticated (default 0.10 = 10%% on Zoro Select)",
+    )
+    parser.add_argument("--ach-discount", type=float, default=0.0, help="Net 30 ACH payment discount (default 0.0)")
     parser.add_argument("--inbound-per-unit", type=float, default=0.35, help="Inbound shipping/prep per unit ($)")
     parser.add_argument("--max-pages", type=int, default=4, help="Max category pages to crawl per category")
     parser.add_argument("--max-fetches", type=int, default=350, help="Max product pages to inspect per run")
@@ -486,7 +526,7 @@ def main() -> None:
             "vendor_unit_cost": round(item["single_unit_cost"], 2),
             "vendor": "Zoro",
             "notes": (
-                f"ZORO SKU {item['sku']} (MPN {item['mpn']} | {item['price_mode']} + 1% ACH) | "
+                f"ZORO SKU {item['sku']} (MPN {item['mpn']} | {item['price_mode']}) | "
                 f"${item['single_unit_cost']:.2f}/u x {amz_pack}-pk = ${landed_bundle_cogs:.2f} COGS | "
                 f"{roi_pct:.1f}% ROI | ${our_monthly_profit:,.0f}/mo Our Share"
             ),
