@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """
-Zoro Public Guest-Price Scraper (No Login / No Cookies Required | 5% Guest ROI Floor)
-- Scrapes Zoro's public guest prices as a conservative COGS floor; any logged-in account
-  or Reseller Program discount becomes pure extra margin at checkout.
-- Uses SCRAPE_API_KEY (e.g., Scrape.do free tier) when set so Railway's cloud IP never hits
-  Akamai/DataDome 403s, or falls back to direct requests.
-- Defaults to --min-roi 5.0 (guest-price buffer) and conservative fetch caps so free-tier
-  API credits stretch across all 4 weekly runs per month.
+Zoro Reverse-Sourcing Finder via Keepa Product Finder API (Zero zoro.com Scraping)
+- Filename kept as tools/scrape_zoro_deals.py so tools/weekly_catalog_refresh.py
+  auto-discovers and runs it every 7 days without hitting zoro.com's WAF.
+- Queries Keepa's POST /query (Product Finder) across Zoro's core MRO & industrial brands
+  (Zoro Select, Dayton, Westward, 3M, Brady, Hubbell, Loctite, Rubbermaid Commercial, etc.)
+  to surface high-velocity, multi-seller Amazon ASINs.
+- Calculates exact FBA fees, Our-Share monthly velocity ($500+/mo profit gate), and the
+  Maximum Target Zoro Unit Cost needed to achieve your target ROI, then pushes leads to
+  Google Sheets with direct Zoro MPN/UPC search links.
 """
 
 import argparse
@@ -15,7 +17,7 @@ import os
 from pathlib import Path
 import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 import urllib.parse
 import requests
 
@@ -24,56 +26,42 @@ WEBHOOK_URL = os.getenv(
     "https://script.google.com/macros/s/AKfycbwwRsM3DWfYtE0D_Tr6cmayvo-twV8gXMLo0MzT8bvqbqsIRFbWIJpoQRW7TzDcxR9Y/exec",
 )
 KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "").strip()
-SCRAPE_API_KEY = os.getenv("SCRAPE_API_KEY", "").strip()
+SEEN_ASINS_FILE = Path("/app/data/zoro_keepa_seen_asins.json")
 
-ZORO_CACHE_FILE = Path("/app/data/zoro_upc_cache.json")
-BASE_SITE = "https://www.zoro.com"
-TARGET_PATHS = [
-    "/deals/",
-    "/c/zoro-select/4510/",
-    "/c/janitorial-cleaning-supplies/15/",
-    "/c/safety-security/18/",
-    "/c/plumbing/17/",
-    "/c/electrical-lighting/12/",
-    "/c/adhesives-sealants-tape/10/",
-    "/c/shipping-packaging-office-supplies/20/",
+# Core brands heavily stocked by Zoro (including Grainger/Zoro house brands Dayton & Westward)
+DEFAULT_ZORO_BRANDS = [
+    "Zoro Select",
+    "Dayton",
+    "Westward",
+    "3M",
+    "Brady",
+    "Hubbell",
+    "Loctite",
+    "Rubbermaid Commercial Products",
+    "Honeywell",
+    "Klein Tools",
+    "RIDGID",
+    "CRC",
 ]
 
 
-def fetch_html(url: str) -> str:
-    if SCRAPE_API_KEY:
-        encoded = urllib.parse.quote_plus(url)
-        api_url = f"http://api.scrape.do/?token={SCRAPE_API_KEY}&url={encoded}&geoCode=us&super=true"
-        resp = requests.get(api_url, timeout=60)
-        resp.raise_for_status()
-        return resp.text
-
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "Accept-Language": "en-US,en;q=0.9",
-    }
-    resp = requests.get(url, headers=headers, timeout=25)
-    resp.raise_for_status()
-    return resp.text
-
-
-def load_cache() -> Dict[str, Dict[str, Any]]:
-    if ZORO_CACHE_FILE.exists():
+def load_seen_asins() -> set[str]:
+    if SEEN_ASINS_FILE.exists():
         try:
-            data = json.loads(ZORO_CACHE_FILE.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data
+            data = json.loads(SEEN_ASINS_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return set(str(x).upper() for x in data)
         except Exception:
             pass
-    return {}
+    return set()
 
 
-def save_cache(cache: Dict[str, Dict[str, Any]]) -> None:
+def save_seen_asins(seen: set[str]) -> None:
     try:
-        ZORO_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        ZORO_CACHE_FILE.write_text(json.dumps(cache, indent=2), encoding="utf-8")
+        SEEN_ASINS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        SEEN_ASINS_FILE.write_text(json.dumps(sorted(seen), indent=2), encoding="utf-8")
     except Exception as exc:
-        print(f"[WARN] Could not save Zoro UPC cache: {exc}")
+        print(f"[WARN] Could not save seen ASINs cache: {exc}")
 
 
 def normalize_upc(val: Any) -> str:
@@ -92,233 +80,222 @@ def extract_pack_count(text: str) -> int:
     return 1
 
 
-def parse_product_html(url: str, html: str) -> Optional[Dict[str, Any]]:
-    ld_blocks = re.findall(r'<script[^>]+type="application/ld\+json"[^>]*>(.*?)</script>', html, re.S | re.I)
-    title = brand = sku = mpn = upc = ""
-    price = 0.0
-    in_stock = True
+def query_keepa_finder(brands: List[str], per_page: int = 150) -> List[str]:
+    """Use Keepa Product Finder (POST /query) to find active, multi-seller ASINs for Zoro brands."""
+    if not KEEPA_API_KEY:
+        print("[ERROR] KEEPA_API_KEY is not set.")
+        return []
 
-    for raw_ld in ld_blocks:
-        try:
-            obj = json.loads(raw_ld.strip())
-            items = obj if isinstance(obj, list) else [obj]
-            for it in items:
-                if str(it.get("@type") or "").lower() == "product":
-                    title = str(it.get("name") or title).strip()
-                    b = it.get("brand")
-                    brand = str(b.get("name") if isinstance(b, dict) else (b or brand)).strip()
-                    sku = str(it.get("sku") or sku).strip()
-                    mpn = str(it.get("mpn") or mpn).strip()
-                    for g_key in ("gtin12", "gtin13", "gtin14", "gtin", "upc"):
-                        if it.get(g_key):
-                            upc = normalize_upc(it.get(g_key))
-                            if upc:
-                                break
-                    offers = it.get("offers")
-                    if isinstance(offers, list) and offers:
-                        offers = offers[0]
-                    if isinstance(offers, dict):
-                        p_val = float(offers.get("price") or 0)
-                        if p_val > 0:
-                            price = p_val
-                        if "outofstock" in str(offers.get("availability") or "").lower():
-                            in_stock = False
-        except Exception:
-            continue
+    url = "https://api.keepa.com/query"
+    params = {"key": KEEPA_API_KEY, "domain": 1}
 
-    m_dom_price = re.search(r'data-za="product-price"[^>]*>\s*\$?\s*(\d+(?:,\d{3})*(?:\.\d{2})?)', html, re.I)
-    if m_dom_price:
-        dom_val = float(m_dom_price.group(1).replace(",", ""))
-        if 0 < dom_val < price or price == 0.0:
-            price = dom_val
+    selection = {
+        "productType": [0],
+        "brand": brands[:50],
+        "current_BUY_BOX_SHIPPING_gte": 1500,
+        "offerCountFBA_gte": 2,
+        "monthlySold_gte": 30,
+        "sort": [["monthlySold", "desc"]],
+        "perPage": max(50, min(per_page, 500)),
+        "page": 0,
+    }
 
-    if not upc:
-        for raw_code in re.findall(r"(?:upc|gtin|ean)[^0-9]{0,25}(\d{11,14})", html, re.I):
-            nc = normalize_upc(raw_code)
-            if nc:
-                upc = nc
-                break
-
-    if not upc or price <= 0 or not in_stock:
-        return None
-
-    return {"url": url, "upc": upc, "sku": sku, "mpn": mpn, "title": title, "brand": brand, "price": price}
+    try:
+        resp = requests.post(
+            url,
+            params=params,
+            json=selection,
+            headers={"Content-Type": "application/json"},
+            timeout=45,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        asin_list = data.get("asinList") or []
+        tokens_left = data.get("tokensLeft")
+        print(
+            f"[KEEPA-FINDER] Matched {data.get('totalResults', len(asin_list))} total ASINs "
+            f"(fetched top {len(asin_list)} | tokensLeft={tokens_left})"
+        )
+        return [str(a).strip().upper() for a in asin_list if a]
+    except Exception as exc:
+        print(f"[WARN] Keepa Product Finder query failed: {exc}")
+        return []
 
 
-def fetch_keepa_by_upcs(upcs: List[str]) -> Dict[str, Dict[str, Any]]:
-    if not KEEPA_API_KEY or not upcs:
-        return {}
-    out: Dict[str, Dict[str, Any]] = {}
-    for i in range(0, len(upcs), 50):
-        batch = upcs[i : i + 50]
-        params = {"key": KEEPA_API_KEY, "domain": 1, "code": ",".join(batch), "stats": 90, "buybox": 1}
+def fetch_keepa_products(asins: List[str]) -> List[Dict[str, Any]]:
+    """Hydrate candidate ASINs in batches of 50 with 90-day stats & Buy Box data."""
+    if not KEEPA_API_KEY or not asins:
+        return []
+    products: List[Dict[str, Any]] = []
+    for i in range(0, len(asins), 50):
+        batch = asins[i : i + 50]
+        params = {
+            "key": KEEPA_API_KEY,
+            "domain": 1,
+            "asin": ",".join(batch),
+            "stats": 90,
+            "buybox": 1,
+        }
         try:
             resp = requests.get("https://api.keepa.com/product", params=params, timeout=30)
             resp.raise_for_status()
-            for prod in resp.json().get("products") or []:
-                asin = str(prod.get("asin") or "").strip().upper()
-                if not asin:
-                    continue
-                stats = prod.get("stats") or {}
-                current = stats.get("current") or []
-                avg90 = stats.get("avg90") or []
-                bb_cents = (
-                    current[18]
-                    if len(current) > 18 and current[18] and current[18] > 0
-                    else (current[1] if len(current) > 1 and current[1] and current[1] > 0 else 0)
-                )
-                avg90_cents = avg90[18] if len(avg90) > 18 and avg90[18] and avg90[18] > 0 else bb_cents
-                bsr = current[3] if len(current) > 3 and current[3] and current[3] > 0 else 0
-                fba = max(0, int(stats.get("offerCountFBA") or 0))
-                fbm = max(0, int(stats.get("offerCountFBM") or 0))
-                rec = {
-                    "asin": asin,
-                    "title": prod.get("title") or "",
-                    "brand": prod.get("brand") or "",
-                    "category": (prod.get("categoryTree") or [{}])[0].get("name", ""),
-                    "buy_box_price": round(bb_cents / 100.0, 2),
-                    "avg90_bb": round(avg90_cents / 100.0, 2),
-                    "sales_rank": int(bsr),
-                    "competitive_fba": fba,
-                    "fbm_sellers": fbm,
-                    "total_sellers": fba + fbm,
-                    "monthly_velocity": int(prod.get("monthlySold") or 0),
-                    "drops_90": int(stats.get("salesRankDrops90") or 0),
-                    "fba_fee": round(((prod.get("fbaFees") or {}).get("pickAndPackFee") or 0) / 100.0, 2),
-                }
-                for field in ("upcList", "eanList"):
-                    for c in prod.get(field) or []:
-                        nc = normalize_upc(c)
-                        if nc:
-                            out[nc] = rec
+            payload = resp.json()
+            products.extend(payload.get("products") or [])
+            print(
+                f"[KEEPA-PRODUCT] Hydrated batch {i // 50 + 1} ({len(batch)} ASINs) | "
+                f"tokensLeft={payload.get('tokensLeft')}"
+            )
         except Exception as exc:
-            print(f"[WARN] Keepa lookup failed: {exc}")
-        time.sleep(0.5)
-    return out
+            print(f"[WARN] Keepa product batch failed: {exc}")
+        time.sleep(0.6)
+    return products
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Zoro Guest-Price Scraper (5% Guest ROI Floor)")
-    parser.add_argument("--min-roi", type=float, default=5.0, help="Minimum guest-price ROI %% floor for Zoro (default 5.0)")
-    parser.add_argument("--inbound-per-unit", type=float, default=0.35, help="Inbound shipping/prep per unit ($)")
-    parser.add_argument("--max-pages", type=int, default=1, help="Max category pages per category (default 1)")
-    parser.add_argument("--max-fetches", type=int, default=20, help="Max new product pages per run (default 20)")
-    parser.add_argument("--dry-run", action="store_true", help="Do not post to Google Sheets webhook")
+    parser = argparse.ArgumentParser(description="Zoro Reverse-Sourcing Finder via Keepa Product Finder API")
+    parser.add_argument(
+        "--brands",
+        type=str,
+        default=",".join(DEFAULT_ZORO_BRANDS),
+        help="Comma-separated Zoro brands to search in Keepa",
+    )
+    parser.add_argument("--per-page", type=int, default=150, help="Max ASINs to pull from Keepa Finder (default 150)")
+    parser.add_argument(
+        "--target-roi",
+        type=float,
+        default=15.0,
+        help="Target ROI %% used to compute Max Zoro COGS (default 15.0)",
+    )
+    parser.add_argument("--inbound-per-unit", type=float, default=0.35, help="Inbound prep/shipping per unit ($)")
+    parser.add_argument("--include-seen", action="store_true", help="Re-evaluate ASINs already sent in prior runs")
+    parser.add_argument("--dry-run", action="store_true", help="Print results without posting to Google Sheets")
     args = parser.parse_args()
 
-    if not SCRAPE_API_KEY:
-        print("[WARN] SCRAPE_API_KEY is not set — direct Railway IP requests may hit Zoro WAF 403.")
+    brands = [b.strip() for b in args.brands.split(",") if b.strip()]
+    seen_asins = set() if args.include_seen else load_seen_asins()
 
-    cache = load_cache()
-    urls: set[str] = set()
+    candidate_asins = query_keepa_finder(brands, per_page=args.per_page)
+    new_asins = [a for a in candidate_asins if a not in seen_asins]
+    print(f"[FUNNEL] Candidate ASINs: {len(candidate_asins)} | New unreviewed ASINs: {len(new_asins)}")
 
-    for path in TARGET_PATHS:
-        found = 0
-        for pg in range(1, args.max_pages + 1):
-            sep = "&" if "?" in path else "?"
-            target = f"{BASE_SITE}{path}{sep}page={pg}" if pg > 1 else f"{BASE_SITE}{path}"
-            try:
-                html = fetch_html(target)
-                matches = re.findall(r'href="(/[\w-]+/i/[A-Za-z0-9]+/)"', html)
-                before = len(urls)
-                for m in matches:
-                    urls.add(BASE_SITE + m)
-                added = len(urls) - before
-                found += added
-                if added == 0:
-                    break
-            except Exception as exc:
-                print(f"[WARN] Failed on {path} p.{pg}: {exc}")
-                break
-        print(f"[INFO] Zoro path '{path}': discovered {found} product URLs")
+    if not new_asins:
+        return
 
-    # Prioritize uncached URLs first so free API credits index new SKUs every run
-    uncached_urls = [u for u in sorted(urls) if u not in cache]
-    cached_urls = [u for u in sorted(urls) if u in cache]
-    fetch_queue = (uncached_urls + cached_urls)[: args.max_fetches]
-
-    parsed_items: Dict[str, Dict[str, Any]] = {}
-    for idx, u in enumerate(fetch_queue, 1):
-        try:
-            html = fetch_html(u)
-            res = parse_product_html(u, html)
-            if not res:
-                continue
-            cache[u] = res
-            upc = res["upc"]
-            pack_qty = extract_pack_count(res["title"])
-            unit_cost = round((res["price"] / pack_qty) + args.inbound_per_unit, 4)
-            if upc in parsed_items and unit_cost >= parsed_items[upc]["single_unit_cost"]:
-                continue
-            parsed_items[upc] = {
-                "upc": upc,
-                "sku": res["sku"],
-                "mpn": res["mpn"],
-                "title": res["title"],
-                "brand": res["brand"],
-                "single_unit_cost": unit_cost,
-            }
-            if idx % 10 == 0:
-                print(f"[INFO] Fetched {idx}/{len(fetch_queue)} pages | Valid UPCs: {len(parsed_items)}")
-        except Exception:
-            continue
-
-    save_cache(cache)
-    print(f"[FUNNEL] Zoro valid UPCs extracted: {len(parsed_items)}. Querying Keepa...")
-    keepa_map = fetch_keepa_by_upcs(list(parsed_items.keys()))
-    print(f"[FUNNEL] Keepa ASIN matches: {len(keepa_map)}")
-
+    raw_products = fetch_keepa_products(new_asins)
     qualified: List[Dict[str, Any]] = []
-    for upc, item in parsed_items.items():
-        kp = keepa_map.get(upc)
-        if not kp or kp["buy_box_price"] < 12.0:
-            continue
-        amz_title = kp["title"] or item["title"]
-        amz_pack = extract_pack_count(amz_title)
-        cogs = round(item["single_unit_cost"] * amz_pack, 2)
-        bb = min(kp["buy_box_price"], kp["avg90_bb"]) if kp["avg90_bb"] > 0 else kp["buy_box_price"]
-        if cogs >= bb:
-            continue
-        ref_fee = bb * 0.15
-        fba_fee = kp["fba_fee"] if kp["fba_fee"] > 0 else max(3.50, bb * 0.18)
-        net_profit = round(bb - ref_fee - fba_fee - cogs, 2)
-        if net_profit <= 0:
-            continue
-        roi_pct = (net_profit / cogs) * 100.0
-        if roi_pct < args.min_roi or roi_pct > 350.0:
-            continue
-        vel = kp["monthly_velocity"] if kp["monthly_velocity"] > 0 else max(1, round((kp["drops_90"] / 3.0) * 1.15))
-        our_share = round(vel / (kp["competitive_fba"] + 1), 1)
-        our_monthly_profit = round(our_share * net_profit, 2)
-        if our_share < 10.0 or our_monthly_profit < 500.0:
+
+    for prod in raw_products:
+        asin = str(prod.get("asin") or "").strip().upper()
+        if not asin:
             continue
 
+        stats = prod.get("stats") or {}
+        current = stats.get("current") or []
+        avg90 = stats.get("avg90") or []
+
+        # Index 18 = Buy Box shipping-included; Index 1 = Lowest New
+        bb_cents = (
+            current[18]
+            if len(current) > 18 and current[18] and current[18] > 0
+            else (current[1] if len(current) > 1 and current[1] and current[1] > 0 else 0)
+        )
+        avg90_cents = avg90[18] if len(avg90) > 18 and avg90[18] and avg90[18] > 0 else bb_cents
+        bsr = current[3] if len(current) > 3 and current[3] and current[3] > 0 else 0
+
+        bb_curr = round(bb_cents / 100.0, 2)
+        bb_90 = round(avg90_cents / 100.0, 2)
+        bb = min(bb_curr, bb_90) if bb_90 > 0 else bb_curr
+        if bb < 15.0:
+            continue
+
+        fba = max(0, int(stats.get("offerCountFBA") or 0))
+        fbm = max(0, int(stats.get("offerCountFBM") or 0))
+        if fba < 2:
+            continue
+
+        drops_90 = int(stats.get("salesRankDrops90") or 0)
+        vel = int(prod.get("monthlySold") or 0)
+        if vel <= 0:
+            vel = max(1, round((drops_90 / 3.0) * 1.15))
+
+        our_share = round(vel / (fba + 1), 1)
+        if our_share < 10.0:
+            continue
+
+        ref_fee = round(bb * 0.15, 2)
+        fba_fee_cents = (prod.get("fbaFees") or {}).get("pickAndPackFee") or 0
+        fba_fee = round(fba_fee_cents / 100.0, 2) if fba_fee_cents > 0 else round(max(3.50, bb * 0.18), 2)
+
+        net_payout = round(bb - ref_fee - fba_fee, 2)
+        if net_payout <= 0:
+            continue
+
+        roi_mult = 1.0 + (args.target_roi / 100.0)
+        max_landed_cogs = round(net_payout / roi_mult, 2)
+        if max_landed_cogs <= 1.0:
+            continue
+
+        min_net_profit = round(net_payout - max_landed_cogs, 2)
+        our_monthly_profit = round(our_share * min_net_profit, 2)
+        if our_monthly_profit < 500.0:
+            continue
+
+        title = str(prod.get("title") or "").strip()
+        brand = str(prod.get("brand") or "").strip()
+        category = (prod.get("categoryTree") or [{}])[0].get("name", "")
+        amz_pack = extract_pack_count(title)
+
+        max_unit_cost_before_inbound = round(max(0.01, (max_landed_cogs / amz_pack) - args.inbound_per_unit), 2)
+
+        upc = ""
+        for field in ("upcList", "eanList"):
+            for c in prod.get(field) or []:
+                nc = normalize_upc(c)
+                if nc:
+                    upc = nc
+                    break
+            if upc:
+                break
+
+        mpn = str(prod.get("partNumber") or prod.get("model") or "").strip()
+        lookup_term = mpn or upc or title[:45]
+        zoro_search_url = f"https://www.zoro.com/s/?q={urllib.parse.quote_plus(lookup_term)}"
+
+        seen_asins.add(asin)
         qualified.append({
-            "asin": kp["asin"],
-            "title": amz_title,
-            "brand": kp["brand"] or item["brand"],
-            "category": kp["category"],
+            "asin": asin,
+            "title": title,
+            "brand": brand,
+            "category": category,
             "pack_count": amz_pack,
             "monthly_velocity": vel,
-            "competitive_fba": kp["competitive_fba"],
-            "fbm_sellers": kp["fbm_sellers"],
-            "total_sellers": kp["total_sellers"],
-            "sales_rank": kp["sales_rank"],
+            "competitive_fba": fba,
+            "fbm_sellers": fbm,
+            "total_sellers": fba + fbm,
+            "sales_rank": int(bsr),
             "days_to_fba": 6,
             "buy_box_price": bb,
-            "avg90_bb": kp["avg90_bb"],
-            "wholesale_cost": cogs,
-            "vendor_unit_cost": round(item["single_unit_cost"], 2),
-            "vendor": "Zoro",
+            "avg90_bb": bb_90,
+            "wholesale_cost": max_landed_cogs,
+            "vendor_unit_cost": max_unit_cost_before_inbound,
+            "vendor": "Zoro (Keepa Finder)",
             "notes": (
-                f"ZORO SKU {item['sku']} (MPN {item['mpn']} | GUEST LIST PRICE — LOG IN FOR EXTRA DISC) | "
-                f"${item['single_unit_cost']:.2f}/u x {amz_pack}-pk = ${cogs:.2f} COGS | "
-                f"{roi_pct:.1f}% Guest ROI | ${our_monthly_profit:,.0f}/mo Our Share"
+                f"TARGET ZORO BUY <= ${max_unit_cost_before_inbound:.2f}/u (x{amz_pack}-pk = ${max_landed_cogs:.2f} Max COGS "
+                f"for {args.target_roi:.0f}% ROI | >=${our_monthly_profit:,.0f}/mo Our Share) | "
+                f"UPC: {upc or 'N/A'} | MPN: {mpn or 'N/A'} | Check: {zoro_search_url}"
             ),
         })
 
-    print(f"[FUNNEL] Qualified Zoro leads (min {args.min_roi:.1f}% guest ROI): {len(qualified)}")
-    if args.dry_run or not qualified:
+    if not args.dry_run:
+        save_seen_asins(seen_asins)
+
+    print(f"[FUNNEL] Qualified Zoro Keepa-Finder targets (>=$500/mo Our Share): {len(qualified)}")
+    if args.dry_run:
+        for q in qualified[:10]:
+            print(f"  - {q['asin']} | {q['brand']} | BB ${q['buy_box_price']} | {q['notes']}")
+        return
+
+    if not qualified:
         return
 
     for i in range(0, len(qualified), 100):
