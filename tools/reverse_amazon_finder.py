@@ -1,21 +1,14 @@
 #!/usr/bin/env python3
 """
-tools/reverse_amazon_finder.py (v20.19)
----------------------------------------
+tools/reverse_amazon_finder.py (v20.20 — Token-Aware Keepa Limiter + Real Velocity + $500/mo Our-Share Gate)
+----------------------------------------------------------------------------------------------------------
 Reverse Amazon Hunter & Autonomous Sourcing Daemon (20,000-Lead Scale + 10-lb Standard-Size Edition):
 1. 22 Low-Return Commercial & Consumable Root Categories (< 5.0% FBA Return Rate)
-2. Expanded 5-Slice Keepa Product Finder (BSR 500 to 115,000 | 0-4 FBA | 2-15 Total Sellers):
-  - Directly filters `current_COUNT_FBA_lte: 4` so Keepa stops wasting tokens on 1-FBA listings
-  - Unlocks deep-tail 0-FBA + 3-15 FBM wholesale listings up to BSR 115,000
-  - Scales backlog push ceiling to `--max-leads 20000` so Brand Opportunity Matrix aggregates full brand depth
-3. Strict 10.0-lb & Large Standard-Size (18" x 14" x 8") Enforcement:
-  - Blocks heavy/bulky bags, soil, litter, pitch forks, crates, and multipacks exceeding 10.0 lbs
-4. Multipack Loophole + Two-Tier Profit Gates:
-  - Verified Multipack Loophole (Pack >= 2): >= $2.25/unit net profit, >= $180/mo pool, 0 (>=2 FBM) or 2-4 FBA
-  - Verified Single-Unit Catalog Match (Pack == 1): >= $3.00/unit net profit, >= $250/mo pool, 0 (>=3 FBM) or 2-4 FBA
-  - Caches qualifying unmapped Keepa discoveries into candidate_cache so push_full_backlog_to_sheet.py
-     can evaluate them against >= $5.00/unit & >= $500/mo pool gates up to 20,000 leads.
-5. Recursive Catalog Indexer across all subfolders + 925-brand Unicode-normalized IP/PL shield + Media Gate awareness.
+2. Expanded 5-Slice Keepa Product Finder (BSR 500 to 115,000 | 0-4 FBA | 2-15 Total Sellers)
+3. Token-Bucket Rate Limiter (_wait_for_keepa_tokens): checks tokensLeft & refillIn on every /query and /product
+   call and sleeps cleanly when tokensLeft < 120 or HTTP 429 occurs so Keepa tokens never go negative (-344).
+4. Strict 10.0-lb & Large Standard-Size (18" x 14" x 8") Enforcement.
+5. Multipack Loophole + Two-Tier Profit Gates + Real Keepa monthlySold / drops_90 Persistence.
 """
 
 import os
@@ -76,7 +69,6 @@ PRIMARY_IP_FILE = DATA_DIR / "ip_blocklist.json"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 CATALOG_BASE_DIR.mkdir(parents=True, exist_ok=True)
 
-# Permanent 10.0 lb & Large Standard-Size Limits (prevents oversized FBA & freight penalties)
 STRICT_MAX_WEIGHT_LBS = 10.0
 STRICT_MAX_LONGEST_IN = 18.0
 STRICT_MAX_MEDIAN_IN = 14.0
@@ -86,7 +78,7 @@ STRICT_MIN_WHOLESALE_COST = 0.50
 STRICT_MAX_WHOLESALE_COST = 85.00
 MIN_REVIEW_RATING = 3.8
 MAX_SEARCH_PAGE_DEPTH = 100
-MAX_SHEET_BACKLOG_LEADS = 20000
+MAX_SHEET_BACKLOG_LEADS = 50000
 
 MEDIA_CATEGORY_GATED_BRANDS = {
     "WARNER HOME VIDEO",
@@ -108,7 +100,6 @@ PRIMARY_EQUIPMENT_TOKENS = {
     'saw', 'sensor', 'detector', 'lockset', 'exit device', 'valve'
 }
 
-# Block high-return apparel/footwear/decor items that occasionally cross-list into Sports/Home
 HIGH_RETURN_TITLE_RE = re.compile(
     r"\b(shirt|t-shirt|hoodie|jacket|pants|shorts|leggings|socks|shoes|sneakers|boots|"
     r"sandals|slippers|hat|beanie|gloves apparel|jersey|dress|skirt|bra|underwear|"
@@ -116,7 +107,6 @@ HIGH_RETURN_TITLE_RE = re.compile(
     re.IGNORECASE
 )
 
-# Block heavy, bulky, and oversized items even when Keepa packageWeight is missing
 OVERSIZE_HEAVY_RE = re.compile(
     r"\b(potting\s*soil|planting\s*mix|mulch|litter|peat|manure|gravel|sand|rock|salt|"
     r"cu\s*ft|cubic\s*feet|pitch\s*fork|shovel|rake|wheelbarrow|kennel|crate|"
@@ -131,7 +121,6 @@ DATED_RE = re.compile(
     re.IGNORECASE
 )
 
-# 22 Low-Return Amazon US Root Categories (< 5.0% Baseline Return Rate)
 SECTOR_DEFINITIONS: Dict[int, Dict[str, Any]] = {
     3760911: {"name": "Beauty & Personal Care (Marlo Beauty)", "is_root": True, "ref_fee": 0.15},
     16310101: {"name": "Grocery & Gourmet Food (Frontier / Atlantic Spice)", "is_root": True, "ref_fee": 0.15},
@@ -157,17 +146,11 @@ SECTOR_DEFINITIONS: Dict[int, Dict[str, Any]] = {
     2238192011: {"name": "Gift Cards & Party Supplies (Tableware & Event Packs)", "is_root": True, "ref_fee": 0.15},
 }
 
-# Expanded 5-Slice Keepa Product Finder (BSR 500 to 115,000 | 0-4 FBA | 2-15 Total Sellers)
 SEARCH_SLICES = [
-    # Slice 0: Multipack Loophole Hunter (2+ Packs, 0-4 FBA, up to 15 total sellers)
     {"price_min": 13.5, "price_max": 55, "bsr_min": 500, "bsr_max": 65000, "min_sellers": 2, "max_sellers": 15, "max_fba": 4, "title_kw": "pack", "sort": "salesRankDrops30", "asc": False},
-    # Slice 1: Fast-Moving Commercial & Consumable ($15-$65, BSR 500-25k)
     {"price_min": 15, "price_max": 65, "bsr_min": 500, "bsr_max": 25000, "min_sellers": 2, "max_sellers": 15, "max_fba": 4, "title_kw": "", "sort": "salesRankDrops30", "asc": False},
-    # Slice 2: Mid-Velocity Niche Wholesale ($18-$85, BSR 25k-60k)
     {"price_min": 18, "price_max": 85, "bsr_min": 25001, "bsr_max": 60000, "min_sellers": 2, "max_sellers": 15, "max_fba": 4, "title_kw": "", "sort": "salesRankDrops30", "asc": False},
-    # Slice 3: Deep-Tail 0-FBA Wholesale ($16-$95, BSR 60k-115k — High FBM / Low FBA)
     {"price_min": 16, "price_max": 95, "bsr_min": 60001, "bsr_max": 115000, "min_sellers": 3, "max_sellers": 15, "max_fba": 4, "title_kw": "", "sort": "salesRankDrops90", "asc": False},
-    # Slice 4: High-Ticket MRO & Commercial Equipment ($55-$180)
     {"price_min": 55, "price_max": 180, "bsr_min": 1000, "bsr_max": 55000, "min_sellers": 2, "max_sellers": 12, "max_fba": 4, "title_kw": "", "sort": "salesRankDrops90", "asc": False},
 ]
 
@@ -410,7 +393,7 @@ class DatabaseManager:
         now = int(time.time())
         with closing(self.get_connection()) as conn:
             cur = conn.cursor()
-            cur.execute("SELECT status, last_evaluated FROM candidate_cache WHERE asin = ?", (asin,))
+            cur.execute("SELECT status, last_evaluated, monthly_sold, drops_90 FROM candidate_cache WHERE asin = ?", (asin,))
             row = cur.fetchone()
             if not row:
                 return True
@@ -418,7 +401,10 @@ class DatabaseManager:
             elapsed = now - (row["last_evaluated"] or 0)
             if status in ("STRUCTURAL_REJECT", "POOR_REVIEWS", "OVERWEIGHT", "RESTRICTED_BRAND", "BLOCKED_IP_BRAND", "PRIVATE_LABEL_TRAP", "HIGH_RETURN_CATEGORY"):
                 return elapsed > (30 * 86400)
-            return elapsed > (3 * 86400)
+            # Preserve Keepa tokens if real sales data was already cached within 14 days
+            if ((row["monthly_sold"] or 0) > 0 or (row["drops_90"] or 0) > 0) and elapsed < (14 * 86400):
+                return False
+            return elapsed > (7 * 86400)
 
     def cache_candidate(self, asin: str, data: Dict[str, Any], status: str, drop_reason: str):
         now = int(time.time())
@@ -433,8 +419,8 @@ class DatabaseManager:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(asin) DO UPDATE SET
                     sales_rank = excluded.sales_rank,
-                    drops_90 = excluded.drops_90,
-                    monthly_sold = excluded.monthly_sold,
+                    drops_90 = CASE WHEN excluded.drops_90 > 0 THEN excluded.drops_90 ELSE candidate_cache.drops_90 END,
+                    monthly_sold = CASE WHEN excluded.monthly_sold > 0 THEN excluded.monthly_sold ELSE candidate_cache.monthly_sold END,
                     avg90_bb = excluded.avg90_bb,
                     current_bb = excluded.current_bb,
                     weight_lbs = excluded.weight_lbs,
@@ -624,6 +610,14 @@ class ReverseAmazonHunter:
                 return True
         return False
 
+    def _wait_for_keepa_tokens(self, resp_json: dict, min_tokens: int = 120):
+        tokens_left = resp_json.get("tokensLeft")
+        refill_in_ms = resp_json.get("refillIn") or 60000
+        if tokens_left is not None and int(tokens_left) < min_tokens:
+            sleep_sec = max(5.0, (float(refill_in_ms) / 1000.0) + 2.0)
+            logger.info(f"Keepa tokens low ({tokens_left} < {min_tokens}). Sleeping {sleep_sec:.1f}s for token refill...")
+            time.sleep(sleep_sec)
+
     def evaluate_product(self, product: Dict[str, Any], sector_id: int) -> Optional[Dict[str, Any]]:
         asin = product.get("asin", "")
         title = product.get("title") or ""
@@ -653,17 +647,22 @@ class ReverseAmazonHunter:
         if rating_val < MIN_REVIEW_RATING:
             return None
 
-        keepa_monthly_sold = product.get("monthlySold") or 0
-        drops_90 = stats.get("salesRankDrops90") or 0
-        drops_30 = stats.get("salesRankDrops30") or 0
+        keepa_monthly_sold = int(product.get("monthlySold") or 0)
+        drops_90 = int(stats.get("salesRankDrops90") or 0)
+        drops_30 = int(stats.get("salesRankDrops30") or 0)
         current_bsr = current_prices[3] if len(current_prices) > 3 and current_prices[3] and current_prices[3] > 0 else (avg90_prices[3] if len(avg90_prices) > 3 else 0)
 
-        monthly_units = calculate_continuous_velocity(
-            sales_rank=current_bsr,
-            drops_30=drops_30,
-            drops_90=drops_90,
-            monthly_sold=keepa_monthly_sold
-        )
+        if keepa_monthly_sold > 0:
+            monthly_units = keepa_monthly_sold
+        elif drops_90 > 0:
+            monthly_units = max(1, round((drops_90 / 3.0) * 1.15))
+        else:
+            monthly_units = calculate_continuous_velocity(
+                sales_rank=current_bsr,
+                drops_30=drops_30,
+                drops_90=drops_90,
+                monthly_sold=keepa_monthly_sold
+            )
 
         if monthly_units < 25:
             return None
@@ -942,7 +941,12 @@ class ReverseAmazonHunter:
                 timeout=45
             )
             if r.status_code == 200:
-                return r.json().get("products", [])
+                payload = r.json()
+                self._wait_for_keepa_tokens(payload, min_tokens=120)
+                return payload.get("products", [])
+            elif r.status_code == 429:
+                logger.warning("Keepa HTTP 429 rate limit hit. Sleeping 65s for token refill...")
+                time.sleep(65)
         except Exception as e:
             logger.error(f"Keepa fetch batch error: {e}")
         return []
@@ -989,9 +993,15 @@ class ReverseAmazonHunter:
 
                     try:
                         res = requests.post("https://api.keepa.com/query", data={"key": KEEPA_API_KEY, "domain": 1, "selection": json.dumps(selection)}, timeout=30)
+                        if res.status_code == 429:
+                            logger.warning("Keepa /query HTTP 429 rate limit hit. Sleeping 65s...")
+                            time.sleep(65)
+                            continue
                         if res.status_code != 200:
                             continue
-                        asins = res.json().get("asinList", [])
+                        q_json = res.json()
+                        self._wait_for_keepa_tokens(q_json, min_tokens=120)
+                        asins = q_json.get("asinList", [])
 
                         if not asins:
                             cur.execute("INSERT OR REPLACE INTO search_cursors (slice_id, current_page, total_discovered, last_updated) VALUES (?, 0, 0, ?)", (slice_key, int(time.time())))
@@ -1010,16 +1020,16 @@ class ReverseAmazonHunter:
                     except Exception as e:
                         logger.debug(f"Slice query error: {e}")
 
-        # Stream up to 20,000 Tier-1 & Tier-2 leads to Google Sheets after each 22-category sweep
+        # Stream real-Keepa leads clearing the $500/mo Our-Share floor after each 22-category sweep
         backlog_script = ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"
         if backlog_script.exists():
             try:
-                subprocess.Popen([sys.executable, "-u", str(backlog_script), "--batch-size", "100", "--max-leads", str(MAX_SHEET_BACKLOG_LEADS)])
+                subprocess.Popen([sys.executable, "-u", str(backlog_script), "--batch-size", "250", "--max-leads", str(MAX_SHEET_BACKLOG_LEADS)])
             except Exception as exc:
                 logger.debug(f"Post-sweep backlog sync notice: {exc}")
 
     def start(self):
-        logger.info("Hunter Engine v20.19 Active — 22 Low-Return Root Categories + 5 BSR/FBA Slices + <=10lb Standard-Size + 925-Brand Shield.")
+        logger.info("Hunter Engine v20.20 Active — Token-Aware Keepa Limiter + 22 Low-Return Root Categories + Real Velocity Persistence.")
         while True:
             try:
                 self.run_sweep()
