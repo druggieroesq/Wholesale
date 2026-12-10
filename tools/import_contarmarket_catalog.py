@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """
-Contarmarket Catalog Spreadsheet Importer (CSV / XLSX)
+Contarmarket Catalog Spreadsheet Ingestor (CSV / XLSX)
+- Named ingest_contarmarket_catalog.py so weekly_catalog_refresh.py auto-discovers it every 7 days.
+- Accepts an explicit filepath OR automatically scans /app/data/catalogs/wholesale_catalogs/incoming/*contar*.
 - Auto-maps Contarmarket catalog export columns (UPC, SKU, Brand, Title, Pack Qty, Regular/ContarPlus Price).
-- Matches UPCs to Amazon ASINs via Keepa API and computes true landed COGS + FBA fees.
 - Enforces the $500/mo Our-Share viability gate and pushes 40-col rows to Code.gs v20.51.
 """
 
 import argparse
 import os
+from pathlib import Path
 import re
 import time
 from typing import Any, Dict, List, Optional
@@ -19,6 +21,7 @@ WEBHOOK_URL = os.getenv(
     "https://script.google.com/macros/s/AKfycbwwRsM3DWfYtE0D_Tr6cmayvo-twV8gXMLo0MzT8bvqbqsIRFbWIJpoQRW7TzDcxR9Y/exec",
 )
 KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "")
+INCOMING_DIR = Path("/app/data/catalogs/wholesale_catalogs/incoming")
 
 
 def normalize_upc(val: Any) -> str:
@@ -136,16 +139,25 @@ def load_catalog(filepath: str) -> pd.DataFrame:
     return pd.read_csv(filepath)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Import Contarmarket CSV/XLSX catalog into pipeline")
-    parser.add_argument("filepath", help="Path to Contarmarket CSV or XLSX catalog file")
-    parser.add_argument("--contarplus", action="store_true", help="Use ContarPlus+ member price column when available")
-    parser.add_argument("--contarpay-credit", type=float, default=0.02, help="Extra ACH/Zelle credit (default 0.02 = 2%)")
-    parser.add_argument("--inbound-per-unit", type=float, default=0.35, help="Est. inbound shipping/prep per unit ($)")
-    parser.add_argument("--dry-run", action="store_true", help="Do not post to Google Sheets webhook")
-    args = parser.parse_args()
+def resolve_catalog_files(explicit_path: Optional[str]) -> List[str]:
+    if explicit_path:
+        return [explicit_path]
+    if not INCOMING_DIR.exists():
+        return []
+    return sorted(
+        [
+            str(p)
+            for p in INCOMING_DIR.iterdir()
+            if p.is_file()
+            and "contar" in p.name.lower()
+            and p.suffix.lower() in (".csv", ".xlsx", ".xls")
+        ]
+    )
 
-    df = load_catalog(args.filepath)
+
+def process_catalog_file(filepath: str, args: argparse.Namespace) -> None:
+    print(f"[INFO] Processing Contarmarket catalog: {filepath}")
+    df = load_catalog(filepath)
     upc_col = pick_column(df, ["upc", "barcode", "ean", "gtin"])
     sku_col = pick_column(df, ["sku", "item_code", "code", "model"])
     title_col = pick_column(df, ["title", "product_name", "description", "name"])
@@ -155,7 +167,8 @@ def main() -> None:
     stock_col = pick_column(df, ["stock", "available", "qty_available", "inventory", "status"])
 
     if not upc_col or not reg_price_col:
-        raise SystemExit(f"Missing required UPC or Price column. Found columns: {list(df.columns)}")
+        print(f"[WARN] Skipping {filepath}: missing UPC or Price column. Found: {list(df.columns)}")
+        return
 
     catalog_rows: List[Dict[str, Any]] = []
     for _, row in df.iterrows():
@@ -263,6 +276,30 @@ def main() -> None:
             timeout=60,
         )
         print(f"[POST] Batch {i // 100 + 1}: {resp.text[:200]}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Ingest Contarmarket CSV/XLSX catalog into pipeline")
+    parser.add_argument("filepath", nargs="?", default=None, help="Optional path to Contarmarket CSV or XLSX file")
+    parser.add_argument(
+        "--no-contarplus",
+        action="store_false",
+        dest="contarplus",
+        default=True,
+        help="Use regular price instead of ContarPlus+",
+    )
+    parser.add_argument("--contarpay-credit", type=float, default=0.02, help="Extra ACH/Zelle credit (default 0.02 = 2%)")
+    parser.add_argument("--inbound-per-unit", type=float, default=0.35, help="Est. inbound shipping/prep per unit ($)")
+    parser.add_argument("--dry-run", action="store_true", help="Do not post to Google Sheets webhook")
+    args = parser.parse_args()
+
+    files = resolve_catalog_files(args.filepath)
+    if not files:
+        print(f"[INFO] No Contarmarket catalog files found in {INCOMING_DIR}; skipping until catalog is uploaded.")
+        return
+
+    for fpath in files:
+        process_catalog_file(fpath, args)
 
 
 if __name__ == "__main__":
