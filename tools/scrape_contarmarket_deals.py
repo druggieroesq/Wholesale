@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """
-Contarmarket Authenticated Distributor Scraper (Auto-Switching Estimate -> Exact ContarPlus+ Mode)
-- Auto-discovered every 7 days by tools/weekly_catalog_refresh.py (scrape_*.py).
-- Detects whether CONTARMARKET_COOKIE has an active ContarPlus+ membership:
-  * If ACTIVE: Uses 100% exact live member prices from /products/<handle>.js (zero estimation).
-  * If NOT YET ACTIVE: Uses exact product-page ContarPlus badges when exposed, 10% on member-deals,
-    and a conservative 5% estimate on other promo collections (tagged [EST. CONTARPLUS] in notes).
-- Catches rotating specials (member-deals, deals, price-drop, clearance, volume-discount) every week.
+Contarmarket Authenticated Distributor Scraper (HTML Metafield UPC + Auto Estimate -> Exact ContarPlus+)
+- Crawls active Contarmarket collections (member-deals, deals, volume-discount, price-drop, clearance,
+  best-seller, wholesale-products-to-resale, all-products).
+- Extracts UPCs from variant.barcode, tags, body_html, AND /products/<handle> HTML metafields
+  (with persistent JSON caching at /app/data/contarmarket_upc_cache.json for fast weekly runs).
+- Auto-switches between Pre-Subscription Estimate Mode and Exact Live ContarPlus+ pricing.
+- Enforces the $500/mo Our-Share viability gate and pushes 40-col rows to Code.gs v20.51.
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import json
 import os
+from pathlib import Path
 import re
 import time
 from typing import Any, Dict, List, Tuple
@@ -25,6 +28,7 @@ KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "")
 CONTARMARKET_EMAIL = os.getenv("CONTARMARKET_EMAIL", "")
 CONTARMARKET_PASSWORD = os.getenv("CONTARMARKET_PASSWORD", "")
 CONTARMARKET_COOKIE = os.getenv("CONTARMARKET_COOKIE", "")
+UPC_CACHE_FILE = Path("/app/data/contarmarket_upc_cache.json")
 
 BASE_SITE = "https://www.contarmarket.com"
 TARGET_COLLECTIONS = [
@@ -33,7 +37,9 @@ TARGET_COLLECTIONS = [
     "volume-discount",
     "price-drop",
     "clearance",
+    "best-seller",
     "wholesale-products-to-resale",
+    "all-products",
 ]
 
 
@@ -81,7 +87,6 @@ def build_authenticated_session() -> requests.Session:
 
 
 def detect_active_contarplus(sess: requests.Session) -> bool:
-    """Auto-detect if the logged-in account already has an active ContarPlus+ membership."""
     if os.getenv("CONTARPLUS_ACTIVE", "").strip().lower() in ("1", "true", "yes"):
         return True
     try:
@@ -104,6 +109,54 @@ def detect_active_contarplus(sess: requests.Session) -> bool:
     return False
 
 
+def load_upc_cache() -> Dict[str, str]:
+    if UPC_CACHE_FILE.exists():
+        try:
+            data = json.loads(UPC_CACHE_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {str(k): str(v) for k, v in data.items()}
+        except Exception:
+            pass
+    return {}
+
+
+def save_upc_cache(cache: Dict[str, str]) -> None:
+    try:
+        UPC_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        UPC_CACHE_FILE.write_text(json.dumps(cache, indent=2), encoding="utf-8")
+    except Exception as exc:
+        print(f"[WARN] Could not save UPC cache: {exc}")
+
+
+def normalize_upc(val: Any) -> str:
+    digits = re.sub(r"\D", "", str(val or ""))
+    if len(digits) == 11:
+        digits = "0" + digits
+    return digits if len(digits) in (12, 13, 14) else ""
+
+
+def extract_inline_upc(variant: Dict[str, Any], tags: List[str], body_html: str) -> str:
+    direct = normalize_upc(variant.get("barcode"))
+    if direct:
+        return direct
+
+    for t in tags:
+        m_tag = re.search(r"(?:upc|ean|gtin|barcode)\s*[:#-]?\s*(\d{11,14})", str(t), re.I)
+        if m_tag:
+            nc = normalize_upc(m_tag.group(1))
+            if nc:
+                return nc
+
+    plain_body = re.sub(r"<[^>]+>", " ", body_html or "")
+    m_body = re.search(r"(?:UPC|EAN|GTIN|Barcode)\s*[:#-]?\s*(\d{11,14})", plain_body, re.I)
+    if m_body:
+        nc = normalize_upc(m_body.group(1))
+        if nc:
+            return nc
+
+    return ""
+
+
 def parse_volume_tier(tags: List[str], body_html: str) -> Tuple[int, float]:
     blob = " ".join(tags) + " " + re.sub(r"<[^>]+>", " ", body_html or "")
     best_qty = 0
@@ -117,70 +170,77 @@ def parse_volume_tier(tags: List[str], body_html: str) -> Tuple[int, float]:
     return best_qty, best_disc
 
 
-def parse_contarplus_from_tags(tags: List[str], body_html: str, pack_price: float) -> Tuple[float, str]:
-    blob = " ".join(tags) + " " + re.sub(r"<[^>]+>", " ", body_html or "")
-    m_pct = re.search(r"contar\s*plus[^\d]{0,12}[-−]?\s*(\d+(?:\.\d+)?)\s*%", blob, re.I)
+def parse_contarplus_from_text(blob: str, pack_price: float) -> Tuple[float, str]:
+    m_pct = re.search(r"ContarPlus\s*[-−]\s*(\d+(?:\.\d+)?)\s*%", blob, re.I)
     if m_pct:
         pct = float(m_pct.group(1)) / 100.0
         if 0.01 <= pct <= 0.40:
             return pct, f"Badge ContarPlus -{m_pct.group(1)}%"
 
-    m_dollar = re.search(r"contar\s*plus[^\d$]{0,12}save\s*\$(\d+(?:\.\d+)?)", blob, re.I)
-    if m_dollar and pack_price > 0:
-        save_amt = float(m_dollar.group(1))
-        pct = min(0.40, save_amt / pack_price)
+    m_save = re.search(r"ContarPlus\s*Save\s*\$(\d+(?:\.\d+)?)", blob, re.I)
+    if m_save and pack_price > 0:
+        amt = float(m_save.group(1))
+        pct = min(0.40, amt / pack_price)
         if pct >= 0.01:
-            return pct, f"Badge ContarPlus -${save_amt:.2f}"
+            return pct, f"Badge ContarPlus -${amt:.2f}"
+
+    m_price = re.search(r"ContarPlus\s*\$(\d+(?:\.\d+)?)", blob, re.I)
+    if m_price and pack_price > 0:
+        cp_price = float(m_price.group(1))
+        if 0 < cp_price < pack_price:
+            pct = min(0.40, (pack_price - cp_price) / pack_price)
+            if pct >= 0.01:
+                return pct, f"Badge ContarPlus ${cp_price:.2f} (-{pct * 100:.1f}%)"
 
     return 0.0, ""
 
 
-def fetch_product_member_pricing(
-    sess: requests.Session, handle: str, pack_price: float, is_member_active: bool
-) -> Tuple[Dict[int, float], float, str]:
-    """Fetch /products/<handle>.js (exact price) and product HTML badge when in estimate mode."""
+def inspect_product_page(
+    handle: str, pack_price: float, is_member_active: bool, cookie_header: str
+) -> Tuple[str, str, Dict[int, float], float, str]:
+    """Fetch /products/<handle> HTML & .js to extract metafield UPC + live/badge ContarPlus pricing."""
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    }
+    if cookie_header:
+        headers["Cookie"] = cookie_header
+
+    found_upc = ""
     variant_prices: Dict[int, float] = {}
     badge_disc = 0.0
     badge_label = ""
 
     try:
-        r = sess.get(f"{BASE_SITE}/products/{handle}.js", timeout=15)
-        if r.status_code == 200:
-            data = r.json()
-            for v in data.get("variants") or []:
-                vid = int(v.get("id") or 0)
-                cents = int(v.get("price") or 0)
-                if vid and cents > 0:
-                    variant_prices[vid] = round(cents / 100.0, 2)
+        page = requests.get(f"{BASE_SITE}/products/{handle}", headers=headers, timeout=15)
+        if page.status_code == 200:
+            html = page.text
+            for raw_code in re.findall(r"(?:upc|gtin|ean|barcode)[^0-9]{0,30}(\d{11,14})", html, re.I):
+                nc = normalize_upc(raw_code)
+                if nc:
+                    found_upc = nc
+                    break
+            if not is_member_active:
+                plain = re.sub(r"<[^>]+>", " ", html)
+                badge_disc, badge_label = parse_contarplus_from_text(plain, pack_price)
     except Exception:
         pass
 
-    if not is_member_active:
+    if is_member_active:
         try:
-            page = sess.get(f"{BASE_SITE}/products/{handle}", timeout=15)
-            if page.status_code == 200:
-                text = re.sub(r"<[^>]+>", " ", page.text)
-                m_pct = re.search(r"ContarPlus\s*[-−]\s*(\d+(?:\.\d+)?)\s*%", text, re.I)
-                if m_pct:
-                    pct = float(m_pct.group(1)) / 100.0
-                    if 0.01 <= pct <= 0.40:
-                        badge_disc = pct
-                        badge_label = f"Badge ContarPlus -{m_pct.group(1)}%"
-                else:
-                    m_save = re.search(r"ContarPlus\s*Save\s*\$(\d+(?:\.\d+)?)", text, re.I)
-                    if m_save and pack_price > 0:
-                        amt = float(m_save.group(1))
-                        pct = min(0.40, amt / pack_price)
-                        if pct >= 0.01:
-                            badge_disc = pct
-                            badge_label = f"Badge ContarPlus -${amt:.2f}"
+            r = requests.get(f"{BASE_SITE}/products/{handle}.js", headers=headers, timeout=15)
+            if r.status_code == 200:
+                for v in r.json().get("variants") or []:
+                    vid = int(v.get("id") or 0)
+                    cents = int(v.get("price") or 0)
+                    if vid and cents > 0:
+                        variant_prices[vid] = round(cents / 100.0, 2)
         except Exception:
             pass
 
-    return variant_prices, badge_disc, badge_label
+    return handle, found_upc, variant_prices, badge_disc, badge_label
 
 
-def crawl_collection(sess: requests.Session, collection: str, max_pages: int = 15) -> List[Dict[str, Any]]:
+def crawl_collection(sess: requests.Session, collection: str, max_pages: int = 20) -> List[Dict[str, Any]]:
     products: List[Dict[str, Any]] = []
     for page in range(1, max_pages + 1):
         url = f"{BASE_SITE}/collections/{collection}/products.json?limit=250&page={page}"
@@ -197,15 +257,8 @@ def crawl_collection(sess: requests.Session, collection: str, max_pages: int = 1
         except Exception as exc:
             print(f"[WARN] Collection {collection} p.{page} failed: {exc}")
             break
-        time.sleep(0.35)
+        time.sleep(0.3)
     return products
-
-
-def normalize_upc(val: Any) -> str:
-    digits = re.sub(r"\D", "", str(val or ""))
-    if len(digits) == 11:
-        digits = "0" + digits
-    return digits if len(digits) in (12, 13, 14) else ""
 
 
 def extract_pack_count(text: str) -> int:
@@ -270,21 +323,11 @@ def fetch_keepa_by_upcs(upcs: List[str]) -> Dict[str, Dict[str, Any]]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Contarmarket auto-switching Estimate -> Exact ContarPlus+ scraper")
-    parser.add_argument(
-        "--est-member-deals-disc",
-        type=float,
-        default=0.10,
-        help="Estimated ContarPlus discount on member-deals when not yet subscribed (default 0.10 = 10%%)",
-    )
-    parser.add_argument(
-        "--est-general-disc",
-        type=float,
-        default=0.05,
-        help="Conservative estimated ContarPlus discount on other promo collections before subscribing (default 0.05 = 5%%)",
-    )
+    parser = argparse.ArgumentParser(description="Contarmarket HTML-Metafield UPC + Estimate->Exact ContarPlus+ scraper")
+    parser.add_argument("--est-general-disc", type=float, default=0.06, help="Conservative ContarPlus estimate before subscribing (default 0.06 = 6%%)")
     parser.add_argument("--contarpay-credit", type=float, default=0.02, help="Extra ACH/Zelle credit (default 0.02 = 2%%)")
     parser.add_argument("--inbound-per-unit", type=float, default=0.35, help="Inbound shipping/prep per unit ($)")
+    parser.add_argument("--max-html-fetches", type=int, default=600, help="Max uncached /products/<handle> HTML lookups per run")
     parser.add_argument("--dry-run", action="store_true", help="Do not post to Google Sheets webhook")
     args = parser.parse_args()
 
@@ -293,101 +336,140 @@ def main() -> None:
     mode_banner = "EXACT LIVE CONTARPLUS+ PRICING" if is_member_active else "ESTIMATED CONTARPLUS+ MODE (Pre-Subscription)"
     print(f"[MODE] {mode_banner}")
 
-    seen_variants: Dict[str, Dict[str, Any]] = {}
+    upc_cache = load_upc_cache()
+    raw_products: Dict[str, Dict[str, Any]] = {}
 
     for col in TARGET_COLLECTIONS:
         prods = crawl_collection(sess, col)
         print(f"[INFO] Collection '{col}': {len(prods)} products")
         for p in prods:
-            title = str(p.get("title") or "").strip()
             handle = str(p.get("handle") or "").strip()
-            vendor = str(p.get("vendor") or "").strip()
-            tags = [str(t) for t in (p.get("tags") or [])]
-            vol_qty, vol_disc = parse_volume_tier(tags, p.get("body_html") or "")
-            days_to_fba = 12 if any("smart sourcing" in t.lower() for t in tags) else 7
+            if not handle:
+                continue
+            if handle not in raw_products:
+                p["_collection"] = col
+                raw_products[handle] = p
 
-            first_price = 0.0
-            for v0 in p.get("variants") or []:
-                if v0.get("available", True) and float(v0.get("price") or 0) > 0:
-                    first_price = float(v0.get("price") or 0)
-                    break
+    # Identify handles that need HTML page inspection (uncached UPC or active member price lookup)
+    handles_to_fetch: List[Tuple[str, float]] = []
+    for handle, p in raw_products.items():
+        tags = [str(t) for t in (p.get("tags") or [])]
+        body_html = p.get("body_html") or ""
+        first_price = 0.0
+        inline_upc = ""
+        for v in p.get("variants") or []:
+            if v.get("available", True) and float(v.get("price") or 0) > 0:
+                if first_price == 0.0:
+                    first_price = float(v.get("price") or 0)
+                if not inline_upc:
+                    inline_upc = extract_inline_upc(v, tags, body_html)
+        if inline_upc:
+            upc_cache[handle] = inline_upc
 
-            tag_disc, tag_label = parse_contarplus_from_tags(tags, p.get("body_html") or "", first_price)
-            member_prices: Dict[int, float] = {}
-            html_disc = 0.0
-            html_label = ""
-            if handle:
-                member_prices, html_disc, html_label = fetch_product_member_pricing(
-                    sess, handle, first_price, is_member_active
-                )
+        cached_val = upc_cache.get(handle)
+        if is_member_active or cached_val is None:
+            if len(handles_to_fetch) < args.max_html_fetches:
+                handles_to_fetch.append((handle, first_price))
 
-            for v in p.get("variants") or []:
-                if not v.get("available", True):
-                    continue
-                upc = normalize_upc(v.get("barcode"))
-                if not upc:
-                    continue
+    print(f"[INFO] Unique products: {len(raw_products)} | Cached UPCs: {sum(1 for v in upc_cache.values() if v)} | Fetching HTML for {len(handles_to_fetch)} handles...")
 
-                vid = int(v.get("id") or 0)
-                raw_price = float(v.get("price") or 0.0)
-                live_member_price = member_prices.get(vid, 0.0)
-                if raw_price <= 0 and live_member_price <= 0:
-                    continue
+    html_meta: Dict[str, Tuple[Dict[int, float], float, str]] = {}
+    if handles_to_fetch:
+        cookie_hdr = sess.headers.get("Cookie", "")
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = {
+                pool.submit(inspect_product_page, h, pr, is_member_active, cookie_hdr): h
+                for h, pr in handles_to_fetch
+            }
+            for fut in as_completed(futures):
+                h, found_upc, v_prices, b_disc, b_label = fut.result()
+                upc_cache[h] = found_upc  # stores "" if product genuinely has no UPC so we don't re-scrape it
+                html_meta[h] = (v_prices, b_disc, b_label)
+        save_upc_cache(upc_cache)
 
-                # Auto-switch between Exact Live Member Price vs Pre-Subscription Estimate
-                if is_member_active or (live_member_price > 0 and raw_price > 0 and live_member_price < raw_price):
-                    base_pack = live_member_price or raw_price
-                    member_disc = 0.0
-                    cp_label = "EXACT CONTARPLUS LIVE"
+    seen_variants: Dict[str, Dict[str, Any]] = {}
+    no_upc_count = 0
+
+    for handle, p in raw_products.items():
+        upc = upc_cache.get(handle, "")
+        if not upc:
+            no_upc_count += 1
+            continue
+
+        title = str(p.get("title") or "").strip()
+        vendor = str(p.get("vendor") or "").strip()
+        col = p.get("_collection", "all-products")
+        tags = [str(t) for t in (p.get("tags") or [])]
+        body_html = p.get("body_html") or ""
+        vol_qty, vol_disc = parse_volume_tier(tags, body_html)
+        days_to_fba = 12 if any("smart sourcing" in t.lower() for t in tags) else 7
+
+        v_prices, html_disc, html_label = html_meta.get(handle, ({}, 0.0, ""))
+
+        for v in p.get("variants") or []:
+            if not v.get("available", True):
+                continue
+            vid = int(v.get("id") or 0)
+            raw_price = float(v.get("price") or 0.0)
+            live_member_price = v_prices.get(vid, 0.0)
+            if raw_price <= 0 and live_member_price <= 0:
+                continue
+
+            if is_member_active or (live_member_price > 0 and raw_price > 0 and live_member_price < raw_price):
+                base_pack = live_member_price or raw_price
+                member_disc = 0.0
+                cp_label = "EXACT CONTARPLUS LIVE"
+            else:
+                base_pack = live_member_price or raw_price
+                if html_disc > 0:
+                    member_disc = html_disc
+                    cp_label = f"EST. CONTARPLUS ({html_label})"
+                elif col == "member-deals":
+                    member_disc = 0.10
+                    cp_label = "EST. CONTARPLUS (-10% Member-Deals)"
                 else:
-                    base_pack = live_member_price or raw_price
-                    if html_disc > 0:
-                        member_disc = html_disc
-                        cp_label = f"EST. CONTARPLUS ({html_label})"
-                    elif tag_disc > 0:
-                        member_disc = tag_disc
-                        cp_label = f"EST. CONTARPLUS ({tag_label})"
-                    elif col == "member-deals":
-                        member_disc = args.est_member_deals_disc
-                        cp_label = f"EST. CONTARPLUS (-{int(member_disc * 100)}% Member-Deals)"
-                    else:
-                        member_disc = args.est_general_disc
-                        cp_label = f"EST. CONTARPLUS (-{int(member_disc * 100)}% Est.)"
+                    member_disc = args.est_general_disc
+                    cp_label = f"EST. CONTARPLUS (-{int(member_disc * 100)}% Est.)"
 
-                # Sequential Contarmarket math: Member Discount -> Volume Discount -> ContarPay Credit
-                after_member = base_pack * (1.0 - member_disc)
-                after_volume = after_member * (1.0 - vol_disc)
-                effective_pack = after_volume * (1.0 - args.contarpay_credit)
+            after_member = base_pack * (1.0 - member_disc)
+            after_volume = after_member * (1.0 - vol_disc)
+            effective_pack = after_volume * (1.0 - args.contarpay_credit)
 
-                pack_qty = extract_pack_count(f"{title} {v.get('title') or ''}")
-                single_unit_cost = round((effective_pack / pack_qty) + args.inbound_per_unit, 4)
+            pack_qty = extract_pack_count(f"{title} {v.get('title') or ''}")
+            single_unit_cost = round((effective_pack / pack_qty) + args.inbound_per_unit, 4)
 
-                if upc in seen_variants and single_unit_cost >= seen_variants[upc]["single_unit_cost"]:
-                    continue
+            if upc in seen_variants and single_unit_cost >= seen_variants[upc]["single_unit_cost"]:
+                continue
 
-                seen_variants[upc] = {
-                    "upc": upc,
-                    "sku": str(v.get("sku") or "").strip(),
-                    "title": title,
-                    "brand": vendor,
-                    "pack_qty": pack_qty,
-                    "pack_price": base_pack,
-                    "cp_label": cp_label,
-                    "vol_qty": vol_qty,
-                    "vol_disc_pct": round(vol_disc * 100, 1),
-                    "single_unit_cost": single_unit_cost,
-                    "days_to_fba": days_to_fba,
-                    "collection": col,
-                }
+            seen_variants[upc] = {
+                "upc": upc,
+                "sku": str(v.get("sku") or "").strip(),
+                "title": title,
+                "brand": vendor,
+                "pack_qty": pack_qty,
+                "pack_price": base_pack,
+                "cp_label": cp_label,
+                "vol_qty": vol_qty,
+                "vol_disc_pct": round(vol_disc * 100, 1),
+                "single_unit_cost": single_unit_cost,
+                "days_to_fba": days_to_fba,
+                "collection": col,
+            }
 
-    print(f"[INFO] Unique in-stock Contarmarket UPCs: {len(seen_variants)}. Querying Keepa...")
+    print(
+        f"[FUNNEL] Products scanned: {len(raw_products)} | Unique UPCs extracted: {len(seen_variants)} "
+        f"| Unbranded/No-UPC items: {no_upc_count}"
+    )
     keepa_map = fetch_keepa_by_upcs(list(seen_variants.keys()))
-    print(f"[INFO] Matched {len(keepa_map)} UPCs to Amazon ASINs.")
+    print(f"[FUNNEL] Keepa ASIN matches: {len(keepa_map)}")
 
     qualified: List[Dict[str, Any]] = []
+    reject_reasons = {"no_keepa_or_low_bb": 0, "negative_margin": 0, "roi_out_of_bounds": 0, "below_500_our_share": 0}
+
     for upc, item in seen_variants.items():
         kp = keepa_map.get(upc)
         if not kp or kp["buy_box_price"] < 12.0:
+            reject_reasons["no_keepa_or_low_bb"] += 1
             continue
 
         amz_title = kp["title"] or item["title"]
@@ -395,22 +477,26 @@ def main() -> None:
         landed_bundle_cogs = round(item["single_unit_cost"] * amz_pack, 2)
         bb = min(kp["buy_box_price"], kp["avg90_bb"]) if kp["avg90_bb"] > 0 else kp["buy_box_price"]
         if landed_bundle_cogs >= bb:
+            reject_reasons["negative_margin"] += 1
             continue
 
         ref_fee = bb * 0.15
         fba_fee = kp["fba_fee"] if kp["fba_fee"] > 0 else max(3.50, bb * 0.18)
         net_profit = round(bb - ref_fee - fba_fee - landed_bundle_cogs, 2)
         if net_profit <= 0:
+            reject_reasons["negative_margin"] += 1
             continue
 
         roi_pct = (net_profit / landed_bundle_cogs) * 100.0
         if roi_pct < 15.0 or roi_pct > 350.0:
+            reject_reasons["roi_out_of_bounds"] += 1
             continue
 
         vel = kp["monthly_velocity"] if kp["monthly_velocity"] > 0 else max(1, round((kp["drops_90"] / 3.0) * 1.15))
         our_share = round(vel / (kp["competitive_fba"] + 1), 1)
         our_monthly_profit = round(our_share * net_profit, 2)
         if our_share < 10.0 or our_monthly_profit < 500.0:
+            reject_reasons["below_500_our_share"] += 1
             continue
 
         tier_note = f" + Vol {item['vol_qty']}+ (-{item['vol_disc_pct']}%)" if item["vol_qty"] > 0 else ""
@@ -438,7 +524,7 @@ def main() -> None:
             ),
         })
 
-    print(f"[INFO] {len(qualified)} qualified Contarmarket deals ready ({mode_banner}).")
+    print(f"[FUNNEL] Qualified: {len(qualified)} | Rejections: {reject_reasons}")
     if args.dry_run or not qualified:
         return
 
