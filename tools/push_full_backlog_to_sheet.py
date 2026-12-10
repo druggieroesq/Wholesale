@@ -1,14 +1,9 @@
 #!/usr/bin/env python3
 """
 Wholesale Lead Pipeline Streamer (v20.46 — Real Keepa Velocity + $500/mo Our-Share Gate)
-----------------------------------------------------------------------------------------
-1. Reads real Keepa monthly_sold and drops_90 directly from SQLite (candidate_cache + verified_deals) — zero synthetic 20/25/35 fallbacks.
-2. Enforces Our-Share Monthly Net Profit >= $500/mo and Our-Share Velocity >= 10/mo on unmapped leads while keeping verified catalog matches (>= 5/mo).
-3. Streams qualifying leads in 250-row chunks with skip_sync=True and executes a single final REPAIR_SCHEMA sort + dashboard refresh.
 """
 
 import os
-import sys
 import time
 import math
 import argparse
@@ -91,7 +86,6 @@ def run_pipeline_sync(batch_size: int = 250, max_leads: int = 50000):
 
         ms = int(r["monthly_sold"] or 0)
         d90 = int(r["drops_90"] or 0)
-        # Real Keepa sales velocity: exact monthlySold badge if present, else 90-day BSR drop velocity
         real_vel = ms if ms > 0 else max(1, round((d90 / 3.0) * 1.15))
 
         bb = float(r["buy_box_price"] or 0.0)
@@ -121,7 +115,6 @@ def run_pipeline_sync(batch_size: int = 250, max_leads: int = 50000):
         our_share = round(real_vel / (comp_fba + 1), 1)
         our_monthly_profit = round(our_share * net_profit, 2)
 
-        # Strict per-SKU viability floor: $500/mo Our-Share Net Profit & 10/mo Our-Share Velocity on unmapped leads
         if not verified and (our_share < 10.0 or our_monthly_profit < 500.0):
             continue
         if verified and our_share < 5.0:
