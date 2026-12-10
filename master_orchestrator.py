@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Master Orchestrator & Centralized Telegram Gateway (v7.9.6 Continuous Uncapped Growth Engine)
-------------------------------------------------------------------------------------------
+Master Orchestrator & Centralized Telegram Gateway (v7.9.7 Real-Keepa Velocity + $500/mo Our-Share Gate)
+------------------------------------------------------------------------------------------------------
 Supervises dedicated background workers, persistent volume state, and continuous sheet growth:
 1. ReverseAmazonHunter         (tools/reverse_amazon_finder.py — 22 Low-Return Root Categories)
 2. CrossCatalogMatcher         (tools/auto_cross_catalog_matcher_daemon.py --interval 1800)
@@ -18,7 +18,7 @@ Supervises dedicated background workers, persistent volume state, and continuous
   - PeriodicZoroScoutWorker (auto-scans Zoro.com MRO portal every 12h with SP-API verification)
   - PeriodicSpecialtyScrapersWorker (auto-scrapes Atlantic Spice, JB Tools & Marlo Beauty every 12h)
   - PeriodicBeautyMultipackWorker (hunts 0-FBA Beauty multipacks >=58% ROI every 12h)
-  - PeriodicBacklogSheetSyncWorker (appends newly discovered leads every 30m with zero wipes or row caps)
+  - PeriodicBacklogSheetSyncWorker (appends qualifying real-Keepa leads every 30m with $500/mo our-share gate)
   - PeriodicReorderWorker
 """
 
@@ -141,7 +141,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(b'{"status":"healthy","service":"wholesale_mro_engine","engine":"v7_9_6_continuous_growth"}')
+            self.wfile.write(b'{"status":"healthy","service":"wholesale_mro_engine","engine":"v7_9_7_real_keepa"}')
         else:
             self.send_response(404)
             self.end_headers()
@@ -309,9 +309,9 @@ def find_lead_metadata(asin: str) -> dict:
             if row:
                 conn.close()
                 bb = float(row["avg90_bb"] or row["current_bb"] or 0.0)
-                sold_val = row["monthly_sold"] or 0
-                drops_val = row["drops_90"] or 0
-                monthly_units = int(sold_val if sold_val >= 50 else max(sold_val, drops_val / 3.0))
+                sold_val = int(row["monthly_sold"] or 0)
+                drops_val = int(row["drops_90"] or 0)
+                monthly_units = int(sold_val) if sold_val > 0 else (max(1, round((drops_val / 3.0) * 1.15)) if drops_val > 0 else 0)
                 brand_name = row["brand"] or "MRO Commercial"
                 fba_sellers = max(0, int(row["num_sellers"] or 0))
 
@@ -664,7 +664,7 @@ def sync_distributor_database():
 
 
 def trigger_incremental_sheet_append():
-    """Launches a non-blocking incremental APPEND_LEADS pass whenever new products are discovered."""
+    """Launches a non-blocking incremental APPEND_LEADS pass using real Keepa data and $500/mo our-share gate."""
     backlog_script = ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"
     if backlog_script.exists():
         try:
@@ -679,24 +679,24 @@ def trigger_incremental_sheet_append():
 
 
 def run_startup_backlog_backfill():
-    """Streams all unsynced leads (12,000+) on startup without ever wiping existing rows."""
+    """Streams all qualifying real-Keepa leads on startup without ever wiping existing rows."""
     if not get_verified_webhook_url():
         return
-    logger.info("Launching uncapped incremental Backlog Streamer on startup (APPEND_LEADS, --max-leads 50000)...")
+    logger.info("Launching Real-Keepa Backlog Streamer on startup (APPEND_LEADS, --max-leads 50000)...")
     trigger_incremental_sheet_append()
 
 
 def run_periodic_backlog_sheet_sync_worker():
-    """Periodically appends newly discovered leads every 30m so the sheet and Brand Matrix grow continuously."""
+    """Periodically appends newly discovered real-Keepa leads every 30m."""
     backlog_script = ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"
     if not backlog_script.exists():
         return
 
-    logger.info(f"Periodic Uncapped Sheet Growth Sync ACTIVE (Interval: {BACKLOG_SYNC_INTERVAL_SECONDS}s).")
+    logger.info(f"Periodic Real-Keepa Sheet Growth Sync ACTIVE (Interval: {BACKLOG_SYNC_INTERVAL_SECONDS}s).")
     while True:
         time.sleep(BACKLOG_SYNC_INTERVAL_SECONDS)
         try:
-            logger.info("Running scheduled incremental APPEND_LEADS sweep to Google Sheets...")
+            logger.info("Running scheduled real-Keepa APPEND_LEADS sweep to Google Sheets...")
             with open(SHEET_SYNC_LOG_FILE, "a") as log_fp:
                 subprocess.run(
                     [sys.executable, "-u", str(backlog_script), "--batch-size", "250", "--max-leads", "50000"],
@@ -1049,7 +1049,7 @@ def spawn_worker(cmd_args: list, log_file: Path) -> subprocess.Popen:
 
 
 def main():
-    logger.info(f"Initializing Master Pipeline Orchestrator v7.9.6 (DATA_DIR={DATA_DIR} | Webhook={get_verified_webhook_url()})...")
+    logger.info(f"Initializing Master Pipeline Orchestrator v7.9.7 (DATA_DIR={DATA_DIR} | Webhook={get_verified_webhook_url()})...")
 
     load_ip_blocklist_cached()
 
