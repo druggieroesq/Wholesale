@@ -130,7 +130,8 @@ def query_keepa_finder(brands: List[str], per_page: int = 50) -> List[str]:
         "productType": [0],
         "brand": brands[:50],
         "current_BUY_BOX_SHIPPING_gte": 1500,
-        "offerCountFBA_gte": 2,
+        "offerCountFBA_lte": 8,
+        "current_COUNT_NEW_gte": 2,
         "monthlySold_gte": 30,
         "sort": [["monthlySold", "desc"]],
         "perPage": max(50, min(per_page, 500)),
@@ -231,7 +232,7 @@ def main() -> None:
 
         fba = max(0, int(stats.get("offerCountFBA") or 0))
         fbm = max(0, int(stats.get("offerCountFBM") or 0))
-        if fba < 2:
+        if not ((fba == 0 and fbm >= 2) or (1 <= fba <= 8)):
             continue
 
         drops_90 = int(stats.get("salesRankDrops90") or 0)
