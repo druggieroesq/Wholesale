@@ -397,7 +397,7 @@ def run_multipack_reverse_hunt(max_frontier: int = 2000):
                         "title": "pack",
                         "current_BUY_BOX_SHIPPING_gte": 1350,
                         "monthlySold_gte": 25,
-                        "offerCountFBA_lte": 4,
+                        "offerCountFBA_lte": 3,
         "offerCountFBA_lte": 3,
         "current_COUNT_NEW_gte": 2,
         "current_COUNT_NEW_lte": 8,
