@@ -1,3 +1,4 @@
+import glob
 #!/usr/bin/env python3
 """
 Master Orchestrator & Centralized Telegram Gateway (v7.9.7 Real-Keepa Velocity + $500/mo Our-Share Gate)
@@ -789,6 +790,10 @@ def run_periodic_zoro_scout_worker():
 
     while True:
         try:
+            if any("zoro_target_scout.py" in open(f,"rb").read().decode("utf-8","ignore") for f in glob.glob("/proc/[0-9]*/cmdline")):
+                logger.info("Zoro full-catalog scan already active; skipping overlapping pass.")
+                time.sleep(ZORO_INTERVAL_SECONDS)
+                continue
             logger.info("Running scheduled Zoro.com MRO web portal scan pass...")
             res = subprocess.run(
                 [
@@ -796,14 +801,14 @@ def run_periodic_zoro_scout_worker():
                     "-u",
                     str(zoro_script),
                     "--max-items",
-                    "250",
+                    "0",
                     "--min-roi",
                     "15.0",
                 ],
                 capture_output=True,
                 text=True,
                 check=False,
-                timeout=900,
+                timeout=21600,
             )
             if res.returncode == 0:
                 logger.info("Zoro.com MRO portal scan pass completed successfully.")
@@ -822,6 +827,8 @@ def run_periodic_specialty_scrapers_worker():
         ("AtlanticSpice", ROOT_DIR / "tools" / "scrape_atlantic_spice.py"),
         ("JBTools", ROOT_DIR / "tools" / "scrape_jb_tools.py"),
         ("MarloBeauty", ROOT_DIR / "tools" / "scrape_marlo_beauty.py"),
+        ("Ferguson", ROOT_DIR / "tools" / "scrape_ferguson_deals.py"),
+        ("PrimeNational", ROOT_DIR / "tools" / "scrape_prime_national.py"),
     ]
     active = [(name, path) for name, path in scrapers if path.exists()]
     if not active:
@@ -836,7 +843,7 @@ def run_periodic_specialty_scrapers_worker():
             try:
                 logger.info(f"Running scheduled live web scrape pass for {name}...")
                 res = subprocess.run(
-                    [sys.executable, "-u", str(script_path), "--max-items", "0"],
+                    [sys.executable, "-u", str(script_path)],
                     capture_output=True,
                     text=True,
                     check=False,
@@ -848,7 +855,7 @@ def run_periodic_specialty_scrapers_worker():
                     logger.warning(f"{name} scraper exited with code {res.returncode}:\n{res.stderr or res.stdout}")
             except Exception as exc:
                 logger.warning(f"{name} scraper exception: {exc}")
-            time.sleep(10)
+            time.sleep(65)
 
         time.sleep(SPECIALTY_INTERVAL_SECONDS)
 
