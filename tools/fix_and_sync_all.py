@@ -205,7 +205,7 @@ def collect_code_gs_payload_leads() -> list[dict]:
         fbm_sellers = to_int(first_val(r, ("fbm_sellers",), max(0, total_sellers - comp_fba)))
 
         # Ensure Code.gs competition window (0 FBA with >=3 FBM, or 2-4 FBA) does not drop unhydrated 0-FBA rows
-        if comp_fba == 0 and total_sellers < 3:
+        if comp_fba == 0 and total_sellers < 2:
             total_sellers = max(3, fbm_sellers)
 
         vendor = str(
