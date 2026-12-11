@@ -33,45 +33,14 @@ if brands:
     print(f"[Boot] IP blocklist synchronized: {len(merged)} brands", flush=True)
 EOF
 
-# 2. Defensive guards for typing.Optional, unlocked_at schema safety, and permanent catalog parity
-grep -q "Optional" /app/tools/auto_cross_catalog_matcher_daemon.py 2>/dev/null || \
-  sed -i '1i from typing import Optional' /app/tools/auto_cross_catalog_matcher_daemon.py
-
-if [ -f /app/tools/sp_api_restrictions_daemon.py ]; then
-  python3 - << 'EOF'
-from pathlib import Path
-p = Path("/app/tools/sp_api_restrictions_daemon.py")
-txt = p.read_text()
-old = 'prev["unlocked_at"] if prev else 0'
-new = '(prev["unlocked_at"] if (prev and "unlocked_at" in prev.keys() and prev["unlocked_at"]) else 0)'
-if old in txt:
-    p.write_text(txt.replace(old, new))
-EOF
-fi
-
-if [ -f /app/tools/fix_and_sync_all.py ]; then
-  python3 -u /app/tools/fix_and_sync_all.py >> /app/data/reports/parity_guard.log 2>&1 || true
-fi
-
-# 3. Launch weekly catalog refresh & periodic parity guard (all other daemons supervised by master_orchestrator.py)
+# 2. Launch weekly catalog refresh in background (all other daemons supervised by master_orchestrator.py)
 WEEKLY_PID=""
 if [ -f /app/tools/weekly_catalog_refresh.py ]; then
   python3 -u /app/tools/weekly_catalog_refresh.py >> /app/data/reports/weekly_refresh.log 2>&1 &
   WEEKLY_PID=$!
 fi
 
-VERIFIED_SYNC_PID=""
-(
-  while true; do
-    sleep 1800
-    if [ -f /app/tools/fix_and_sync_all.py ]; then
-      python3 -u /app/tools/fix_and_sync_all.py >> /app/data/reports/parity_guard.log 2>&1 || true
-    fi
-  done
-) &
-VERIFIED_SYNC_PID=$!
+trap "kill $WEEKLY_PID 2>/dev/null || true" EXIT INT TERM
 
-trap "kill $WEEKLY_PID $VERIFIED_SYNC_PID 2>/dev/null || true" EXIT INT TERM
-
-# 4. Launch primary foreground orchestrator
+# 3. Launch primary foreground orchestrator
 exec python3 -u /app/master_orchestrator.py
