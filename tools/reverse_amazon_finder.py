@@ -981,6 +981,19 @@ class ReverseAmazonHunter:
         return []
 
     def run_sweep(self):
+        # Auto-trigger Keepa Reverse-Sourcing Finders (Zoro, Ferguson, Prime National, Contarmarket) every 24h
+        finder_stamp = DATA_DIR / "last_keepa_finders_run.txt"
+        now_ts = int(time.time())
+        last_run = int(finder_stamp.read_text().strip()) if finder_stamp.exists() and finder_stamp.read_text().strip().isdigit() else 0
+        if now_ts - last_run >= 86400:
+            finder_stamp.write_text(str(now_ts))
+            cmd = (
+                "python3 -u /app/tools/scrape_zoro_deals.py --include-seen >> /tmp/zoro.log 2>&1; "
+                "sleep 15; python3 -u /app/tools/scrape_ferguson_deals.py --include-seen >> /tmp/ferguson.log 2>&1; "
+                "sleep 15; python3 -u /app/tools/scrape_prime_national.py --include-seen >> /tmp/prime_national.log 2>&1; "
+                "sleep 15; python3 -u /app/tools/scrape_contarmarket_deals.py --include-seen >> /tmp/contarmarket.log 2>&1"
+            )
+            subprocess.Popen(["bash", "-c", cmd])
         logger.info("Executing 5-slice expanded sweep across 22 low-return categories (BSR 500–115k | 0–4 FBA | <= 10.0 lbs standard-size)...")
         if not KEEPA_API_KEY:
             logger.warning("No KEEPA_API_KEY configured.")
