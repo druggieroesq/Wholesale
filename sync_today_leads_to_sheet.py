@@ -201,7 +201,9 @@ def run_pipeline_sync():
                 "action": action_name,
                 "sheet_name": target_tab,
                 "tab_name": target_tab,
-                "leads": chunk
+                "leads": chunk,
+                "preserve_formulas": True,
+                "preserve_tab_order": True
             }
             try:
                 r = requests.post(WEBHOOK_URL, json=payload, timeout=60)
