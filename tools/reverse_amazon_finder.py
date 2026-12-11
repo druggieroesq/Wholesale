@@ -150,8 +150,9 @@ SEARCH_SLICES = [
     {"price_min": 13.5, "price_max": 55, "bsr_min": 500, "bsr_max": 65000, "min_sellers": 2, "max_sellers": 15, "max_fba": 4, "title_kw": "pack", "sort": "salesRankDrops30", "asc": False},
     {"price_min": 15, "price_max": 65, "bsr_min": 500, "bsr_max": 25000, "min_sellers": 2, "max_sellers": 15, "max_fba": 4, "title_kw": "", "sort": "salesRankDrops30", "asc": False},
     {"price_min": 18, "price_max": 85, "bsr_min": 25001, "bsr_max": 60000, "min_sellers": 2, "max_sellers": 15, "max_fba": 4, "title_kw": "", "sort": "salesRankDrops30", "asc": False},
-    {"price_min": 16, "price_max": 95, "bsr_min": 60001, "bsr_max": 115000, "min_sellers": 3, "max_sellers": 15, "max_fba": 4, "title_kw": "", "sort": "salesRankDrops90", "asc": False},
+    {"price_min": 16, "price_max": 95, "bsr_min": 60001, "bsr_max": 115000, "min_sellers": 2, "max_sellers": 15, "max_fba": 4, "title_kw": "", "sort": "salesRankDrops90", "asc": False},
     {"price_min": 55, "price_max": 180, "bsr_min": 1000, "bsr_max": 55000, "min_sellers": 2, "max_sellers": 12, "max_fba": 4, "title_kw": "", "sort": "salesRankDrops90", "asc": False},
+    {"price_min": 14, "price_max": 120, "bsr_min": 500, "bsr_max": 95000, "min_sellers": 2, "max_sellers": 15, "max_fba": 0, "title_kw": "", "sort": "salesRankDrops30", "asc": False},
 ]
 
 
@@ -303,7 +304,7 @@ def validate_real_buybox_and_brand_safety(
     if fba_sellers == 1 or fba_sellers > 4:
         return False, 0.0, f"FBA_WINDOW_REJECTED (fba={fba_sellers}, must be 0 or 2-4)"
 
-    min_fbm = 2 if is_multipack else 3
+    min_fbm = 2
     if fba_sellers == 0 and total_sellers < min_fbm:
         return False, 0.0, f"0_FBA_INSUFFICIENT_FBM ({total_sellers} < {min_fbm})"
 
@@ -769,7 +770,7 @@ class ReverseAmazonHunter:
             "drops_90": drops_90, "avg90_bb": avg90_bb, "current_bb": current_bb,
             "weight_lbs": total_pack_weight_lbs, "max_dim_in": max_dim_in,
             "referral_pct": s_meta["ref_fee"], "fba_fee": fba_fee,
-            "num_sellers": total_sellers, "amazon_pack_qty": amazon_pack_qty
+            "num_sellers": total_sellers, "competitive_fba": competitive_fba, "amazon_pack_qty": amazon_pack_qty
         }
 
         if not cat_match:
@@ -972,7 +973,7 @@ class ReverseAmazonHunter:
                     selection: Dict[str, Any] = {
                         "current_COUNT_NEW_gte": slice_cfg["min_sellers"],
                         "current_COUNT_NEW_lte": slice_cfg["max_sellers"],
-                        "current_COUNT_FBA_lte": slice_cfg.get("max_fba", 4),
+                        "offerCountFBA_lte": slice_cfg.get("max_fba", 4),
                         "buyBoxIsAmazon": False,
                         "current_BUY_BOX_SHIPPING_gte": int(slice_cfg["price_min"] * 100),
                         "current_BUY_BOX_SHIPPING_lte": int(slice_cfg["price_max"] * 100),
