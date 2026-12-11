@@ -100,7 +100,7 @@ def keepa_request_with_retry(
     raise RuntimeError("Keepa API rate limit (429) persisted after max retries.")
 
 
-def query_keepa_finder(brands: List[str], per_page: int = 50) -> List[str]:
+def query_keepa_finder(brands: List[str], per_page: int = 500) -> List[str]:
     if not KEEPA_API_KEY:
         print("[ERROR] KEEPA_API_KEY is not set.")
         return []
@@ -168,7 +168,7 @@ def fetch_keepa_products(asins: List[str]) -> List[Dict[str, Any]]:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Zoro Reverse-Sourcing Finder via Keepa Product Finder API")
     parser.add_argument("--brands", type=str, default=",".join(DEFAULT_ZORO_BRANDS))
-    parser.add_argument("--per-page", type=int, default=50)
+    parser.add_argument("--per-page", type=int, default=500)
     parser.add_argument("--target-roi", type=float, default=15.0)
     parser.add_argument("--inbound-per-unit", type=float, default=0.35)
     parser.add_argument("--include-seen", action="store_true")
@@ -242,7 +242,7 @@ def main() -> None:
 
         min_net_profit = round(net_payout - max_landed_cogs, 2)
         our_monthly_profit = round(our_share * min_net_profit, 2)
-        if our_monthly_profit < 500.0:
+        if our_monthly_profit < 400.0:
             continue
 
         title = str(prod.get("title") or "").strip()
