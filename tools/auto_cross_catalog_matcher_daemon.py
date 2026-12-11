@@ -2,12 +2,13 @@
 """
 tools/auto_cross_catalog_matcher_daemon.py
 ------------------------------------------
-Universal Cross-Catalog Matcher Daemon (v2.5)
+Universal Cross-Catalog Matcher Daemon (v2.6)
 - Dynamically loads all normalized distributor & manufacturer catalogs from
   data/catalogs/wholesale_catalogs/indexed/ (*.parquet / *.csv).
 - Auto-migrates SQLite `verified_deals` schema (`roi_pct`, `roi_percent`, `monthly_profit_pool`,
-  `sales_rank`, `monthly_velocity`, `direct_url`, `status`, `updated_at`, `notes`) so every
-  downstream daemon shares 100% column parity.
+  `sales_rank`, `monthly_velocity`, `direct_url`, `status`, `updated_at`, `notes`) AND
+  automatically backfills `monthly_velocity` & `monthly_profit_pool` on all legacy rows
+  using WAL mode + 60s busy timeout.
 - Matches candidate_cache ASINs against normalized distributor SKUs via:
   1) Exact 14-digit zero-padded GTIN / UPC match
   2) Brand-verified stripped MPN / Part Number match
@@ -28,7 +29,7 @@ import sqlite3
 import argparse
 from pathlib import Path
 from datetime import datetime, timezone
-from typing import Dict, List, Tuple, Optional
+from typing import Dict, List, Tuple
 import pandas as pd
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -83,7 +84,7 @@ def clean_token(raw_val) -> str:
     return re.sub(r"[^A-Z0-9]", "", s)
 
 
-def ensure_schema(conn: sqlite3.Connection) -> None:
+def ensure_schema_and_backfill(conn: sqlite3.Connection) -> None:
     cur = conn.cursor()
     cur.execute("""
         CREATE TABLE IF NOT EXISTS rejected_asins (
@@ -127,15 +128,43 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
             cur.execute(f"ALTER TABLE verified_deals ADD COLUMN {col_name} {col_type}")
         except sqlite3.OperationalError:
             pass
+
+    cur.execute("PRAGMA table_info(candidate_cache)")
+    cc_cols = {r[1] for r in cur.fetchall()}
+    if cc_cols:
+        vel_expr = (
+            "COALESCE(NULLIF(c.monthly_sold, 0), ROUND((c.drops_90 / 3.0) * 1.15), 5)"
+            if ("monthly_sold" in cc_cols and "drops_90" in cc_cols)
+            else ("COALESCE(NULLIF(c.monthly_sold, 0), 5)" if "monthly_sold" in cc_cols else "5")
+        )
+        cur.execute(f"""
+            UPDATE verified_deals
+            SET
+                monthly_velocity = COALESCE(
+                    NULLIF(monthly_velocity, 0),
+                    (SELECT {vel_expr} FROM candidate_cache c WHERE UPPER(TRIM(c.asin)) = UPPER(TRIM(verified_deals.asin))),
+                    5
+                ),
+                monthly_profit_pool = ROUND(
+                    COALESCE(
+                        NULLIF(monthly_velocity, 0),
+                        (SELECT {vel_expr} FROM candidate_cache c WHERE UPPER(TRIM(c.asin)) = UPPER(TRIM(verified_deals.asin))),
+                        5
+                    ) * COALESCE(net_profit, 0),
+                    2
+                ),
+                roi_pct = COALESCE(roi_pct, roi_percent),
+                roi_percent = COALESCE(roi_percent, roi_pct)
+            WHERE (COALESCE(monthly_profit_pool, 0) <= 0 OR COALESCE(monthly_velocity, 0) <= 0)
+              AND COALESCE(net_profit, 0) > 0
+        """)
+        if cur.rowcount > 0:
+            logger.info(f"Backfilled monthly_velocity & monthly_profit_pool on {cur.rowcount:,} legacy verified_deals rows.")
+
     conn.commit()
 
 
 def load_all_indexed_catalogs() -> Tuple[Dict[str, List[dict]], Dict[str, List[dict]]]:
-    """
-    Loads all normalized catalog files from WHOLESALE_INDEXED into memory lookups:
-      - upc_index[gtin14] -> list of SKU dicts
-      - mpn_index[mpn_clean] -> list of SKU dicts
-    """
     upc_index: Dict[str, List[dict]] = {}
     mpn_index: Dict[str, List[dict]] = {}
 
@@ -272,16 +301,18 @@ def run_cross_catalog_match() -> int:
         return 0
 
     try:
-        upc_index, mpn_index = load_all_indexed_catalogs()
-        if not upc_index and not mpn_index:
-            logger.info("No indexed catalogs available yet; skipping match cycle.")
-            return 0
-
         conn = sqlite3.connect(DB_PATH, timeout=60.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA busy_timeout = 60000")
-        ensure_schema(conn)
+        ensure_schema_and_backfill(conn)
+
+        upc_index, mpn_index = load_all_indexed_catalogs()
+        if not upc_index and not mpn_index:
+            conn.close()
+            logger.info("No indexed catalogs available yet; skipping match cycle.")
+            return 0
+
         cur = conn.cursor()
 
         cur.execute("SELECT asin FROM rejected_asins")
@@ -408,9 +439,7 @@ def run_cross_catalog_match() -> int:
             d90 = int(row["drops_90"] or 0)
             vel = ms if ms > 0 else (max(1, round((d90 / 3.0) * 1.15)) if d90 > 0 else 5)
             rank = int(row["sales_rank"] or 0)
-            total_sel = max(1, int(row["num_sellers"] or 2))
-            our_share = vel / max(1, min(4, total_sel))
-            monthly_pool = round(our_share * best_offer["net_profit"], 2)
+            monthly_pool = round(vel * best_offer["net_profit"], 2)
 
             notes = _build_verification_notes(
                 sku=best_offer["sku"],
@@ -487,7 +516,7 @@ def run_cross_catalog_match() -> int:
 
 
 def run_daemon(interval_seconds: int = 1800) -> None:
-    logger.info(f"Auto Cross-Catalog Matcher Daemon v2.5 ACTIVE (interval: {interval_seconds}s)...")
+    logger.info(f"Auto Cross-Catalog Matcher Daemon v2.6 ACTIVE (interval: {interval_seconds}s)...")
     while True:
         try:
             run_cross_catalog_match()
