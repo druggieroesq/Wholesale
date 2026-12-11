@@ -244,7 +244,7 @@ def parse_keepa_product(
     # FBA window: 0 FBA (>= 2 FBM on multipacks, >= 3 FBM on singles) OR 2-4 FBA sellers
     if fba_count == 1 or fba_count > 4:
         return None
-    if fba_count == 0 and total_sellers < (2 if is_multipack else 3):
+    if fba_count == 0 and total_sellers < 2:
         return None
 
     ms = int(p.get("monthlySold") or 0)
