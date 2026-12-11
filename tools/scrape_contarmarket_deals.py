@@ -373,7 +373,7 @@ def main() -> None:
             continue
 
         ref_fee = bb * 0.15
-        fba_fee = kp["fba_fee"] if kp["fba_fee"] > 0 else max(3.50, bb * 0.18)
+        fba_fee = kp["fba_fee"] if kp["fba_fee"] > 0 else min(6.75, max(3.40, bb * 0.12))
         net_profit = round(bb - ref_fee - fba_fee - landed_bundle_cogs, 2)
         if net_profit <= 0:
             rejections["negative_margin"] += 1
@@ -387,7 +387,7 @@ def main() -> None:
         vel = kp["monthly_velocity"] if kp["monthly_velocity"] > 0 else max(1, round((kp["drops_90"] / 3.0) * 1.15))
         our_share = round(vel / (kp["competitive_fba"] + 1), 1)
         our_monthly_profit = round(our_share * net_profit, 2)
-        if our_share < 10.0 or our_monthly_profit < 500.0:
+        if our_share < 6.0 or our_monthly_profit < 400.0:
             rejections["below_500_our_share"] += 1
             continue
 
