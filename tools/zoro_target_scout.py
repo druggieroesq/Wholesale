@@ -174,7 +174,7 @@ class ZoroWholesaleSession:
         return None
 
 
-def run_zoro_mro_scan(max_items: int = 250, min_roi_pct: float = 15.0) -> int:
+def run_zoro_mro_scan(max_items: int = 0, min_roi_pct: float = 15.0) -> int:
     if not os.path.exists(DB_PATH):
         logger.warning(f"Database not found at {DB_PATH}")
         return 0
@@ -190,6 +190,8 @@ def run_zoro_mro_scan(max_items: int = 250, min_roi_pct: float = 15.0) -> int:
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     cur = conn.cursor()
+    try: cur.execute('ALTER TABLE candidate_cache ADD COLUMN zoro_scanned_at TEXT'); conn.commit()
+    except: pass
     cur.execute("""
         SELECT asin, title, brand, mpn, upc, avg90_bb, current_bb, fba_fee,
                referral_pct, weight_lbs, amazon_pack_qty, is_hazmat
@@ -198,15 +200,14 @@ def run_zoro_mro_scan(max_items: int = 250, min_roi_pct: float = 15.0) -> int:
           AND COALESCE(is_hazmat, 0) = 0
           AND COALESCE(status, '') NOT IN ('BLOCKED_IP_BRAND', 'REJECTED', 'HARD_BLOCKED')
           AND COALESCE(avg90_bb, current_bb, 0) >= 20.0
-        LIMIT ?
-    """, (max_items * 2,))
+        ORDER BY COALESCE(zoro_scanned_at,'') ASC, COALESCE(avg90_bb,current_bb,0) DESC""")
     rows = cur.fetchall()
 
     matched = 0
     scanned = 0
 
     for row in rows:
-        if scanned >= max_items:
+        if max_items and max_items > 0 and scanned >= max_items:
             break
 
         asin = str(row["asin"]).strip().upper()
@@ -230,20 +231,23 @@ def run_zoro_mro_scan(max_items: int = 250, min_roi_pct: float = 15.0) -> int:
         if bb < 20.0:
             continue
 
+        cur.execute("UPDATE candidate_cache SET zoro_scanned_at=datetime('now') WHERE asin=?",(asin,));
+        if scanned%50==0: conn.commit()
         res = zoro.search_mro_item(query)
         scanned += 1
         if not res or res["wholesale_cost"] <= 0:
-            time.sleep(1.0)
+            time.sleep(0.4)
             continue
 
         amz_pack = max(1, min(int(row["amazon_pack_qty"] or detect_pack_qty(title)), 48))
         zoro_pack = max(1, min(int(res.get("pack_qty", 1)), 48))
-        unit_ws_cost = res["wholesale_cost"] / zoro_pack
+        disc=float(__import__("os").getenv("ZORO_DISCOUNT_PCT","0.15") or 0);
+        unit_ws_cost=(res["wholesale_cost"]*(1.0-disc))/zoro_pack
         landed_bundle_cogs = round(unit_ws_cost * amz_pack, 2)
 
         # Reject COGS inversion or fake accessory mismatches
         if landed_bundle_cogs >= bb or (landed_bundle_cogs / bb) < 0.18:
-            time.sleep(1.0)
+            time.sleep(0.4)
             continue
 
         ref_pct = float(row["referral_pct"] or 0.15)
@@ -254,7 +258,7 @@ def run_zoro_mro_scan(max_items: int = 250, min_roi_pct: float = 15.0) -> int:
         roi_pct = round((net_profit / landed_bundle_cogs) * 100.0, 1)
 
         if net_profit < 8.0 or roi_pct < min_roi_pct:
-            time.sleep(1.0)
+            time.sleep(0.4)
             continue
 
         # Live SP-API gating check before promoting to READY_TO_BUY
@@ -262,7 +266,7 @@ def run_zoro_mro_scan(max_items: int = 250, min_roi_pct: float = 15.0) -> int:
         g_status = gate.get("status", "INVOICE_REQUIRED")
         if g_status not in ("UNRESTRICTED", "AUTO_UNGATED"):
             logger.info(f"Zoro margin hit {asin} ({brand}) gated [{g_status}] — skipped READY_TO_BUY promotion.")
-            time.sleep(1.0)
+            time.sleep(0.4)
             continue
 
         cur.execute("""
@@ -278,7 +282,7 @@ def run_zoro_mro_scan(max_items: int = 250, min_roi_pct: float = 15.0) -> int:
         ))
         matched += 1
         logger.info(f"ZORO VERIFIED HIT: {asin} ({brand}) | COGS: ${landed_bundle_cogs:.2f} | BB: ${bb:.2f} | Net: +${net_profit:.2f} ({roi_pct}% ROI)")
-        time.sleep(1.2)
+        time.sleep(0.5)
 
     conn.commit()
     conn.close()
@@ -296,7 +300,7 @@ def run_zoro_mro_scan(max_items: int = 250, min_roi_pct: float = 15.0) -> int:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Authenticated Zoro.com MRO Web Portal Scanner")
-    parser.add_argument("--max-items", type=int, default=250, help="Max candidate items to scan on Zoro.com")
+    parser.add_argument("--max-items", type=int, default=0, help="Max candidate items to scan on Zoro.com")
     parser.add_argument("--min-roi", type=float, default=15.0, help="Minimum Net ROI % threshold")
     args = parser.parse_args()
     run_zoro_mro_scan(max_items=args.max_items, min_roi_pct=args.min_roi)
