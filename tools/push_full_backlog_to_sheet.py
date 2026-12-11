@@ -55,6 +55,7 @@ def run_pipeline_sync(batch_size: int = 250, max_leads: int = 50000):
             COALESCE(c.drops_90, 0) AS drops_90,
             COALESCE(NULLIF(v.sales_rank, 0), c.sales_rank, 0) AS sales_rank,
             COALESCE(c.num_sellers, 3) AS num_sellers,
+            c.competitive_fba AS competitive_fba,
             COALESCE(NULLIF(v.buy_box_price, 0), NULLIF(c.avg90_bb, 0), c.current_bb, 0) AS buy_box_price,
             COALESCE(c.avg90_bb, 0) AS avg90_bb,
             COALESCE(NULLIF(v.wholesale_cost, 0), c.wholesale_cost, 0) AS wholesale_cost,
@@ -111,7 +112,7 @@ def run_pipeline_sync(batch_size: int = 250, max_leads: int = 50000):
             continue
 
         total_sellers = max(1, int(r["num_sellers"] or 3))
-        comp_fba = max(0, min(4, total_sellers - 1)) if total_sellers > 1 else 0
+        comp_fba = max(0, int(r["competitive_fba"])) if ("competitive_fba" in r.keys() and r["competitive_fba"] is not None) else (max(1, min(4, total_sellers - 1)) if total_sellers > 1 else 0)
         our_share = round(real_vel / (comp_fba + 1), 1)
         our_monthly_profit = round(our_share * net_profit, 2)
 
