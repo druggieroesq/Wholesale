@@ -147,12 +147,12 @@ SECTOR_DEFINITIONS: Dict[int, Dict[str, Any]] = {
 }
 
 SEARCH_SLICES = [
+    {"price_min": 14, "price_max": 120, "bsr_min": 500, "bsr_max": 95000, "min_sellers": 2, "max_sellers": 15, "max_fba": 0, "title_kw": "", "sort": "salesRankDrops30", "asc": False},
     {"price_min": 13.5, "price_max": 55, "bsr_min": 500, "bsr_max": 65000, "min_sellers": 2, "max_sellers": 15, "max_fba": 4, "title_kw": "pack", "sort": "salesRankDrops30", "asc": False},
     {"price_min": 15, "price_max": 65, "bsr_min": 500, "bsr_max": 25000, "min_sellers": 2, "max_sellers": 15, "max_fba": 4, "title_kw": "", "sort": "salesRankDrops30", "asc": False},
     {"price_min": 18, "price_max": 85, "bsr_min": 25001, "bsr_max": 60000, "min_sellers": 2, "max_sellers": 15, "max_fba": 4, "title_kw": "", "sort": "salesRankDrops30", "asc": False},
     {"price_min": 16, "price_max": 95, "bsr_min": 60001, "bsr_max": 115000, "min_sellers": 2, "max_sellers": 15, "max_fba": 4, "title_kw": "", "sort": "salesRankDrops90", "asc": False},
     {"price_min": 55, "price_max": 180, "bsr_min": 1000, "bsr_max": 55000, "min_sellers": 2, "max_sellers": 12, "max_fba": 4, "title_kw": "", "sort": "salesRankDrops90", "asc": False},
-    {"price_min": 14, "price_max": 120, "bsr_min": 500, "bsr_max": 95000, "min_sellers": 2, "max_sellers": 15, "max_fba": 0, "title_kw": "", "sort": "salesRankDrops30", "asc": False},
 ]
 
 
@@ -453,8 +453,8 @@ class DatabaseManager:
                     asin, title, brand, confidence_tier, sales_rank, buy_box_price,
                     wholesale_cost, max_allowable_buy_cost, net_profit, roi_percent,
                     profit_per_dollar, expected_order_profit, monthly_profit_pool,
-                    suggested_order_size, vendor, is_hazmat, status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    suggested_order_size, vendor, competitive_fba, is_hazmat, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(asin) DO UPDATE SET
                     confidence_tier = excluded.confidence_tier,
                     buy_box_price = excluded.buy_box_price,
@@ -471,7 +471,7 @@ class DatabaseManager:
                 deal["max_allowable_buy_cost"], deal["net_profit"], deal["roi_percent"],
                 deal["profit_per_dollar"], deal["expected_order_profit"],
                 deal["monthly_profit_pool"], deal["suggested_order_size"],
-                deal["vendor"], 1 if deal.get("is_hazmat") else 0, "QUALIFIED", now, now
+                deal["vendor"], deal.get("competitive_fba", 0), 1 if deal.get("is_hazmat") else 0, "QUALIFIED", now, now
             ))
             conn.commit()
 
@@ -775,6 +775,34 @@ class ReverseAmazonHunter:
 
         if not cat_match:
             self.db.cache_candidate(asin, base_meta, "UNMAPPED_CANDIDATE", "Awaiting catalog UPC/MPN match")
+            if competitive_fba == 0 and total_sellers >= 2:
+                est_cogs = round(buy_box_price * 0.42, 2)
+                est_net = round(buy_box_price - referral_fee - fba_fee - est_cogs, 2)
+                est_share = max(1, round(monthly_units / 1.0))
+                est_pool = round(est_share * est_net, 2)
+                if est_net >= 3.00 and est_pool >= 500.0:
+                    return {
+                        "asin": asin, "title": title, "brand": brand,
+                        "vendor": "Unmapped (Needs Catalog Match)", "prep_hub": "Local Hub",
+                        "confidence_tier": "[UNMAPPED 0-FBA STEAL]", "sales_rank": current_bsr,
+                        "buy_box_price": buy_box_price, "current_bb": current_bb, "avg90_bb": avg90_bb,
+                        "lowest_fbm_price": lowest_fbm, "wholesale_cost": est_cogs,
+                        "max_allowable_buy_cost": round(buy_box_price - referral_fee - fba_fee - 3.00, 2),
+                        "net_profit": est_net, "roi_percent": round((est_net / max(0.01, est_cogs)) * 100.0, 1),
+                        "profit_floor": 3.00, "req_roi": 18.0,
+                        "profit_per_dollar": round(est_net / max(0.01, est_cogs), 2),
+                        "suggested_order_size": max(12, int(est_share * 0.5)),
+                        "expected_order_profit": round(est_net * max(12, int(est_share * 0.5)), 2),
+                        "monthly_profit_pool": est_pool, "monthly_units": monthly_units,
+                        "our_share_velocity": int(est_share), "competitive_fba": 0,
+                        "total_sellers": total_sellers, "drops_90": drops_90,
+                        "pack_count": amazon_pack_qty, "days_to_fba": days_to_fba,
+                        "is_hazmat": is_hazmat, "weight_lbs": total_pack_weight_lbs,
+                        "order_url": f"https://www.amazon.com/dp/{asin}",
+                        "seller_check_url": f"https://sellercentral.amazon.com/product-search/search?q={asin}",
+                        "seller_approval_url": f"https://sellercentral.amazon.com/hz/approvalrequest/restrictions/approve?asin={asin}",
+                        "status": "Candidate Cache Target"
+                    }
             return None
 
         wholesale_cost = round(cat_match["unit_cost"] * amazon_pack_qty, 2)
