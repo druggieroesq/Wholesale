@@ -993,7 +993,7 @@ class ReverseAmazonHunter:
                 "python3 -u /app/tools/scrape_zoro_deals.py --include-seen >> /tmp/zoro.log 2>&1; "
                 "sleep 15; python3 -u /app/tools/scrape_ferguson_deals.py --include-seen >> /tmp/ferguson.log 2>&1; "
                 "sleep 15; python3 -u /app/tools/scrape_prime_national.py --include-seen >> /tmp/prime_national.log 2>&1; "
-                "sleep 15; python3 -u /app/tools/scrape_contarmarket_deals.py --include-seen >> /tmp/contarmarket.log 2>&1"
+                "sleep 15; python3 -u /app/tools/scrape_contarmarket_deals.py --refresh-cache >> /tmp/contarmarket.log 2>&1"
             )
             subprocess.Popen(["bash", "-c", cmd])
         logger.info("Executing 5-slice expanded sweep across 22 low-return categories (BSR 500–115k | 0–4 FBA | <= 10.0 lbs standard-size)...")
