@@ -398,7 +398,13 @@ def run_multipack_reverse_hunt(max_frontier: int = 2000):
                         "current_BUY_BOX_SHIPPING_gte": 1350,
                         "monthlySold_gte": 25,
                         "offerCountFBA_lte": 4,
-                        "perPage": 50,
+        "offerCountFBA_lte": 3,
+        "current_COUNT_NEW_gte": 2,
+        "current_COUNT_NEW_lte": 8,
+        "buyBoxIsAmazon": False,
+        "salesRankDrops30_gte": 6,
+        "sort": [["salesRankDrops30", "desc"]],
+        "perPage": 50,
                         "page": 0,
                     })
                     q_resp = requests.get(
