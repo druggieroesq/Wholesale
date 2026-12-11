@@ -26,23 +26,7 @@ WEBHOOK_URL = os.getenv(
 KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "").strip()
 SEEN_ASINS_FILE = Path("/app/data/prime_national_keepa_seen_asins.json")
 
-DEFAULT_PRIME_NATIONAL_BRANDS = [
-    "Kimberly-Clark Professional",
-    "Georgia-Pacific",
-    "Tork",
-    "Lorell",
-    "Avery",
-    "Fellowes",
-    "HON",
-    "BIC",
-    "Sharpie",
-    "Purell",
-    "Hammermill",
-    "Bostitch",
-    "Swingline",
-    "3M",
-    "Rubbermaid Commercial Products",
-]
+DEFAULT_BRANDS = ['Kimberly-Clark Professional', 'Georgia-Pacific', 'Tork', 'Lorell', 'Fellowes', 'HON', 'Purell', 'Hammermill', 'Swingline', 'Smead', 'Pendaflex', 'Sanford']
 
 
 def load_seen_asins() -> set[str]:
@@ -182,7 +166,7 @@ def fetch_keepa_products(asins: List[str]) -> List[Dict[str, Any]]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Prime National Reverse-Sourcing Finder via Keepa Product Finder API")
-    parser.add_argument("--brands", type=str, default=",".join(DEFAULT_PRIME_NATIONAL_BRANDS))
+    parser.add_argument("--brands", type=str, default=",".join(DEFAULT_BRANDS))
     parser.add_argument("--per-page", type=int, default=50)
     parser.add_argument("--target-roi", type=float, default=15.0)
     parser.add_argument("--inbound-per-unit", type=float, default=0.35)
