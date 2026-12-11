@@ -2,9 +2,12 @@
 """
 tools/auto_cross_catalog_matcher_daemon.py
 ------------------------------------------
-Universal Cross-Catalog Matcher Daemon (v2.4)
+Universal Cross-Catalog Matcher Daemon (v2.5)
 - Dynamically loads all normalized distributor & manufacturer catalogs from
   data/catalogs/wholesale_catalogs/indexed/ (*.parquet / *.csv).
+- Auto-migrates SQLite `verified_deals` schema (`roi_pct`, `roi_percent`, `monthly_profit_pool`,
+  `sales_rank`, `monthly_velocity`, `direct_url`, `status`, `updated_at`, `notes`) so every
+  downstream daemon shares 100% column parity.
 - Matches candidate_cache ASINs against normalized distributor SKUs via:
   1) Exact 14-digit zero-padded GTIN / UPC match
   2) Brand-verified stripped MPN / Part Number match
@@ -19,8 +22,10 @@ import os
 import re
 import sys
 import time
+import fcntl
 import logging
 import sqlite3
+import argparse
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import Dict, List, Tuple, Optional
@@ -47,6 +52,7 @@ else:
 DB_PATH = os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db"))
 WHOLESALE_INDEXED = DATA_DIR / "catalogs" / "wholesale_catalogs" / "indexed"
 WHOLESALE_INDEXED.mkdir(parents=True, exist_ok=True)
+LOCK_FILE = Path("/tmp/cross_catalog_matcher.lock")
 
 
 def normalize_gtin14(raw_val) -> str:
@@ -96,22 +102,29 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
             buy_box_price REAL,
             net_profit REAL,
             roi_pct REAL,
+            roi_percent REAL,
             sales_rank INTEGER,
             monthly_velocity INTEGER,
+            monthly_profit_pool REAL,
             notes TEXT,
             direct_url TEXT,
             status TEXT DEFAULT 'ACTIVE',
             updated_at TEXT
         )
     """)
-    for col_def in (
+    for col_name, col_type in (
+        ("roi_pct", "REAL"),
+        ("roi_percent", "REAL"),
+        ("sales_rank", "INTEGER"),
+        ("monthly_velocity", "INTEGER"),
+        ("monthly_profit_pool", "REAL"),
         ("direct_url", "TEXT"),
         ("status", "TEXT DEFAULT 'ACTIVE'"),
         ("updated_at", "TEXT"),
         ("notes", "TEXT"),
     ):
         try:
-            cur.execute(f"ALTER TABLE verified_deals ADD COLUMN {col_def[0]} {col_def[1]}")
+            cur.execute(f"ALTER TABLE verified_deals ADD COLUMN {col_name} {col_type}")
         except sqlite3.OperationalError:
             pass
     conn.commit()
@@ -250,206 +263,231 @@ def run_cross_catalog_match() -> int:
         logger.error(f"Database not found at {DB_PATH}")
         return 0
 
-    upc_index, mpn_index = load_all_indexed_catalogs()
-    if not upc_index and not mpn_index:
-        logger.info("No indexed catalogs available yet; skipping match cycle.")
+    lock_fp = open(LOCK_FILE, "w")
+    try:
+        fcntl.flock(lock_fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        logger.info("Another cross-catalog match pass is already running; skipping overlapping run.")
+        lock_fp.close()
         return 0
 
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    ensure_schema(conn)
-    cur = conn.cursor()
+    try:
+        upc_index, mpn_index = load_all_indexed_catalogs()
+        if not upc_index and not mpn_index:
+            logger.info("No indexed catalogs available yet; skipping match cycle.")
+            return 0
 
-    cur.execute("SELECT asin FROM rejected_asins")
-    rejected_set = {str(r["asin"]).strip().upper() for r in cur.fetchall() if r["asin"]}
+        conn = sqlite3.connect(DB_PATH, timeout=60.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA busy_timeout = 60000")
+        ensure_schema(conn)
+        cur = conn.cursor()
 
-    cur.execute("SELECT asin, status, wholesale_cost, vendor FROM verified_deals")
-    existing_deals = {}
-    for r in cur.fetchall():
-        a = str(r["asin"] or "").strip().upper()
-        if str(r["status"] or "").upper() in ("REJECTED", "BLOCKED_IP_BRAND"):
-            rejected_set.add(a)
-        existing_deals[a] = dict(r)
+        cur.execute("SELECT asin FROM rejected_asins")
+        rejected_set = {str(r["asin"]).strip().upper() for r in cur.fetchall() if r["asin"]}
 
-    cur.execute("PRAGMA table_info(candidate_cache)")
-    cand_cols = {row["name"] for row in cur.fetchall()}
+        cur.execute("SELECT asin, status FROM verified_deals")
+        for r in cur.fetchall():
+            a = str(r["asin"] or "").strip().upper()
+            if str(r["status"] or "").upper() in ("REJECTED", "BLOCKED_IP_BRAND"):
+                rejected_set.add(a)
 
-    upc_col = "upc" if "upc" in cand_cols else ("ean" if "ean" in cand_cols else "''")
-    mpn_col = "mpn" if "mpn" in cand_cols else ("part_number" if "part_number" in cand_cols else "''")
-    pack_col = "amazon_pack_qty" if "amazon_pack_qty" in cand_cols else ("pack_count" if "pack_count" in cand_cols else "1")
-    bb_col = "COALESCE(NULLIF(avg90_bb, 0), current_bb, 0)" if "avg90_bb" in cand_cols else "COALESCE(current_bb, 0)"
-    vel_col = "COALESCE(monthly_sold, 0)" if "monthly_sold" in cand_cols else "0"
-    d90_col = "COALESCE(drops_90, 0)" if "drops_90" in cand_cols else "0"
-    rank_col = "COALESCE(sales_rank, 0)" if "sales_rank" in cand_cols else "0"
-    ref_col = "COALESCE(referral_pct, 0.15)" if "referral_pct" in cand_cols else "0.15"
-    fba_col = "COALESCE(fba_fee, 0)" if "fba_fee" in cand_cols else "0"
-    gate_col = "COALESCE(gating_status, 'NO')" if "gating_status" in cand_cols else "'NO'"
+        cur.execute("PRAGMA table_info(candidate_cache)")
+        cand_cols = {row["name"] for row in cur.fetchall()}
 
-    cur.execute(f"""
-        SELECT
-            asin,
-            title,
-            brand,
-            {upc_col} AS raw_upc,
-            {mpn_col} AS raw_mpn,
-            {pack_col} AS amz_pack,
-            {bb_col} AS buy_box,
-            {vel_col} AS monthly_sold,
-            {d90_col} AS drops_90,
-            {rank_col} AS sales_rank,
-            {ref_col} AS referral_pct,
-            {fba_col} AS fba_fee,
-            {gate_col} AS gating_status
-        FROM candidate_cache
-        WHERE {bb_col} >= 12.0
-    """)
+        upc_col = "upc" if "upc" in cand_cols else ("ean" if "ean" in cand_cols else "''")
+        mpn_col = "mpn" if "mpn" in cand_cols else ("part_number" if "part_number" in cand_cols else "''")
+        pack_col = "amazon_pack_qty" if "amazon_pack_qty" in cand_cols else ("pack_count" if "pack_count" in cand_cols else "1")
+        bb_col = "COALESCE(NULLIF(avg90_bb, 0), current_bb, 0)" if "avg90_bb" in cand_cols else "COALESCE(current_bb, 0)"
+        vel_col = "COALESCE(monthly_sold, 0)" if "monthly_sold" in cand_cols else "0"
+        d90_col = "COALESCE(drops_90, 0)" if "drops_90" in cand_cols else "0"
+        rank_col = "COALESCE(sales_rank, 0)" if "sales_rank" in cand_cols else "0"
+        ref_col = "COALESCE(referral_pct, 0.15)" if "referral_pct" in cand_cols else "0.15"
+        fba_col = "COALESCE(fba_fee, 0)" if "fba_fee" in cand_cols else "0"
+        gate_col = "COALESCE(gating_status, 'NO')" if "gating_status" in cand_cols else "'NO'"
+        sel_col = "COALESCE(num_sellers, 2)" if "num_sellers" in cand_cols else "2"
 
-    now_iso = datetime.now(timezone.utc).isoformat()
-    matched_updates = 0
+        cur.execute(f"""
+            SELECT
+                asin,
+                title,
+                brand,
+                {upc_col} AS raw_upc,
+                {mpn_col} AS raw_mpn,
+                {pack_col} AS amz_pack,
+                {bb_col} AS buy_box,
+                {vel_col} AS monthly_sold,
+                {d90_col} AS drops_90,
+                {rank_col} AS sales_rank,
+                {ref_col} AS referral_pct,
+                {fba_col} AS fba_fee,
+                {gate_col} AS gating_status,
+                {sel_col} AS num_sellers
+            FROM candidate_cache
+            WHERE {bb_col} >= 12.0
+        """)
 
-    for row in cur.fetchall():
-        asin = str(row["asin"] or "").strip().upper()
-        if len(asin) != 10 or asin in rejected_set:
-            continue
+        now_iso = datetime.now(timezone.utc).isoformat()
+        matched_updates = 0
 
-        title = str(row["title"] or "").strip()
-        brand = str(row["brand"] or "").strip()
-        bb = float(row["buy_box"] or 0.0)
-        if bb < 12.0 or not brand:
-            continue
-
-        amz_pack = max(1, int(float(row["amz_pack"] or 1)))
-        gtin14 = normalize_gtin14(row["raw_upc"])
-        mpn_c = clean_token(row["raw_mpn"])
-
-        candidates: List[Tuple[str, dict]] = []
-        if gtin14 and gtin14 in upc_index:
-            for s in upc_index[gtin14]:
-                candidates.append(("EXACT_UPC", s))
-        if not candidates and mpn_c and len(mpn_c) >= 4 and mpn_c in mpn_index:
-            for s in mpn_index[mpn_c]:
-                if _brands_compatible(brand, s["brand"], s["vendor"]):
-                    candidates.append(("BRAND_MPN", s))
-
-        if not candidates:
-            continue
-
-        best_offer = None
-        for match_type, sku in candidates:
-            cat_pack = max(1, int(sku.get("pack_qty") or 1))
-            raw_unit_cost = float(sku["unit_cost"])
-
-            if amz_pack > cat_pack and (amz_pack % cat_pack == 0):
-                multiplier = amz_pack // cat_pack
-                bundle_cogs = round(raw_unit_cost * multiplier, 2)
-                eff_unit = round(raw_unit_cost / cat_pack, 2)
-            elif cat_pack > amz_pack and (cat_pack % amz_pack == 0):
-                divisor = cat_pack // amz_pack
-                bundle_cogs = round(raw_unit_cost / divisor, 2)
-                eff_unit = round(bundle_cogs / amz_pack, 2)
-            else:
-                bundle_cogs = round(raw_unit_cost * amz_pack, 2) if (amz_pack > 1 and cat_pack == 1) else round(raw_unit_cost, 2)
-                eff_unit = round(bundle_cogs / amz_pack, 2)
-
-            if bundle_cogs <= 0.05 or bundle_cogs >= bb:
+        for row in cur.fetchall():
+            asin = str(row["asin"] or "").strip().upper()
+            if len(asin) != 10 or asin in rejected_set:
                 continue
 
-            ref_pct = float(row["referral_pct"] or 0.15)
-            if ref_pct > 1.0:
-                ref_pct /= 100.0
-            fba_fee = float(row["fba_fee"] or 0.0) or max(3.50, bb * 0.18)
-            net_profit = round(bb - (bb * ref_pct) - fba_fee - bundle_cogs, 2)
-            if net_profit <= 0.0:
+            title = str(row["title"] or "").strip()
+            brand = str(row["brand"] or "").strip()
+            bb = float(row["buy_box"] or 0.0)
+            if bb < 12.0 or not brand:
                 continue
 
-            roi_pct = round((net_profit / bundle_cogs) * 100.0, 2)
-            if roi_pct < 15.0 or roi_pct > 350.0:
+            amz_pack = max(1, int(float(row["amz_pack"] or 1)))
+            gtin14 = normalize_gtin14(row["raw_upc"])
+            mpn_c = clean_token(row["raw_mpn"])
+
+            candidates: List[Tuple[str, dict]] = []
+            if gtin14 and gtin14 in upc_index:
+                for s in upc_index[gtin14]:
+                    candidates.append(("EXACT_UPC", s))
+            if not candidates and mpn_c and len(mpn_c) >= 4 and mpn_c in mpn_index:
+                for s in mpn_index[mpn_c]:
+                    if _brands_compatible(brand, s["brand"], s["vendor"]):
+                        candidates.append(("BRAND_MPN", s))
+
+            if not candidates:
                 continue
 
-            if best_offer is None or net_profit > best_offer["net_profit"]:
-                best_offer = {
-                    "match_type": match_type,
-                    "sku": sku,
-                    "cat_pack": cat_pack,
-                    "eff_unit": eff_unit,
-                    "bundle_cogs": bundle_cogs,
-                    "net_profit": net_profit,
-                    "roi_pct": roi_pct,
-                }
+            best_offer = None
+            for match_type, sku in candidates:
+                cat_pack = max(1, int(sku.get("pack_qty") or 1))
+                raw_unit_cost = float(sku["unit_cost"])
 
-        if not best_offer:
-            continue
+                if amz_pack > cat_pack and (amz_pack % cat_pack == 0):
+                    multiplier = amz_pack // cat_pack
+                    bundle_cogs = round(raw_unit_cost * multiplier, 2)
+                    eff_unit = round(raw_unit_cost / cat_pack, 2)
+                elif cat_pack > amz_pack and (cat_pack % amz_pack == 0):
+                    divisor = cat_pack // amz_pack
+                    bundle_cogs = round(raw_unit_cost / divisor, 2)
+                    eff_unit = round(bundle_cogs / amz_pack, 2)
+                else:
+                    bundle_cogs = round(raw_unit_cost * amz_pack, 2) if (amz_pack > 1 and cat_pack == 1) else round(raw_unit_cost, 2)
+                    eff_unit = round(bundle_cogs / amz_pack, 2)
 
-        ms = int(row["monthly_sold"] or 0)
-        d90 = int(row["drops_90"] or 0)
-        vel = ms if ms > 0 else (max(1, round((d90 / 3.0) * 1.15)) if d90 > 0 else 5)
-        rank = int(row["sales_rank"] or 0)
+                if bundle_cogs <= 0.05 or bundle_cogs >= bb:
+                    continue
 
-        notes = _build_verification_notes(
-            sku=best_offer["sku"],
-            match_type=best_offer["match_type"],
-            amz_pack=amz_pack,
-            cat_pack=best_offer["cat_pack"],
-            effective_unit_cost=best_offer["eff_unit"],
-            bundle_cogs=best_offer["bundle_cogs"],
-            net_profit=best_offer["net_profit"],
-            roi_pct=best_offer["roi_pct"],
-            sales_rank=rank,
-            gating_status=row["gating_status"],
-        )
+                ref_pct = float(row["referral_pct"] or 0.15)
+                if ref_pct > 1.0:
+                    ref_pct /= 100.0
+                fba_fee = float(row["fba_fee"] or 0.0) or max(3.50, bb * 0.18)
+                net_profit = round(bb - (bb * ref_pct) - fba_fee - bundle_cogs, 2)
+                if net_profit <= 0.0:
+                    continue
 
-        cur.execute("""
-            INSERT INTO verified_deals (
-                asin, title, brand, vendor, wholesale_cost, buy_box_price,
-                net_profit, roi_pct, sales_rank, monthly_velocity,
-                notes, direct_url, status, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?)
-            ON CONFLICT(asin) DO UPDATE SET
-                title = excluded.title,
-                brand = excluded.brand,
-                vendor = excluded.vendor,
-                wholesale_cost = excluded.wholesale_cost,
-                buy_box_price = excluded.buy_box_price,
-                net_profit = excluded.net_profit,
-                roi_pct = excluded.roi_pct,
-                sales_rank = COALESCE(NULLIF(excluded.sales_rank, 0), verified_deals.sales_rank),
-                monthly_velocity = MAX(excluded.monthly_velocity, COALESCE(verified_deals.monthly_velocity, 0)),
-                notes = excluded.notes,
-                direct_url = COALESCE(NULLIF(excluded.direct_url, ''), verified_deals.direct_url),
-                status = CASE WHEN verified_deals.status = 'REJECTED' THEN 'REJECTED' ELSE 'ACTIVE' END,
-                updated_at = excluded.updated_at
-        """, (
-            asin,
-            title,
-            brand,
-            best_offer["sku"]["vendor"],
-            best_offer["bundle_cogs"],
-            bb,
-            best_offer["net_profit"],
-            best_offer["roi_pct"],
-            rank,
-            vel,
-            notes,
-            best_offer["sku"]["direct_url"],
-            now_iso,
-        ))
+                roi_pct = round((net_profit / bundle_cogs) * 100.0, 2)
+                if roi_pct < 15.0 or roi_pct > 350.0:
+                    continue
 
-        cur.execute("""
-            UPDATE candidate_cache
-            SET matched_vendor = ?, wholesale_cost = ?
-            WHERE asin = ?
-        """, (best_offer["sku"]["vendor"], best_offer["bundle_cogs"], asin))
+                if best_offer is None or net_profit > best_offer["net_profit"]:
+                    best_offer = {
+                        "match_type": match_type,
+                        "sku": sku,
+                        "cat_pack": cat_pack,
+                        "eff_unit": eff_unit,
+                        "bundle_cogs": bundle_cogs,
+                        "net_profit": net_profit,
+                        "roi_pct": roi_pct,
+                    }
 
-        matched_updates += 1
+            if not best_offer:
+                continue
 
-    conn.commit()
-    conn.close()
-    logger.info(f"Cross-catalog match pass complete: {matched_updates:,} verified catalog matches upserted.")
-    return matched_updates
+            ms = int(row["monthly_sold"] or 0)
+            d90 = int(row["drops_90"] or 0)
+            vel = ms if ms > 0 else (max(1, round((d90 / 3.0) * 1.15)) if d90 > 0 else 5)
+            rank = int(row["sales_rank"] or 0)
+            total_sel = max(1, int(row["num_sellers"] or 2))
+            our_share = vel / max(1, min(4, total_sel))
+            monthly_pool = round(our_share * best_offer["net_profit"], 2)
+
+            notes = _build_verification_notes(
+                sku=best_offer["sku"],
+                match_type=best_offer["match_type"],
+                amz_pack=amz_pack,
+                cat_pack=best_offer["cat_pack"],
+                effective_unit_cost=best_offer["eff_unit"],
+                bundle_cogs=best_offer["bundle_cogs"],
+                net_profit=best_offer["net_profit"],
+                roi_pct=best_offer["roi_pct"],
+                sales_rank=rank,
+                gating_status=row["gating_status"],
+            )
+
+            cur.execute("""
+                INSERT INTO verified_deals (
+                    asin, title, brand, vendor, wholesale_cost, buy_box_price,
+                    net_profit, roi_pct, roi_percent, sales_rank, monthly_velocity,
+                    monthly_profit_pool, notes, direct_url, status, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?)
+                ON CONFLICT(asin) DO UPDATE SET
+                    title = excluded.title,
+                    brand = excluded.brand,
+                    vendor = excluded.vendor,
+                    wholesale_cost = excluded.wholesale_cost,
+                    buy_box_price = excluded.buy_box_price,
+                    net_profit = excluded.net_profit,
+                    roi_pct = excluded.roi_pct,
+                    roi_percent = excluded.roi_percent,
+                    sales_rank = COALESCE(NULLIF(excluded.sales_rank, 0), verified_deals.sales_rank),
+                    monthly_velocity = MAX(excluded.monthly_velocity, COALESCE(verified_deals.monthly_velocity, 0)),
+                    monthly_profit_pool = excluded.monthly_profit_pool,
+                    notes = excluded.notes,
+                    direct_url = COALESCE(NULLIF(excluded.direct_url, ''), verified_deals.direct_url),
+                    status = CASE WHEN verified_deals.status = 'REJECTED' THEN 'REJECTED' ELSE 'ACTIVE' END,
+                    updated_at = excluded.updated_at
+            """, (
+                asin,
+                title,
+                brand,
+                best_offer["sku"]["vendor"],
+                best_offer["bundle_cogs"],
+                bb,
+                best_offer["net_profit"],
+                best_offer["roi_pct"],
+                best_offer["roi_pct"],
+                rank,
+                vel,
+                monthly_pool,
+                notes,
+                best_offer["sku"]["direct_url"],
+                now_iso,
+            ))
+
+            if "matched_vendor" in cand_cols and "wholesale_cost" in cand_cols:
+                cur.execute("""
+                    UPDATE candidate_cache
+                    SET matched_vendor = ?, wholesale_cost = ?
+                    WHERE asin = ?
+                """, (best_offer["sku"]["vendor"], best_offer["bundle_cogs"], asin))
+
+            matched_updates += 1
+
+        conn.commit()
+        conn.close()
+        logger.info(f"Cross-catalog match pass complete: {matched_updates:,} verified catalog matches upserted.")
+        return matched_updates
+    finally:
+        try:
+            fcntl.flock(lock_fp, fcntl.LOCK_UN)
+            lock_fp.close()
+        except Exception:
+            pass
 
 
-def run_daemon(interval_seconds: int = 300) -> None:
-    logger.info(f"Auto Cross-Catalog Matcher Daemon v2.4 ACTIVE (interval: {interval_seconds}s)...")
+def run_daemon(interval_seconds: int = 1800) -> None:
+    logger.info(f"Auto Cross-Catalog Matcher Daemon v2.5 ACTIVE (interval: {interval_seconds}s)...")
     while True:
         try:
             run_cross_catalog_match()
@@ -462,7 +500,12 @@ def run_daemon(interval_seconds: int = 300) -> None:
 
 
 if __name__ == "__main__":
-    if "--run-once" in sys.argv:
+    parser = argparse.ArgumentParser(description="Universal Cross-Catalog Matcher Daemon")
+    parser.add_argument("--run-once", action="store_true", help="Run a single match pass and exit")
+    parser.add_argument("--interval", type=int, default=1800, help="Loop interval in seconds")
+    args = parser.parse_args()
+
+    if args.run_once:
         run_cross_catalog_match()
     else:
-        run_daemon(interval_seconds=300)
+        run_daemon(interval_seconds=args.interval)
