@@ -158,6 +158,8 @@ def run_pipeline_sync(batch_size: int = 250, max_leads: int = 50000):
         payload = {
             "action": "APPEND_LEADS",
             "leads": chunk,
+                "preserve_formulas": True,
+                "preserve_tab_order": True,
             "skip_sync": True
         }
         try:
@@ -168,7 +170,7 @@ def run_pipeline_sync(batch_size: int = 250, max_leads: int = 50000):
         time.sleep(1.2)
 
     try:
-        fin = requests.post(WEBHOOK_URL, json={"action": "REPAIR_SCHEMA"}, timeout=90).json()
+        fin = requests.post(WEBHOOK_URL, json={"action": "REPAIR_SCHEMA", "preserve_formulas": True, "preserve_tab_order": True}, timeout=90).json()
         print(f"Final REPAIR_SCHEMA & Dashboard Refresh -> {fin}")
     except Exception as e:
         print(f"Final REPAIR_SCHEMA notice: {e}")
