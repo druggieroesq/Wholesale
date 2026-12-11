@@ -354,7 +354,7 @@ def main() -> None:
         "no_keepa_or_low_bb": 0,
         "negative_margin": 0,
         "roi_out_of_bounds": 0,
-        "below_500_our_share": 0,
+        "below_400_our_share": 0,
     }
     qualified: List[Dict[str, Any]] = []
 
@@ -388,7 +388,7 @@ def main() -> None:
         our_share = round(vel / (kp["competitive_fba"] + 1), 1)
         our_monthly_profit = round(our_share * net_profit, 2)
         if our_share < 6.0 or our_monthly_profit < 400.0:
-            rejections["below_500_our_share"] += 1
+            rejections["below_400_our_share"] += 1
             continue
 
         qualified.append({
@@ -425,7 +425,7 @@ def main() -> None:
         resp = requests.post(
             WEBHOOK_URL,
             json={"action": "APPEND_LEADS", "leads": chunk, "skip_sync": not is_last},
-            timeout=60,
+            timeout=180,
         )
         print(f"[POST] Batch {i // 100 + 1}: {resp.text[:200]}")
 
