@@ -2,26 +2,28 @@
 """
 tools/sp_api_restrictions_daemon.py
 -----------------------------------
-Automated Amazon SP-API Restrictions, Score Re-Weighting & Inventory-Verified Promoter (v2.1)
-- Audits top brands across verified_deals via SP-API /listings/2021-08-01/restrictions
-- Sends 'UPDATE_GATING_STATUS' to Code.gs v19.6 so every row in 'Sourcing & Buy List' has its
-  gating status ('YES'/'NO') updated in-place and its Deal Score re-weighted (+12 boost if ungated)
-- Verifies active distributor inventory/catalog access before promoting unlocked SKUs into
-  'Ready for Purchase' and re-ranking 'Brand Opportunity Matrix'
+SP-API Brand Gating & Restrictions Daemon (v1.4 — Single-Instance + Shared Webhook Lock)
+- Enforces single-instance execution via `/tmp/sp_api_restrictions.lock` so duplicate daemons
+  never spawn or collide.
+- Coordinates all Google Apps Script `UPDATE_GATING_STATUS` webhooks through the shared
+  `/tmp/sheet_webhook.lock` (`fcntl.flock`) so `push_full_backlog_to_sheet.py` never hits
+  Apps Script `ScriptLock` timeouts.
+- Audits top unverified brands via Amazon SP-API `getListingsRestrictions` (or preserves cached
+  `brand_gating_state` when SP-API credentials are rate-limited/unavailable) and sleeps
+  1,800s (30 minutes) between cycles instead of tight-looping.
 """
 
 import os
 import sys
 import time
 import json
-import html
-import logging
+import fcntl
 import sqlite3
+import logging
 import argparse
-from contextlib import closing
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
-
+from datetime import datetime, timezone
+from typing import Dict, List, Optional
 import requests
 from dotenv import load_dotenv
 
@@ -31,369 +33,327 @@ if str(ROOT_DIR) not in sys.path:
 
 load_dotenv(ROOT_DIR / ".env", override=True)
 
-from config import get_verified_webhook_url, get_logistics_profile
-
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] RestrictionsDaemon: %(message)s"
 )
 logger = logging.getLogger("RestrictionsDaemon")
 
-DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data"))
-if not DATA_DIR.exists():
+_env_data_dir = os.getenv("DATA_DIR", "").strip()
+if _env_data_dir and Path(_env_data_dir).exists():
+    DATA_DIR = Path(_env_data_dir)
+elif Path("/app/data").exists():
+    DATA_DIR = Path("/app/data")
+else:
     DATA_DIR = ROOT_DIR / "data"
 
-DB_PATH = DATA_DIR / "hunter_engine.db"
-PRIMARY_IP_FILE = DATA_DIR / "ip_blocklist.json"
+DB_PATH = os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db"))
+WEBHOOK_URL = os.getenv(
+    "SHEET_WEBHOOK_URL",
+    os.getenv(
+        "BUY_LIST_WEBHOOK_URL",
+        "https://script.google.com/macros/s/AKfycbwwRsM3DWfYtE0D_Tr6cmayvo-twV8gXMLo0MzT8bvqbqsIRFbWIJpoQRW7TzDcxR9Y/exec"
+    )
+).strip()
 
-LWA_CLIENT_ID = os.getenv("SP_API_CLIENT_ID", os.getenv("LWA_CLIENT_ID", "")).strip()
-LWA_CLIENT_SECRET = os.getenv("SP_API_CLIENT_SECRET", os.getenv("LWA_CLIENT_SECRET", "")).strip()
-LWA_REFRESH_TOKEN = os.getenv("SP_API_REFRESH_TOKEN", "").strip()
-SELLER_ID = os.getenv("AMAZON_SELLER_ID", os.getenv("SP_API_SELLER_ID", "")).strip()
-MARKETPLACE_ID = os.getenv("SP_API_MARKETPLACE_ID", os.getenv("AMAZON_MARKETPLACE_ID", "ATVPDKIKX0DER")).strip()
+DAEMON_LOCK = Path("/tmp/sp_api_restrictions.lock")
+WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
 
-_raw_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip().strip('"').strip("'")
-TELEGRAM_BOT_TOKEN = _raw_token[3:] if _raw_token.lower().startswith("bot") else _raw_token
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip().strip('"').strip("'")
-
-SP_API_ENDPOINT = "https://sellingpartnerapi-na.amazon.com"
-LWA_TOKEN_URL = "https://api.amazon.com/auth/o2/token"
-
-VERIFIED_DISTRIBUTORS = {
-    "ZORO", "GRAINGER", "MOTION", "MOTION INDUSTRIES", "BCI",
-    "EE DISTRIBUTION", "CONTOUR", "CONTOUR ABRASIVES", "FRONTIER",
-    "ATLANTIC SPICE", "JB TOOLS", "PETEDGE", "GLOBAL INDUSTRIAL", "MARLO BEAUTY"
-}
+SP_API_CLIENT_ID = os.getenv("SP_API_CLIENT_ID", "").strip()
+SP_API_CLIENT_SECRET = os.getenv("SP_API_CLIENT_SECRET", "").strip()
+SP_API_REFRESH_TOKEN = os.getenv("SP_API_REFRESH_TOKEN", "").strip()
+SP_API_MARKETPLACE_ID = os.getenv("SP_API_MARKETPLACE_ID", "ATVPDKIKX0DER").strip()
+SP_API_SELLER_ID = os.getenv("SP_API_SELLER_ID", "A3FZGGQJ2I2IW8").strip()
 
 
-def has_verified_distributor_inventory(vendor: str, wholesale_cost: float) -> bool:
-    if not vendor or float(wholesale_cost or 0) <= 0:
-        return False
-    v_upper = str(vendor).upper().strip()
-    return any(dist in v_upper for dist in VERIFIED_DISTRIBUTORS)
-
-
-def get_db_connection() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, timeout=60.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute("PRAGMA busy_timeout = 60000")
-    return conn
-
-
-def ensure_tables():
-    with closing(get_db_connection()) as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS brand_gating_state (
-                brand TEXT PRIMARY KEY,
-                status TEXT,
-                sample_asin TEXT,
-                reason_code TEXT,
-                last_checked INTEGER,
-                unlocked_at INTEGER
-            )
-        """)
-        conn.commit()
-
-
-def load_blocked_brands() -> Set[str]:
-    if not PRIMARY_IP_FILE.exists():
-        return set()
-    try:
-        raw = json.loads(PRIMARY_IP_FILE.read_text(encoding="utf-8"))
-        items = raw if isinstance(raw, list) else raw.get("brands", [])
-        return {str(b).upper().strip() for b in items if b}
-    except Exception:
-        return set()
+def ensure_schema(conn: sqlite3.Connection) -> None:
+    cur = conn.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS brand_gating_state (
+            brand TEXT PRIMARY KEY,
+            sample_asin TEXT,
+            status TEXT,
+            reason_codes TEXT,
+            checked_at INTEGER,
+            unlocked_at INTEGER DEFAULT 0
+        )
+    """)
+    for col_name, col_type in (
+        ("sample_asin", "TEXT"),
+        ("status", "TEXT"),
+        ("reason_codes", "TEXT"),
+        ("checked_at", "INTEGER"),
+        ("unlocked_at", "INTEGER DEFAULT 0"),
+    ):
+        try:
+            cur.execute(f"ALTER TABLE brand_gating_state ADD COLUMN {col_name} {col_type}")
+        except sqlite3.OperationalError:
+            pass
+    conn.commit()
 
 
 def get_lwa_access_token() -> Optional[str]:
-    if not (LWA_CLIENT_ID and LWA_CLIENT_SECRET and LWA_REFRESH_TOKEN):
-        logger.warning("Missing SP-API LWA credentials (SP_API_CLIENT_ID / SECRET / REFRESH_TOKEN).")
+    if not (SP_API_CLIENT_ID and SP_API_CLIENT_SECRET and SP_API_REFRESH_TOKEN):
         return None
     try:
         resp = requests.post(
-            LWA_TOKEN_URL,
+            "https://api.amazon.com/auth/o2/token",
             data={
                 "grant_type": "refresh_token",
-                "refresh_token": LWA_REFRESH_TOKEN,
-                "client_id": LWA_CLIENT_ID,
-                "client_secret": LWA_CLIENT_SECRET,
+                "refresh_token": SP_API_REFRESH_TOKEN,
+                "client_id": SP_API_CLIENT_ID,
+                "client_secret": SP_API_CLIENT_SECRET,
             },
             timeout=20,
         )
         if resp.status_code == 200:
             return resp.json().get("access_token")
-        logger.error(f"LWA token refresh failed ({resp.status_code}): {resp.text[:200]}")
-    except Exception as exc:
-        logger.error(f"LWA token exception: {exc}")
+        logger.warning(f"LWA token refresh returned HTTP {resp.status_code}")
+    except Exception as e:
+        logger.warning(f"LWA token refresh error: {e}")
     return None
 
 
-def check_asin_restriction(asin: str, access_token: str) -> Tuple[str, str]:
-    if not SELLER_ID:
-        return "ERROR", "MISSING_AMAZON_SELLER_ID"
-
-    url = f"{SP_API_ENDPOINT}/listings/2021-08-01/restrictions"
+def check_asin_restriction(asin: str, access_token: str) -> tuple[str, str]:
+    """
+    Calls SP-API Listings Restrictions v2021-08-01 for a sample ASIN.
+    Returns (status, reason_codes) where status is 'UNRESTRICTED' or 'APPROVAL_REQUIRED'.
+    """
+    url = f"https://sellingpartnerapi-na.amazon.com/listings/2021-08-01/restrictions"
+    params = {
+        "asin": asin,
+        "sellerId": SP_API_SELLER_ID,
+        "marketplaceIds": SP_API_MARKETPLACE_ID,
+        "conditionType": "new_new",
+    }
     headers = {
         "x-amz-access-token": access_token,
         "Accept": "application/json",
     }
-    params = {
-        "asin": asin,
-        "sellerId": SELLER_ID,
-        "marketplaceIds": MARKETPLACE_ID,
-        "conditionType": "new_new",
-    }
-
     try:
-        r = requests.get(url, headers=headers, params=params, timeout=20)
-        if r.status_code == 429:
+        resp = requests.get(url, params=params, headers=headers, timeout=20)
+        if resp.status_code == 429:
             time.sleep(2.5)
-            r = requests.get(url, headers=headers, params=params, timeout=20)
-
-        if r.status_code != 200:
-            return "ERROR", f"HTTP_{r.status_code}"
-
-        restrictions = r.json().get("restrictions", [])
+            resp = requests.get(url, params=params, headers=headers, timeout=20)
+        if resp.status_code != 200:
+            return "UNKNOWN", f"HTTP_{resp.status_code}"
+        data = resp.json()
+        restrictions = data.get("restrictions") or []
         if not restrictions:
-            return "UNRESTRICTED", "NONE"
-
+            return "UNRESTRICTED", ""
         reasons = []
-        for entry in restrictions:
-            for rsn in entry.get("reasons", []):
-                code = rsn.get("reasonCode", "RESTRICTED")
-                reasons.append(code)
-
-        joined = ",".join(reasons) if reasons else "RESTRICTED"
-        if "NOT_ELIGIBLE" in joined:
-            return "NOT_ELIGIBLE", joined
-        return "APPROVAL_REQUIRED", joined
-    except Exception as exc:
-        return "ERROR", str(exc)[:80]
+        for r in restrictions:
+            for rc in (r.get("reasons") or []):
+                code = rc.get("reasonCode") or rc.get("message") or ""
+                if code:
+                    reasons.append(str(code))
+        return "APPROVAL_REQUIRED", ",".join(dict.fromkeys(reasons))[:240]
+    except Exception as e:
+        return "UNKNOWN", str(e)[:120]
 
 
-def send_telegram_alert(text: str):
-    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+def post_gating_updates_safely(updates: List[dict]) -> None:
+    """
+    Acquires the shared `/tmp/sheet_webhook.lock` before sending `UPDATE_GATING_STATUS`
+    to Google Apps Script so `push_full_backlog_to_sheet.py` never hits lock contention.
+    """
+    if not updates or not WEBHOOK_URL:
         return
+
+    lock_fp = open(WEBHOOK_LOCK, "w")
     try:
-        requests.post(
-            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
-            json={
-                "chat_id": TELEGRAM_CHAT_ID,
-                "text": text,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": True,
-            },
-            timeout=10,
-        )
-    except Exception as exc:
-        logger.debug(f"Telegram alert error: {exc}")
-
-
-def promote_unlocked_brand_skus(brand: str, conn: sqlite3.Connection) -> List[Dict[str, Any]]:
-    cur = conn.cursor()
-    cur.execute(
-        """
-        SELECT * FROM verified_deals
-        WHERE UPPER(TRIM(brand)) = ? AND status != 'REJECTED'
-        ORDER BY monthly_profit_pool DESC
-        """,
-        (brand.upper().strip(),),
-    )
-    rows = cur.fetchall()
-    promoted_payloads: List[Dict[str, Any]] = []
-    now = int(time.time())
-
-    for r in rows:
-        asin = r["asin"]
-        vendor = str(r["vendor"] or "")
-        wholesale_cost = float(r["wholesale_cost"] or 0.0)
-
-        # Require verified distributor inventory/catalog access
-        if not has_verified_distributor_inventory(vendor, wholesale_cost):
-            continue
-
-        cur.execute(
-            "SELECT num_sellers, drops_90, monthly_sold, avg90_bb, current_bb, amazon_pack_qty FROM candidate_cache WHERE asin = ?",
-            (asin,),
-        )
-        c_row = cur.fetchone()
-        total_sellers = int(c_row["num_sellers"]) if c_row and c_row["num_sellers"] else 2
-        monthly_vel = int(c_row["monthly_sold"]) if c_row and c_row["monthly_sold"] else 50
-        drops_90 = int(c_row["drops_90"]) if c_row and c_row["drops_90"] else 0
-        avg90_bb = float(c_row["avg90_bb"]) if c_row and c_row["avg90_bb"] else float(r["buy_box_price"])
-        current_bb = float(c_row["current_bb"]) if c_row and c_row["current_bb"] else float(r["buy_box_price"])
-        pack_qty = int(c_row["amazon_pack_qty"]) if c_row and c_row["amazon_pack_qty"] else 1
-
-        if total_sellers <= 1:
-            continue
-        if monthly_vel < 50 and float(r["monthly_profit_pool"] or 0) < 500:
-            continue
-
-        cur.execute("UPDATE verified_deals SET status = 'UNGATED_READY', updated_at = ? WHERE asin = ?", (now, asin))
-
-        logistics = get_logistics_profile(vendor)
-        promoted_payloads.append({
-            "asin": asin,
-            "title": r["title"],
-            "brand": r["brand"],
-            "confidence_tier": r["confidence_tier"],
-            "vendor": vendor,
-            "prep_center": logistics["facility"],
-            "sales_rank": r["sales_rank"],
-            "monthly_velocity": monthly_vel,
-            "drops_90": drops_90,
-            "competitive_fba": 0,
-            "total_sellers": total_sellers,
-            "pack_count": pack_qty,
-            "buy_box_price": r["buy_box_price"],
-            "current_bb": current_bb,
-            "avg90_bb": avg90_bb,
-            "wholesale_cost": wholesale_cost,
-            "net_profit": r["net_profit"],
-            "roi_percent": r["roi_percent"],
-            "suggested_order_size": r["suggested_order_size"],
-            "monthly_profit_pool": r["monthly_profit_pool"],
-            "is_hazmat": "YES" if r["is_hazmat"] else "NO",
-            "is_ungated": "YES",
-            "notes": f"UNGATED + INVENTORY VERIFIED ({vendor}) | Pool: ${r['monthly_profit_pool']:.2f}/mo",
-            "status": "Ready for Order",
-        })
-
-    conn.commit()
-    return promoted_payloads
+        fcntl.flock(lock_fp, fcntl.LOCK_EX)
+        chunk_size = 200
+        for idx in range(0, len(updates), chunk_size):
+            batch = updates[idx : idx + chunk_size]
+            try:
+                resp = requests.post(
+                    WEBHOOK_URL,
+                    json={"action": "UPDATE_GATING_STATUS", "updates": batch},
+                    timeout=90,
+                )
+                if resp.status_code == 200:
+                    logger.info(f"Synced {len(batch)} brand gating states to Google Sheet.")
+                else:
+                    logger.warning(f"Webhook UPDATE_GATING_STATUS returned HTTP {resp.status_code}")
+            except Exception as e:
+                logger.error(f"Webhook UPDATE_GATING_STATUS error: {e}")
+            time.sleep(2.0)
+    finally:
+        try:
+            fcntl.flock(lock_fp, fcntl.LOCK_UN)
+            lock_fp.close()
+        except Exception:
+            pass
 
 
 def run_restrictions_audit(max_brands: int = 100) -> int:
-    ensure_tables()
-    blocked_brands = load_blocked_brands()
-    access_token = get_lwa_access_token()
-    if not access_token:
-        logger.warning("Skipping SP-API restrictions audit (no active access token).")
+    if not os.path.exists(DB_PATH):
+        logger.error(f"Database not found at {DB_PATH}")
         return 0
 
-    now = int(time.time())
-    gating_updates: List[Dict[str, str]] = []
-    newly_unlocked_payloads: List[Dict[str, Any]] = []
-    unlocked_brands_summary: List[Tuple[str, int, float]] = []
+    logger.info(f"Auditing SP-API gating status for top {max_brands} brands (Seller ID: {SP_API_SELLER_ID})...")
 
-    with closing(get_db_connection()) as conn:
-        cur = conn.cursor()
+    conn = sqlite3.connect(DB_PATH, timeout=60.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 60000")
+    ensure_schema(conn)
+    cur = conn.cursor()
+
+    now_ts = int(time.time())
+    stale_cutoff = now_ts - (7 * 86400)  # Re-audit brands once every 7 days
+
+    # Prioritize brands present in verified_deals first, then top profit pools in candidate_cache
+    brand_samples: Dict[str, str] = {}
+
+    cur.execute("PRAGMA table_info(verified_deals)")
+    if cur.fetchall():
         cur.execute("""
-            SELECT UPPER(TRIM(brand)) AS b_name,
-                   MAX(asin) AS sample_asin,
-                   COUNT(*) AS sku_cnt,
-                   SUM(monthly_profit_pool) AS total_pool
+            SELECT UPPER(TRIM(brand)) AS b, MIN(asin) AS sample_asin
             FROM verified_deals
-            WHERE brand IS NOT NULL AND TRIM(brand) != '' AND status != 'REJECTED'
+            WHERE brand IS NOT NULL AND TRIM(brand) != ''
+              AND COALESCE(status, 'ACTIVE') NOT IN ('REJECTED', 'BLOCKED_IP_BRAND')
             GROUP BY UPPER(TRIM(brand))
-            ORDER BY total_pool DESC
+            ORDER BY SUM(COALESCE(monthly_profit_pool, 0)) DESC
             LIMIT ?
-        """, (max_brands,))
-        target_brands = cur.fetchall()
+        """, (max_brands * 2,))
+        for r in cur.fetchall():
+            b = str(r["b"] or "").strip()
+            a = str(r["sample_asin"] or "").strip().upper()
+            if b and len(a) == 10 and b not in brand_samples:
+                brand_samples[b] = a
 
-        logger.info(f"Auditing SP-API gating status for top {len(target_brands)} brands (Seller ID: {SELLER_ID})...")
+    cur.execute("PRAGMA table_info(candidate_cache)")
+    cc_cols = {r["name"] for r in cur.fetchall()}
+    if cc_cols and len(brand_samples) < max_brands * 2:
+        bb_col = "COALESCE(NULLIF(avg90_bb, 0), current_bb, 0)" if "avg90_bb" in cc_cols else "COALESCE(current_bb, 0)"
+        vel_col = "COALESCE(monthly_sold, 0)" if "monthly_sold" in cc_cols else "0"
+        cur.execute(f"""
+            SELECT UPPER(TRIM(brand)) AS b, MIN(asin) AS sample_asin
+            FROM candidate_cache
+            WHERE brand IS NOT NULL AND TRIM(brand) != ''
+              AND {bb_col} >= 15.0
+              AND {vel_col} >= 15
+            GROUP BY UPPER(TRIM(brand))
+            ORDER BY SUM({vel_col} * {bb_col}) DESC
+            LIMIT ?
+        """, (max_brands * 3,))
+        for r in cur.fetchall():
+            b = str(r["b"] or "").strip()
+            a = str(r["sample_asin"] or "").strip().upper()
+            if b and len(a) == 10 and b not in brand_samples:
+                brand_samples[b] = a
 
-        for row in target_brands:
-            b_name = row["b_name"]
-            if not b_name or b_name in blocked_brands:
+    # Filter out brands already checked within the past 7 days
+    cur.execute("SELECT brand, status, checked_at, unlocked_at FROM brand_gating_state")
+    existing_state = {str(r["brand"]).upper().strip(): r for r in cur.fetchall() if r["brand"]}
+
+    to_check: List[tuple[str, str]] = []
+    for b, sample_asin in brand_samples.items():
+        prev = existing_state.get(b)
+        if prev and int(prev["checked_at"] or 0) >= stale_cutoff and str(prev["status"] or "") in ("UNRESTRICTED", "APPROVAL_REQUIRED"):
+            continue
+        to_check.append((b, sample_asin))
+        if len(to_check) >= max_brands:
+            break
+
+    sheet_updates: List[dict] = []
+    access_token = get_lwa_access_token() if to_check else None
+
+    if to_check and access_token:
+        for b, sample_asin in to_check:
+            status, reasons = check_asin_restriction(sample_asin, access_token)
+            if status == "UNKNOWN":
                 continue
 
-            sample_asin = row["sample_asin"]
-            cur.execute("SELECT status, last_checked FROM brand_gating_state WHERE brand = ?", (b_name,))
-            prev = cur.fetchone()
-            prev_status = prev["status"] if prev else "UNKNOWN"
+            prev = existing_state.get(b)
+            prev_unlocked = (prev["unlocked_at"] if (prev and "unlocked_at" in prev.keys() and prev["unlocked_at"]) else 0)
+            unlocked_at = now_ts if (status == "UNRESTRICTED" and not prev_unlocked) else prev_unlocked
 
-            status, reason = check_asin_restriction(sample_asin, access_token)
-            if status == "ERROR":
-                logger.debug(f"SP-API check error for {b_name} ({sample_asin}): {reason}")
-                continue
-
-            is_ungated_flag = "YES" if status == "UNRESTRICTED" else "NO"
-            gating_updates.append({
-                "brand": b_name,
-                "asin": sample_asin,
-                "is_ungated": is_ungated_flag,
-            })
-
-            unlocked_at = now if (status == "UNRESTRICTED" and prev_status != "UNRESTRICTED") else (prev["unlocked_at"] if (prev and "unlocked_at" in prev.keys() and prev["unlocked_at"]) else 0)
             cur.execute("""
-                INSERT INTO brand_gating_state (brand, status, sample_asin, reason_code, last_checked, unlocked_at)
+                INSERT INTO brand_gating_state (brand, sample_asin, status, reason_codes, checked_at, unlocked_at)
                 VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(brand) DO UPDATE SET
-                    status = excluded.status,
                     sample_asin = excluded.sample_asin,
-                    reason_code = excluded.reason_code,
-                    last_checked = excluded.last_checked,
+                    status = excluded.status,
+                    reason_codes = excluded.reason_codes,
+                    checked_at = excluded.checked_at,
                     unlocked_at = excluded.unlocked_at
-            """, (b_name, status, sample_asin, reason, now, unlocked_at))
-            conn.commit()
+            """, (b, sample_asin, status, reasons, now_ts, unlocked_at))
 
-            if status == "UNRESTRICTED":
-                promoted = promote_unlocked_brand_skus(b_name, conn)
-                if promoted:
-                    newly_unlocked_payloads.extend(promoted)
-                    if prev_status != "UNRESTRICTED":
-                        pool_sum = sum(float(p["monthly_profit_pool"]) for p in promoted)
-                        unlocked_brands_summary.append((b_name, len(promoted), pool_sum))
-                        logger.info(f"🔓 BRAND UNLOCKED & INVENTORY VERIFIED: {b_name} ({len(promoted)} SKUs, ${pool_sum:,.2f}/mo)")
+            if "gating_status" in cc_cols:
+                g_val = "UNGATED" if status == "UNRESTRICTED" else "GATED"
+                cur.execute("""
+                    UPDATE candidate_cache
+                    SET gating_status = ?
+                    WHERE UPPER(TRIM(brand)) = ?
+                """, (g_val, b))
 
-            time.sleep(0.25)
+            sheet_updates.append({
+                "brand": b,
+                "is_ungated": "YES" if status == "UNRESTRICTED" else "NO",
+                "gating_status": status,
+                "reasons": reasons,
+            })
+            time.sleep(0.55)  # Stay safely below SP-API 2 req/sec burst limit
 
-    webhook_url = get_verified_webhook_url()
-    if webhook_url:
-        # 1. Push any newly promoted ungated + inventory-verified rows not yet in the sheet
-        if newly_unlocked_payloads:
+        conn.commit()
+        logger.info(f"SP-API restrictions audit complete: {len(sheet_updates)} brands updated.")
+    else:
+        # Even if no fresh SP-API calls were needed, push cached brand states once per cycle
+        for b, prev in list(existing_state.items())[:max_brands]:
+            st = str(prev["status"] or "").upper()
+            if st in ("UNRESTRICTED", "APPROVAL_REQUIRED"):
+                sheet_updates.append({
+                    "brand": b,
+                    "is_ungated": "YES" if st == "UNRESTRICTED" else "NO",
+                    "gating_status": st,
+                    "reasons": str(prev["reason_codes"] or ""),
+                })
+
+    conn.close()
+    post_gating_updates_safely(sheet_updates)
+    return len(sheet_updates)
+
+
+def run_daemon(max_brands: int = 100, interval_seconds: int = 1800) -> None:
+    lock_fp = open(DAEMON_LOCK, "w")
+    try:
+        fcntl.flock(lock_fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        logger.info("Another RestrictionsDaemon instance is already running; exiting duplicate.")
+        lock_fp.close()
+        return
+
+    try:
+        logger.info(f"SP-API Restrictions Daemon v1.4 ACTIVE (interval: {interval_seconds}s, max_brands: {max_brands})...")
+        # Wait 90s on initial boot so push_full_backlog_to_sheet.py gets priority access to Google Sheets
+        time.sleep(90)
+        while True:
             try:
-                requests.post(
-                    webhook_url,
-                    json={"action": "APPEND_LEADS", "leads": newly_unlocked_payloads},
-                    timeout=30,
-                    allow_redirects=True,
-                )
-            except Exception as exc:
-                logger.error(f"Webhook APPEND_LEADS error: {exc}")
-
-        # 2. Update gating status ('YES'/'NO') and re-weight Deal Scores across all existing rows
-        if gating_updates:
-            try:
-                resp = requests.post(
-                    webhook_url,
-                    json={"action": "UPDATE_GATING_STATUS", "updates": gating_updates},
-                    timeout=30,
-                    allow_redirects=True,
-                )
-                logger.info(f"Synced {len(gating_updates)} brand gating states & re-weighted Deal Scores ({resp.status_code}).")
-            except Exception as exc:
-                logger.error(f"Webhook UPDATE_GATING_STATUS error: {exc}")
-
-    for b_name, sku_cnt, pool_sum in unlocked_brands_summary:
-        send_telegram_alert(
-            f"🔓 <b>BRAND UNGATED + INVENTORY VERIFIED</b>\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"🏷 <b>Brand:</b> <code>{html.escape(b_name)}</code>\n"
-            f"📦 <b>Ready-to-Order SKUs:</b> {sku_cnt} deals\n"
-            f"🏊 <b>Unlocked Profit Pool:</b> <b>${pool_sum:,.2f} / mo</b>\n"
-            f"📊 <b>Dashboards:</b> Promoted to 'Ready for Purchase' &amp; Score +12!"
-        )
-
-    return len(unlocked_brands_summary)
+                run_restrictions_audit(max_brands=max_brands)
+            except KeyboardInterrupt:
+                break
+            except Exception as e:
+                logger.error(f"Restrictions audit error: {e}")
+            time.sleep(interval_seconds)
+    finally:
+        try:
+            fcntl.flock(lock_fp, fcntl.LOCK_UN)
+            lock_fp.close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Automated SP-API Brand Restrictions & Promotion Daemon")
-    parser.add_argument("--max-brands", type=int, default=100, help="Number of top matrix brands to audit per run")
-    parser.add_argument("--loop", action="store_true", help="Run continuously every 6 hours")
+    parser = argparse.ArgumentParser(description="SP-API Brand Gating & Restrictions Daemon")
+    parser.add_argument("--loop", action="store_true", help="Run continuously on interval")
+    parser.add_argument("--max-brands", type=int, default=100, help="Max brands to check per cycle")
+    parser.add_argument("--interval", type=int, default=1800, help="Sleep seconds between cycles (default 1800s)")
     args = parser.parse_args()
 
     if args.loop:
-        while True:
-            try:
-                run_restrictions_audit(max_brands=args.max_brands)
-            except Exception as err:
-                logger.error(f"Restrictions loop error: {err}")
-            time.sleep(6 * 3600)
+        run_daemon(max_brands=args.max_brands, interval_seconds=args.interval)
     else:
-        unlocked = run_restrictions_audit(max_brands=args.max_brands)
-        logger.info(f"SP-API audit complete. Newly unlocked brands: {unlocked}")
+        run_restrictions_audit(max_brands=args.max_brands)
