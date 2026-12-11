@@ -3,6 +3,7 @@ set -e
 
 mkdir -p /app/data/catalogs/wholesale_catalogs/incoming \
          /app/data/catalogs/wholesale_catalogs/indexed \
+         /app/data/catalogs/manufacturer_catalogs/incoming \
          /app/data/reports
 
 # 1. Permanently merge repo + volume IP blocklists (954+ brands) and sync legacy ip_blacklist.json
@@ -32,10 +33,7 @@ if brands:
     print(f"[Boot] IP blocklist synchronized: {len(merged)} brands", flush=True)
 EOF
 
-# 2. Sync all incoming wholesale CSV catalogs into indexed/
-cp -f /app/data/catalogs/wholesale_catalogs/incoming/*.csv /app/data/catalogs/wholesale_catalogs/indexed/ 2>/dev/null || true
-
-# 3. Defensive guards for typing.Optional, unlocked_at schema safety, and permanent catalog parity
+# 2. Defensive guards for typing.Optional, unlocked_at schema safety, and permanent catalog parity
 grep -q "Optional" /app/tools/auto_cross_catalog_matcher_daemon.py 2>/dev/null || \
   sed -i '1i from typing import Optional' /app/tools/auto_cross_catalog_matcher_daemon.py
 
@@ -55,17 +53,11 @@ if [ -f /app/tools/fix_and_sync_all.py ]; then
   python3 -u /app/tools/fix_and_sync_all.py >> /app/data/reports/parity_guard.log 2>&1 || true
 fi
 
-# 4. Launch weekly catalog refresh and background daemons cleanly
+# 3. Launch weekly catalog refresh & periodic parity guard (all other daemons supervised by master_orchestrator.py)
 WEEKLY_PID=""
 if [ -f /app/tools/weekly_catalog_refresh.py ]; then
   python3 -u /app/tools/weekly_catalog_refresh.py >> /app/data/reports/weekly_refresh.log 2>&1 &
   WEEKLY_PID=$!
-fi
-
-RESTRICTIONS_PID=""
-if [ -f /app/tools/sp_api_restrictions_daemon.py ]; then
-  python3 -u /app/tools/sp_api_restrictions_daemon.py --loop --max-brands 100 > /app/data/reports/sp_api_restrictions.log 2>&1 &
-  RESTRICTIONS_PID=$!
 fi
 
 VERIFIED_SYNC_PID=""
@@ -74,20 +66,12 @@ VERIFIED_SYNC_PID=""
     sleep 1800
     if [ -f /app/tools/fix_and_sync_all.py ]; then
       python3 -u /app/tools/fix_and_sync_all.py >> /app/data/reports/parity_guard.log 2>&1 || true
-    elif [ -f /app/tools/sync_verified_hits_to_sheets.py ]; then
-      python3 -u /app/tools/sync_verified_hits_to_sheets.py >> /app/data/reports/sheet_sync.log 2>&1 || true
     fi
   done
 ) &
 VERIFIED_SYNC_PID=$!
 
-SHEET_PID=""
-if [ -f /app/tools/push_full_backlog_to_sheet.py ]; then
-  (while true; do sleep 7200; python3 -u /app/tools/push_full_backlog_to_sheet.py >> /app/data/reports/sheet_sync.log 2>&1 || true; done) &
-  SHEET_PID=$!
-fi
+trap "kill $WEEKLY_PID $VERIFIED_SYNC_PID 2>/dev/null || true" EXIT INT TERM
 
-trap "kill $WEEKLY_PID $RESTRICTIONS_PID $VERIFIED_SYNC_PID $SHEET_PID 2>/dev/null || true" EXIT INT TERM
-
-# 5. Launch primary foreground orchestrator
+# 4. Launch primary foreground orchestrator
 exec python3 -u /app/master_orchestrator.py
