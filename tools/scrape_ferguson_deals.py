@@ -315,7 +315,7 @@ def main() -> None:
     if not args.dry_run:
         save_seen_asins(seen_asins)
 
-    print(f"[FUNNEL] Qualified Ferguson Keepa-Finder targets (>=$400/mo Our Share): {len(qualified)}")
+    print(f"[FUNNEL] Qualified Ferguson Keepa-Finder targets (>=$225/mo Our Share): {len(qualified)}")
     if args.dry_run:
         for q in qualified[:10]:
             print(f"  - {q['asin']} | {q['brand']} | BB ${q['buy_box_price']} | {q['notes']}")
@@ -330,7 +330,7 @@ def main() -> None:
         resp = requests.post(
             WEBHOOK_URL,
             json={"action": "APPEND_LEADS", "leads": chunk, "skip_sync": not is_last},
-            timeout=60,
+            timeout=180,
         )
         print(f"[POST] Batch {i // 100 + 1}: {resp.text[:200]}")
 
