@@ -121,7 +121,7 @@ def keepa_request_with_retry(
     raise RuntimeError("Keepa API rate limit (429) persisted after max retries.")
 
 
-def query_keepa_finder(brands: List[str], per_page: int = 50) -> List[str]:
+def query_keepa_finder(brands: List[str], per_page: int = 500) -> List[str]:
     if not KEEPA_API_KEY:
         print("[ERROR] KEEPA_API_KEY is not set.")
         return []
@@ -189,7 +189,7 @@ def fetch_keepa_products(asins: List[str]) -> List[Dict[str, Any]]:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Ferguson Reverse-Sourcing Finder via Keepa Product Finder API")
     parser.add_argument("--brands", type=str, default=",".join(DEFAULT_FERGUSON_BRANDS))
-    parser.add_argument("--per-page", type=int, default=50)
+    parser.add_argument("--per-page", type=int, default=500)
     parser.add_argument("--target-roi", type=float, default=15.0)
     parser.add_argument("--inbound-per-unit", type=float, default=0.35)
     parser.add_argument("--include-seen", action="store_true")
@@ -263,7 +263,7 @@ def main() -> None:
 
         min_net_profit = round(net_payout - max_landed_cogs, 2)
         our_monthly_profit = round(our_share * min_net_profit, 2)
-        if our_monthly_profit < 500.0:
+        if our_monthly_profit < 400.0:
             continue
 
         title = str(prod.get("title") or "").strip()
@@ -329,7 +329,7 @@ def main() -> None:
         is_last = (i + 100) >= len(qualified)
         resp = requests.post(
             WEBHOOK_URL,
-            json={"action": "APPEND_LEADS", "leads": chunk, "skip_sync": not is_last},
+            json={"action": "APPEND_LEADS", "preserve_formulas": True, "preserve_tab_order": True, "leads": chunk, "skip_sync": not is_last},
             timeout=180,
         )
         print(f"[POST] Batch {i // 100 + 1}: {resp.text[:200]}")
