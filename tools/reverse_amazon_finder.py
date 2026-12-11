@@ -147,6 +147,8 @@ SECTOR_DEFINITIONS: Dict[int, Dict[str, Any]] = {
 }
 
 SEARCH_SLICES = [
+    {"price_min": 14, "price_max": 140, "bsr_min": 500, "bsr_max": 2500000, "min_sellers": 2, "max_sellers": 8, "max_fba": 0, "title_kw": "", "sort": "salesRankDrops30", "asc": False},
+    {"price_min": 14, "price_max": 140, "bsr_min": 500, "bsr_max": 2500000, "min_sellers": 2, "max_sellers": 7, "max_fba": 3, "title_kw": "", "sort": "salesRankDrops30", "asc": False},
     {"price_min": 14, "price_max": 120, "bsr_min": 500, "bsr_max": 95000, "min_sellers": 2, "max_sellers": 15, "max_fba": 0, "title_kw": "", "sort": "salesRankDrops30", "asc": False},
     {"price_min": 13.5, "price_max": 55, "bsr_min": 500, "bsr_max": 65000, "min_sellers": 2, "max_sellers": 15, "max_fba": 4, "title_kw": "pack", "sort": "salesRankDrops30", "asc": False},
     {"price_min": 15, "price_max": 65, "bsr_min": 500, "bsr_max": 25000, "min_sellers": 2, "max_sellers": 15, "max_fba": 4, "title_kw": "", "sort": "salesRankDrops30", "asc": False},
@@ -1018,8 +1020,6 @@ class ReverseAmazonHunter:
                         "buyBoxIsAmazon": False,
                         "current_BUY_BOX_SHIPPING_gte": int(slice_cfg["price_min"] * 100),
                         "current_BUY_BOX_SHIPPING_lte": int(slice_cfg["price_max"] * 100),
-                        "current_SALES_gte": slice_cfg["bsr_min"],
-                        "current_SALES_lte": slice_cfg["bsr_max"],
                         "sort": [[slice_cfg["sort"], "asc" if slice_cfg["asc"] else "desc"]],
                         "perPage": 100,
                         "page": page
