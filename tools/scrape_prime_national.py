@@ -114,8 +114,12 @@ def query_keepa_finder(brands: List[str], per_page: int = 50) -> List[str]:
         "current_BUY_BOX_SHIPPING_gte": 1500,
         "offerCountFBA_lte": 8,
         "current_COUNT_NEW_gte": 2,
-        "monthlySold_gte": 30,
-        "sort": [["monthlySold", "desc"]],
+        "offerCountFBA_lte": 3,
+        "current_COUNT_NEW_gte": 2,
+        "current_COUNT_NEW_lte": 8,
+        "buyBoxIsAmazon": False,
+        "salesRankDrops30_gte": 6,
+        "sort": [["salesRankDrops30", "desc"]],
         "perPage": max(50, min(per_page, 500)),
         "page": 0,
     }
@@ -223,12 +227,12 @@ def main() -> None:
             vel = max(1, round((drops_90 / 3.0) * 1.15))
 
         our_share = round(vel / (fba + 1), 1)
-        if our_share < 10.0:
+        if our_share < 6.0:
             continue
 
         ref_fee = round(bb * 0.15, 2)
         fba_fee_cents = (prod.get("fbaFees") or {}).get("pickAndPackFee") or 0
-        fba_fee = round(fba_fee_cents / 100.0, 2) if fba_fee_cents > 0 else round(max(3.50, bb * 0.18), 2)
+        fba_fee = round(fba_fee_cents / 100.0, 2) if fba_fee_cents > 0 else round(min(6.75, max(3.40, bb * 0.12)), 2)
 
         net_payout = round(bb - ref_fee - fba_fee, 2)
         if net_payout <= 0:
@@ -293,7 +297,7 @@ def main() -> None:
     if not args.dry_run:
         save_seen_asins(seen_asins)
 
-    print(f"[FUNNEL] Qualified Prime National Keepa-Finder targets (>=$500/mo Our Share): {len(qualified)}")
+    print(f"[FUNNEL] Qualified Prime National Keepa-Finder targets (>=$400/mo Our Share): {len(qualified)}")
     if args.dry_run:
         for q in qualified[:10]:
             print(f"  - {q['asin']} | {q['brand']} | BB ${q['buy_box_price']} | {q['notes']}")
