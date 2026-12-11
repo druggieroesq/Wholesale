@@ -79,7 +79,7 @@ def keepa_request_with_retry(
     url: str,
     params: Dict[str, Any],
     json_body: Optional[Dict[str, Any]] = None,
-    max_retries: int = 5,
+    max_retries: int = 10,
 ) -> Dict[str, Any]:
     """Execute a Keepa API call, sleeping and retrying automatically on HTTP 429."""
     for attempt in range(1, max_retries + 1):
@@ -205,12 +205,14 @@ def main() -> None:
         current = stats.get("current") or []
         avg90 = stats.get("avg90") or []
 
-        bb_cents = (
-            current[18]
-            if len(current) > 18 and current[18] and current[18] > 0
-            else (current[1] if len(current) > 1 and current[1] and current[1] > 0 else 0)
+        bb_cents = next(
+            (current[idx] for idx in (18, 10, 1, 0) if len(current) > idx and current[idx] and current[idx] > 0),
+            0,
         )
-        avg90_cents = avg90[18] if len(avg90) > 18 and avg90[18] and avg90[18] > 0 else bb_cents
+        avg90_cents = next(
+            (avg90[idx] for idx in (18, 10, 1, 0) if len(avg90) > idx and avg90[idx] and avg90[idx] > 0),
+            bb_cents,
+        )
         bsr = current[3] if len(current) > 3 and current[3] and current[3] > 0 else 0
 
         bb_curr = round(bb_cents / 100.0, 2)
@@ -301,7 +303,12 @@ def main() -> None:
         save_seen_asins(seen_asins)
 
     print(f"[FUNNEL] Qualified Zoro Keepa-Finder targets (>=$500/mo Our Share): {len(qualified)}")
-    if args.dry_run or not qualified:
+    if args.dry_run:
+        for q in qualified[:10]:
+            print(f"  - {q['asin']} | {q['brand']} | BB ${q['buy_box_price']} | {q['notes']}")
+        return
+
+    if not qualified:
         return
 
     for i in range(0, len(qualified), 100):
