@@ -1,25 +1,25 @@
 import glob
 #!/usr/bin/env python3
 """
-Master Orchestrator & Centralized Telegram Gateway (v7.9.7 Real-Keepa Velocity + $500/mo Our-Share Gate)
-------------------------------------------------------------------------------------------------------
+Master Orchestrator & Centralized Telegram Gateway (v7.9.8 Unified Catalog Sync + Plug-and-Play Scrapers)
+---------------------------------------------------------------------------------------------------------
 Supervises dedicated background workers, persistent volume state, and continuous sheet growth:
 1. ReverseAmazonHunter         (tools/reverse_amazon_finder.py — 22 Low-Return Root Categories)
 2. CrossCatalogMatcher         (tools/auto_cross_catalog_matcher_daemon.py --interval 1800)
 3. WebDistributorScout         (tools/web_distributor_scout.py)
 4. AutonomousRecruiter         (tools/autonomous_recruiter.py)
-5. DriveManufacturerSync       (tools/sync_drive_manufacturer_catalogs.py --daemon)
+5. UnifiedCatalogSync          (tools/sync_distributor_catalogs.py --daemon)
 6. AntiRegateDaemon            (tools/anti_regating_pulse_daemon.py --daemon)
 7. SPAPIRestrictionsDaemon     (tools/sp_api_restrictions_daemon.py --loop --max-brands 100)
 8. Embedded Threads:
-  - HealthServer
+  - HealthServer (+ /sheet-callback SQLite persistence)
   - MasterTelegramListener
-  - TwoTierCatalogWatcher (auto-routes motion* -> ingest_motion_catalog.py & bci* -> ingest_bci_catalog.py)
-  - PeriodicEEDistributionWorker (auto-scrapes ALL sellable EE Distribution brands every 12h & triggers cross-match)
-  - PeriodicZoroScoutWorker (auto-scans Zoro.com MRO portal every 12h with SP-API verification)
-  - PeriodicSpecialtyScrapersWorker (auto-scrapes Atlantic Spice, JB Tools & Marlo Beauty every 12h)
-  - PeriodicBeautyMultipackWorker (hunts 0-FBA Beauty multipacks >=58% ROI every 12h)
-  - PeriodicBacklogSheetSyncWorker (appends qualifying real-Keepa leads every 30m with $500/mo our-share gate)
+  - TwoTierCatalogWatcher (recursive .rglob -> WHOLESALE_INDEXED + Motion/BCI specialized ingesters)
+  - PeriodicEEDistributionWorker
+  - PeriodicZoroScoutWorker
+  - PeriodicSpecialtyScrapersWorker (auto-discovers ALL tools/scrape_*.py plug-and-play scrapers)
+  - PeriodicBeautyMultipackWorker
+  - PeriodicBacklogSheetSyncWorker
   - PeriodicReorderWorker
 """
 
@@ -35,6 +35,7 @@ import sqlite3
 import re
 import datetime
 from pathlib import Path
+from urllib.parse import urlparse, parse_qs
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import requests
 import pandas as pd
@@ -79,6 +80,7 @@ elif Path("/app/data").exists():
 else:
     DATA_DIR = ROOT_DIR / "data"
 
+DB_PATH = os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db"))
 CATALOG_DIR = DATA_DIR / "catalogs"
 REPORTS_DIR = DATA_DIR / "reports"
 PO_DIR = DATA_DIR / "purchase_orders"
@@ -128,6 +130,60 @@ _KNOWN_CATALOG_MTIMES = {}
 _PROCESSED_PO_FILES = set()
 
 
+def persist_sheet_decision_sqlite(action: str, asin: str, reason: str = "Sheet Quick Action") -> dict:
+    asin = str(asin or "").strip().upper()
+    action = str(action or "").strip().upper()
+    if len(asin) != 10:
+        return {"status": "error", "message": "Invalid ASIN"}
+
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        cur = conn.cursor()
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS rejected_asins (
+                asin TEXT PRIMARY KEY,
+                reason TEXT,
+                rejected_at TEXT
+            )
+        """)
+        if action in ("REJECT_DEAL", "REJECT", "DISMISS"):
+            cur.execute(
+                "INSERT OR REPLACE INTO rejected_asins (asin, reason, rejected_at) VALUES (?, ?, ?)",
+                (asin, reason, now_iso),
+            )
+            try:
+                cur.execute(
+                    "UPDATE verified_deals SET status = 'REJECTED', updated_at = ? WHERE asin = ?",
+                    (now_iso, asin),
+                )
+            except Exception:
+                pass
+            conn.commit()
+            conn.close()
+            logger.info(f"Persisted REJECT_DEAL for {asin} into SQLite rejected_asins.")
+            return {"status": "success", "action": "REJECT_DEAL", "asin": asin}
+
+        if action in ("ACCEPT_DEAL", "ACCEPT", "APPROVE"):
+            cur.execute("DELETE FROM rejected_asins WHERE asin = ?", (asin,))
+            try:
+                cur.execute(
+                    "UPDATE verified_deals SET status = 'APPROVED', updated_at = ? WHERE asin = ?",
+                    (now_iso, asin),
+                )
+            except Exception:
+                pass
+            conn.commit()
+            conn.close()
+            logger.info(f"Persisted ACCEPT_DEAL for {asin} into SQLite verified_deals.")
+            return {"status": "success", "action": "ACCEPT_DEAL", "asin": asin}
+
+        conn.close()
+    except Exception as e:
+        logger.warning(f"SQLite sheet decision error for {asin}: {e}")
+    return {"status": "ignored", "action": action, "asin": asin}
+
+
 class ReusableHTTPServer(HTTPServer):
     allow_reuse_address = True
 
@@ -137,12 +193,47 @@ class ReusableHTTPServer(HTTPServer):
 
 
 class HealthCheckHandler(BaseHTTPRequestHandler):
+    def _send_json(self, code: int, payload: dict):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
-        if self.path in ["/health", "/", "/healthz"]:
+        parsed = urlparse(self.path)
+        if parsed.path in ["/health", "/", "/healthz"]:
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(b'{"status":"healthy","service":"wholesale_mro_engine","engine":"v7_9_7_real_keepa"}')
+            self.wfile.write(b'{"status":"healthy","service":"wholesale_mro_engine","engine":"v7_9_8_unified"}')
+        elif parsed.path == "/sheet-callback":
+            qs = parse_qs(parsed.query)
+            action = (qs.get("action") or [""])[0]
+            asin = (qs.get("asin") or [""])[0]
+            reason = (qs.get("reason") or ["Sheet Quick Action"])[0]
+            res = persist_sheet_decision_sqlite(action, asin, reason)
+            self._send_json(200, res)
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        if parsed.path == "/sheet-callback":
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+            except Exception:
+                payload = {}
+            res = persist_sheet_decision_sqlite(
+                payload.get("action", ""),
+                payload.get("asin", ""),
+                payload.get("reason", "Sheet Quick Action"),
+            )
+            self._send_json(200, res)
         else:
             self.send_response(404)
             self.end_headers()
@@ -156,7 +247,7 @@ def run_health_server():
     for attempt in range(5):
         try:
             server = ReusableHTTPServer(("0.0.0.0", port), HealthCheckHandler)
-            logger.info(f"Native container /health listener running on port {port}.")
+            logger.info(f"Native container /health & /sheet-callback listener running on port {port}.")
             server.serve_forever()
             break
         except OSError as e:
@@ -597,6 +688,7 @@ def run_master_telegram_listener():
                             "timestamp": now_ts,
                             "expires_ts": now_ts + (180 * 86400)
                         }
+                        persist_sheet_decision_sqlite("REJECT_DEAL", asin, "Telegram Declined")
                         status_text = "DECLINED (Muted 180 Days)"
                     else:
                         status_text = "REVIEWED"
@@ -633,14 +725,6 @@ def run_master_telegram_listener():
 
 
 def sync_distributor_database():
-    drive_sync = ROOT_DIR / "tools" / "sync_drive_manufacturer_catalogs.py"
-    if drive_sync.exists():
-        logger.info("Executing Google Drive Manufacturer_Catalogs sync on startup...")
-        try:
-            subprocess.run([sys.executable, str(drive_sync)], check=False, timeout=90)
-        except Exception as exc:
-            logger.warning(f"Drive sync startup notice: {exc}")
-
     bci_ingest = ROOT_DIR / "tools" / "ingest_bci_catalog.py"
     bci_index = WHOLESALE_INDEXED / "bci_normalized_index.csv"
     if bci_ingest.exists():
@@ -657,9 +741,9 @@ def sync_distributor_database():
     for name in ["sync_distributor_catalogs.py", "distributor_credential_sync.py"]:
         sync_script = ROOT_DIR / "tools" / name
         if sync_script.exists():
-            logger.info(f"Executing distributor sync via {name}...")
+            logger.info(f"Executing unified catalog & distributor sync via {name}...")
             try:
-                subprocess.run([sys.executable, str(sync_script)], check=False, timeout=60)
+                subprocess.run([sys.executable, str(sync_script)], check=False, timeout=180)
             except Exception as exc:
                 logger.warning(f"Distributor sync notice ({name}): {exc}")
 
@@ -790,7 +874,7 @@ def run_periodic_zoro_scout_worker():
 
     while True:
         try:
-            if any("zoro_target_scout.py" in open(f,"rb").read().decode("utf-8","ignore") for f in glob.glob("/proc/[0-9]*/cmdline")):
+            if any("zoro_target_scout.py" in open(f, "rb").read().decode("utf-8", "ignore") for f in glob.glob("/proc/[0-9]*/cmdline")):
                 logger.info("Zoro full-catalog scan already active; skipping overlapping pass.")
                 time.sleep(ZORO_INTERVAL_SECONDS)
                 continue
@@ -821,27 +905,38 @@ def run_periodic_zoro_scout_worker():
         time.sleep(ZORO_INTERVAL_SECONDS)
 
 
-def run_periodic_specialty_scrapers_worker():
-    """Automatically runs Atlantic Spice, JB Tools, and Marlo Beauty live scrapers every 12h."""
-    scrapers = [
-        ("AtlanticSpice", ROOT_DIR / "tools" / "scrape_atlantic_spice.py"),
-        ("JBTools", ROOT_DIR / "tools" / "scrape_jb_tools.py"),
-        ("MarloBeauty", ROOT_DIR / "tools" / "scrape_marlo_beauty.py"),
-        ("Ferguson", ROOT_DIR / "tools" / "scrape_ferguson_deals.py"),
-        ("PrimeNational", ROOT_DIR / "tools" / "scrape_prime_national.py"),
-    ]
-    active = [(name, path) for name, path in scrapers if path.exists()]
-    if not active:
-        logger.info("No specialty web scrapers found. Specialty scraper worker in standby.")
-        return
+def discover_specialty_scrapers():
+    """
+    Auto-discovers every `tools/scrape_*.py` plug-and-play distributor scraper so adding
+    a new web distributor requires zero edits to master_orchestrator.py.
+    """
+    discovered = []
+    seen_paths = set()
+    for path_str in sorted(glob.glob(str(ROOT_DIR / "tools" / "scrape_*.py"))):
+        p = Path(path_str)
+        if p.is_file() and str(p.resolve()) not in seen_paths:
+            seen_paths.add(str(p.resolve()))
+            name = p.stem.replace("scrape_", "").title().replace("_", "")
+            discovered.append((name, p))
+    return discovered
 
-    logger.info(f"Periodic Specialty Web Scrapers ACTIVE ({len(active)} sources, Interval: {SPECIALTY_INTERVAL_SECONDS}s).")
+
+def run_periodic_specialty_scrapers_worker():
+    """Automatically runs all auto-discovered plug-and-play web distributor scrapers every 12h."""
+    logger.info(f"Periodic Plug-and-Play Web Scrapers ACTIVE (Interval: {SPECIALTY_INTERVAL_SECONDS}s).")
     time.sleep(150)
 
     while True:
+        active = discover_specialty_scrapers()
+        if not active:
+            logger.info("No tools/scrape_*.py scripts found. Specialty scraper worker in standby.")
+            time.sleep(SPECIALTY_INTERVAL_SECONDS)
+            continue
+
+        logger.info(f"Running {len(active)} discovered distributor scraper(s): {[n for n, _ in active]}")
         for name, script_path in active:
             try:
-                logger.info(f"Running scheduled live web scrape pass for {name}...")
+                logger.info(f"Running scheduled live web scrape pass for {name} ({script_path.name})...")
                 res = subprocess.run(
                     [sys.executable, "-u", str(script_path)],
                     capture_output=True,
@@ -892,16 +987,15 @@ def run_periodic_beauty_multipack_worker():
 
 
 def run_catalog_watcher():
-    logger.info("Two-Tier Catalog Hot-Reload Watcher is ACTIVE (Motion OEM + BCI Wholesale + Universal).")
+    logger.info("Unified Catalog Hot-Reload Watcher ACTIVE (Recursive Subfolders -> WHOLESALE_INDEXED).")
     normalizer_script = ROOT_DIR / "tools" / "catalog_normalizer.py"
     motion_script = ROOT_DIR / "ingest_motion_catalog.py"
     bci_script = ROOT_DIR / "tools" / "ingest_bci_catalog.py"
 
     watch_targets = [
-        (MFR_INCOMING, MFR_INDEXED, "MANUFACTURER"),
+        (MFR_INCOMING, WHOLESALE_INDEXED, "MANUFACTURER"),
         (WHOLESALE_INCOMING, WHOLESALE_INDEXED, "WHOLESALE"),
         (CATALOG_DIR / "incoming", WHOLESALE_INDEXED, "WHOLESALE"),
-        (CATALOG_DIR, WHOLESALE_INDEXED, "WHOLESALE")
     ]
 
     while True:
@@ -910,53 +1004,66 @@ def run_catalog_watcher():
             for in_dir, out_dir, tier in watch_targets:
                 if not in_dir.exists():
                     continue
-                for ext in ("*.xlsx", "*.xls", "*.csv"):
-                    for f in in_dir.glob(ext):
-                        if "indexed" in f.parts or "normalized" in f.name.lower() or "processed" in f.parts:
-                            continue
+                for f in sorted(in_dir.rglob("*")):
+                    if not f.is_file() or f.name.startswith(".") or f.name.startswith("~"):
+                        continue
+                    if f.suffix.lower() not in (".xlsx", ".xls", ".csv", ".tsv"):
+                        continue
+                    if "indexed" in f.parts or "normalized" in f.name.lower() or "processed" in f.parts:
+                        continue
 
-                        try:
-                            mtime = f.stat().st_mtime
-                            f_key = str(f.resolve())
-                            if f_key not in _KNOWN_CATALOG_MTIMES or _KNOWN_CATALOG_MTIMES[f_key] < mtime:
-                                time.sleep(1)
+                    try:
+                        mtime = f.stat().st_mtime
+                        f_key = str(f.resolve())
+                        if f_key not in _KNOWN_CATALOG_MTIMES or _KNOWN_CATALOG_MTIMES[f_key] < mtime:
+                            time.sleep(1)
 
-                                if "motion" in f.name.lower() and motion_script.exists():
-                                    logger.info(f"[MOTION OEM TIER] Motion feed detected: {f.name}. Routing to ingest_motion_catalog.py...")
-                                    cmd = [sys.executable, str(motion_script), "--feed", str(f)]
-                                    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-                                    if res.returncode == 0:
-                                        logger.info(f"Successfully normalized Motion OEM catalog: {f.name}")
-                                        _KNOWN_CATALOG_MTIMES[f_key] = mtime
-                                        detected_changes = True
-                                    else:
-                                        logger.error(f"Failed normalizing Motion feed {f.name}:\n{res.stderr or res.stdout}")
-                                    continue
+                            if "motion" in f.name.lower() and motion_script.exists():
+                                logger.info(f"[MOTION OEM TIER] Motion feed detected: {f.name}. Routing to ingest_motion_catalog.py...")
+                                cmd = [sys.executable, str(motion_script), "--feed", str(f)]
+                                res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                                if res.returncode == 0:
+                                    logger.info(f"Successfully normalized Motion OEM catalog: {f.name}")
+                                    _KNOWN_CATALOG_MTIMES[f_key] = mtime
+                                    detected_changes = True
+                                else:
+                                    logger.error(f"Failed normalizing Motion feed {f.name}:\n{res.stderr or res.stdout}")
+                                continue
 
-                                if "bci" in f.name.lower() and bci_script.exists():
-                                    logger.info(f"[BCI WHOLESALE TIER] BCI inventory detected: {f.name}. Routing to ingest_bci_catalog.py...")
-                                    cmd = [sys.executable, str(bci_script), "--feed", str(f)]
-                                    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-                                    if res.returncode == 0:
-                                        logger.info(f"Successfully normalized BCI catalog: {f.name}")
-                                        _KNOWN_CATALOG_MTIMES[f_key] = mtime
-                                        detected_changes = True
-                                    else:
-                                        logger.error(f"Failed normalizing BCI feed {f.name}:\n{res.stderr or res.stdout}")
-                                    continue
+                            if "bci" in f.name.lower() and bci_script.exists():
+                                logger.info(f"[BCI WHOLESALE TIER] BCI inventory detected: {f.name}. Routing to ingest_bci_catalog.py...")
+                                cmd = [sys.executable, str(bci_script), "--feed", str(f)]
+                                res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                                if res.returncode == 0:
+                                    logger.info(f"Successfully normalized BCI catalog: {f.name}")
+                                    _KNOWN_CATALOG_MTIMES[f_key] = mtime
+                                    detected_changes = True
+                                else:
+                                    logger.error(f"Failed normalizing BCI feed {f.name}:\n{res.stderr or res.stdout}")
+                                continue
 
-                                logger.info(f"[{tier} TIER] New price list detected: {f.name}. Auto-normalizing to {out_dir.name}...")
-                                if normalizer_script.exists():
-                                    cmd = [sys.executable, str(normalizer_script), str(f), str(out_dir)]
-                                    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-                                    if res.returncode == 0:
-                                        logger.info(f"Successfully normalized [{tier}]: {f.name} -> {out_dir.name}")
-                                        _KNOWN_CATALOG_MTIMES[f_key] = mtime
-                                        detected_changes = True
-                                    else:
-                                        logger.error(f"Failed normalizing {f.name}:\n{res.stderr or res.stdout}")
-                        except Exception as file_err:
-                            logger.debug(f"Catalog scan file error: {file_err}")
+                            vendor_override = ""
+                            try:
+                                rel = f.relative_to(in_dir)
+                                if len(rel.parts) > 1:
+                                    vendor_override = rel.parts[0].strip().upper()
+                            except Exception:
+                                pass
+
+                            logger.info(f"[{tier} TIER] New price list detected: {f.name}. Auto-normalizing to {out_dir.name}...")
+                            if normalizer_script.exists():
+                                cmd = [sys.executable, str(normalizer_script), str(f), str(out_dir)]
+                                if vendor_override:
+                                    cmd.append(vendor_override)
+                                res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                                if res.returncode == 0:
+                                    logger.info(f"Successfully normalized [{tier}]: {f.name} -> {out_dir.name}")
+                                    _KNOWN_CATALOG_MTIMES[f_key] = mtime
+                                    detected_changes = True
+                                else:
+                                    logger.error(f"Failed normalizing {f.name}:\n{res.stderr or res.stdout}")
+                    except Exception as file_err:
+                        logger.debug(f"Catalog scan file error: {file_err}")
 
             if detected_changes:
                 trigger_candidate_rescore()
@@ -1056,7 +1163,7 @@ def spawn_worker(cmd_args: list, log_file: Path) -> subprocess.Popen:
 
 
 def main():
-    logger.info(f"Initializing Master Pipeline Orchestrator v7.9.7 (DATA_DIR={DATA_DIR} | Webhook={get_verified_webhook_url()})...")
+    logger.info(f"Initializing Master Pipeline Orchestrator v7.9.8 (DATA_DIR={DATA_DIR} | Webhook={get_verified_webhook_url()})...")
 
     load_ip_blocklist_cached()
 
@@ -1095,7 +1202,7 @@ def main():
         ("CrossCatalogMatcher", [sys.executable, "-u", str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--interval", "1800"], CROSS_CATALOG_LOG_FILE),
         ("WebDistributorScout", [sys.executable, "-u", str(ROOT_DIR / "tools" / "web_distributor_scout.py")], SCOUT_LOG_FILE),
         ("AutonomousRecruiter", [sys.executable, "-u", str(ROOT_DIR / "tools" / "autonomous_recruiter.py")], RECRUITER_LOG_FILE),
-        ("DriveManufacturerSync", [sys.executable, "-u", str(ROOT_DIR / "tools" / "sync_drive_manufacturer_catalogs.py"), "--daemon"], DRIVE_SYNC_LOG_FILE),
+        ("UnifiedCatalogSync", [sys.executable, "-u", str(ROOT_DIR / "tools" / "sync_distributor_catalogs.py"), "--daemon"], DRIVE_SYNC_LOG_FILE),
         ("AntiRegateDaemon", [sys.executable, "-u", str(ROOT_DIR / "tools" / "anti_regating_pulse_daemon.py"), "--daemon"], ANTI_REGATE_LOG_FILE),
         ("SPAPIRestrictionsDaemon", [sys.executable, "-u", str(ROOT_DIR / "tools" / "sp_api_restrictions_daemon.py"), "--loop", "--max-brands", "100"], SP_API_RESTRICTIONS_LOG_FILE),
     ]
