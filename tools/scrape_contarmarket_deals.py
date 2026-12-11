@@ -95,7 +95,6 @@ def discover_product_urls() -> List[str]:
         except Exception as exc:
             print(f"[WARN] Sitemap fetch issue on {sm_url}: {exc}")
 
-    # Fallback: Shopify/storefront collections pagination if sitemaps returned fewer URLs
     if len(urls) < 50:
         for pg in range(1, 35):
             try:
@@ -158,7 +157,6 @@ def parse_product_html(url: str, html: str) -> Optional[Dict[str, Any]]:
         except Exception:
             continue
 
-    # Shopify product JSON fallback embedded in page source
     if not upc or price <= 0:
         for raw_code in re.findall(r'"(?:barcode|gtin|upc)"\s*:\s*"(\d{11,14})"', html, re.I):
             nc = normalize_upc(raw_code)
@@ -246,12 +244,14 @@ def fetch_keepa_by_upcs(upcs: List[str]) -> Dict[str, Dict[str, Any]]:
             current = stats.get("current") or []
             avg90 = stats.get("avg90") or []
 
-            bb_cents = (
-                current[18]
-                if len(current) > 18 and current[18] and current[18] > 0
-                else (current[1] if len(current) > 1 and current[1] and current[1] > 0 else 0)
+            bb_cents = next(
+                (current[idx] for idx in (18, 10, 1, 0) if len(current) > idx and current[idx] and current[idx] > 0),
+                0,
             )
-            avg90_cents = avg90[18] if len(avg90) > 18 and avg90[18] and avg90[18] > 0 else bb_cents
+            avg90_cents = next(
+                (avg90[idx] for idx in (18, 10, 1, 0) if len(avg90) > idx and avg90[idx] and avg90[idx] > 0),
+                bb_cents,
+            )
             bsr = current[3] if len(current) > 3 and current[3] and current[3] > 0 else 0
             fba = max(0, int(stats.get("offerCountFBA") or 0))
             fbm = max(0, int(stats.get("offerCountFBM") or 0))
@@ -322,6 +322,8 @@ def main() -> None:
 
     parsed_items: Dict[str, Dict[str, Any]] = {}
     for res in cache.values():
+        if not isinstance(res, dict):
+            continue
         upc = normalize_upc(res.get("upc"))
         price = float(res.get("price") or 0)
         if not upc or price <= 0:
