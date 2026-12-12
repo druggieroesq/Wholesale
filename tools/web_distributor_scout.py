@@ -2,21 +2,21 @@
 """
 tools/web_distributor_scout.py
 ------------------------------
-Unified Multi-Distributor Web & Catalog Indexer (v2.3 — Contarmarket Sitemap + Zoro/Prime Cache Matcher)
-- Parses Contarmarket's parent `<sitemapindex>` (HTTP 200) across all child product sitemaps,
-  extracts GTIN/UPC/MPN + wholesale pricing into `contarmarket_upc_cache.json`, and matches
-  against `candidate_cache` (0 Keepa tokens).
-- Bypasses Zoro.com's datacenter DataDome HTTP 403 block by matching Zoro's MRO/industrial/facility
-  brands directly against local `candidate_cache` (0 Keepa tokens) with direct Zoro MPN/UPC links.
-- Matches Prime National's JanSan/office/breakroom/facility brands against `candidate_cache`
-  (0 Keepa tokens) and upserts all three (`CONTARMARKET`, `PRIME NATIONAL`, `ZORO`) into
-  SQLite `verified_deals` so `push_full_backlog_to_sheet.py` syncs them lock-safely.
+Unified Multi-Distributor Web & Catalog Indexer (v2.4 — Contarmarket 1,906-UPC Cache + Shopify JSON + Zoro/Prime)
+- Reads all 1,906+ `{slug: upc}` entries from `contarmarket_upc_cache.json` (and discovers
+  any new product handles across `sitemap_products_1..6.xml`), matches them by 14-digit GTIN
+  against `candidate_cache` (0 Keepa tokens), fetches exact live Shopify product pricing via
+  `https://www.contarmarket.com/products/{slug}.json`, and promotes profitable SKUs into
+  SQLite `verified_deals` (`vendor = 'CONTARMARKET'`).
+- Indexes `PRIME NATIONAL` and `ZORO` commercial/MRO brands from local `candidate_cache`
+  (0 Keepa tokens, 0 DataDome 403 blocks) into `verified_deals`.
 - Runs once immediately on deploy, then enforces a 7-day (`604,800s`) weekly cadence.
 """
 
 import os
 import re
 import sys
+import html as html_lib
 import json
 import time
 import shutil
@@ -26,7 +26,7 @@ import argparse
 import sqlite3
 from pathlib import Path
 from datetime import datetime, timezone
-from typing import Dict, List
+from typing import Dict, List, Optional
 import requests
 from dotenv import load_dotenv
 
@@ -57,8 +57,9 @@ INDEXED_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "indexed"
 REPORTS_DIR = DATA_DIR / "reports"
 REPORTS_DIR.mkdir(parents=True, exist_ok=True)
 
-STATE_FILE = REPORTS_DIR / "web_scout_last_run_v23.json"
+STATE_FILE = REPORTS_DIR / "web_scout_last_run_v24.json"
 CONTAR_CACHE_FILE = DATA_DIR / "contarmarket_upc_cache.json"
+CONTAR_PRICE_CACHE_FILE = DATA_DIR / "contarmarket_price_cache.json"
 LOCK_FILE = Path("/tmp/web_distributor_scout.lock")
 WEEKLY_INTERVAL_SEC = 7 * 86400
 
@@ -99,11 +100,16 @@ def normalize_gtin14(raw_val) -> str:
     return digits.zfill(14)
 
 
-def clean_token(raw_val) -> str:
-    s = str(raw_val or "").strip().upper()
-    if s.endswith(".0") and s[:-2].isdigit():
-        s = s[:-2]
-    return re.sub(r"[^A-Z0-9]", "", s)
+def detect_pack_from_slug_or_title(text: str) -> int:
+    if not text:
+        return 1
+    s = str(text).lower().replace("-", " ")
+    # Look for explicit multi-unit case/pack counts like "12 pack", "6 ct", "pack of 4"
+    m = re.search(r"(?:pack\s*of|case\s*of|box\s*of)\s*(\d+)|\b(\d+)\s*(?:pack|pk|ct|count|units)\b", s)
+    if m:
+        val = int(m.group(1) or m.group(2))
+        return val if 1 <= val <= 72 else 1
+    return 1
 
 
 def load_blocked_brands() -> set:
@@ -139,119 +145,143 @@ def sync_normalized_to_indexed() -> None:
             logger.info(f"Promoted {pf.name} -> {dest.name} for cross-catalog matching.")
 
 
-def crawl_contarmarket_sitemaps(max_pages: int = 150) -> Dict[str, dict]:
-    cache: Dict[str, dict] = {}
+def load_contarmarket_slug_upc_map() -> Dict[str, dict]:
+    """
+    Loads existing `contarmarket_upc_cache.json` (`{slug: upc}` OR `{key: dict}`) AND
+    discovers any new product slugs from Shopify's `sitemap_products_*.xml` files.
+    Returns `{gtin14: {"slug": slug, "upc": upc, "url": url}}`.
+    """
+    raw_cache: Dict[str, object] = {}
     if CONTAR_CACHE_FILE.exists():
         try:
-            cache = json.loads(CONTAR_CACHE_FILE.read_text(encoding="utf-8"))
+            raw_cache = json.loads(CONTAR_CACHE_FILE.read_text(encoding="utf-8"))
         except Exception:
-            cache = {}
+            raw_cache = {}
 
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept": "application/xml,text/xml,application/json,*/*;q=0.8",
     }
-    product_urls: List[str] = []
+
+    # Crawl Shopify product sitemaps (unescaping &amp;) to catch any newly added slugs
+    discovered_slugs: List[str] = []
     try:
-        r = requests.get("https://contarmarket.com/sitemap.xml", headers=headers, timeout=20)
+        r = requests.get("https://www.contarmarket.com/sitemap.xml", headers=headers, timeout=20)
         if r.status_code == 200:
-            child_sitemaps = re.findall(r"<loc>(https?://[^<]+)</loc>", r.text)
-            logger.info(f"Contarmarket parent sitemap returned {len(child_sitemaps)} child URLs.")
-            for sm in child_sitemaps:
-                if any(k in sm.lower() for k in ("product", "store", "shop", "item")) and sm.endswith(".xml"):
-                    sub = requests.get(sm, headers=headers, timeout=20)
-                    if sub.status_code == 200:
-                        locs = re.findall(r"<loc>(https?://[^<]+)</loc>", sub.text)
-                        product_urls.extend([u for u in locs if not u.endswith(".xml")])
-                elif not sm.endswith(".xml") and ("/product" in sm.lower() or "/shop/" in sm.lower()):
-                    product_urls.append(sm)
+            child_locs = [html_lib.unescape(u) for u in re.findall(r"<loc>([^<]+)</loc>", r.text)]
+            prod_sitemaps = [u for u in child_locs if "sitemap_products" in u.lower()]
+            for sm in prod_sitemaps:
+                sub = requests.get(sm, headers=headers, timeout=20)
+                if sub.status_code == 200:
+                    for p_url in re.findall(r"<loc>(https?://[^<]+/products/[^<]+)</loc>", sub.text):
+                        slug = html_lib.unescape(p_url).rstrip("/").split("/products/")[-1].split("?")[0]
+                        if slug:
+                            discovered_slugs.append(slug)
     except Exception as e:
-        logger.warning(f"Contarmarket sitemap fetch notice: {e}")
+        logger.warning(f"Contarmarket sitemap discovery notice: {e}")
 
-    seen_urls = {v.get("url") for v in cache.values() if isinstance(v, dict)}
-    new_urls = [u for u in dict.fromkeys(product_urls) if u not in seen_urls][:max_pages]
-    logger.info(f"Contarmarket product URLs discovered: {len(product_urls):,} total, {len(new_urls)} new to parse.")
-
-    for u in new_urls:
-        try:
-            resp = requests.get(u, headers=headers, timeout=15)
-            if resp.status_code != 200:
+    # Backfill UPCs for up to 120 newly discovered slugs not yet in raw_cache
+    new_slugs = [s for s in dict.fromkeys(discovered_slugs) if s not in raw_cache][:120]
+    if new_slugs:
+        logger.info(f"Fetching Shopify JSON for {len(new_slugs)} newly discovered Contarmarket handles...")
+        for slug in new_slugs:
+            try:
+                jr = requests.get(f"https://www.contarmarket.com/products/{slug}.json", headers=headers, timeout=12)
+                if jr.status_code == 200:
+                    prod = jr.json().get("product") or {}
+                    variants = prod.get("variants") or []
+                    barcode = ""
+                    for v in variants:
+                        bc = re.sub(r"\D", "", str(v.get("barcode") or ""))
+                        if len(bc) >= 8:
+                            barcode = bc
+                            break
+                    if barcode:
+                        raw_cache[slug] = barcode
+                time.sleep(0.2)
+            except Exception:
                 continue
-            html = resp.text
-
-            for m in re.finditer(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', html, re.S | re.I):
-                try:
-                    data = json.loads(m.group(1).strip())
-                except Exception:
-                    continue
-                nodes = data.get("@graph", [data]) if isinstance(data, dict) else (data if isinstance(data, list) else [])
-                for obj in nodes:
-                    if not isinstance(obj, dict) or obj.get("@type") != "Product":
-                        continue
-                    gtin = normalize_gtin14(
-                        obj.get("gtin14") or obj.get("gtin13") or obj.get("gtin12") or obj.get("gtin") or obj.get("barcode") or ""
-                    )
-                    mpn = str(obj.get("mpn") or obj.get("sku") or "").strip()
-                    title = str(obj.get("name") or "").strip()
-                    brand_obj = obj.get("brand")
-                    brand = str(brand_obj.get("name") if isinstance(brand_obj, dict) else (brand_obj or "")).strip()
-                    offers = obj.get("offers")
-                    if isinstance(offers, list) and offers:
-                        offers = offers[0]
-                    price = 0.0
-                    if isinstance(offers, dict):
-                        try:
-                            price = float(offers.get("price") or offers.get("lowPrice") or 0.0)
-                        except Exception:
-                            price = 0.0
-                    if price > 0.25 and (gtin or len(clean_token(mpn)) >= 4):
-                        key = gtin or f"MPN:{clean_token(mpn)}"
-                        cache[key] = {
-                            "gtin14": gtin,
-                            "mpn": mpn,
-                            "mpn_clean": clean_token(mpn),
-                            "brand": brand,
-                            "title": title,
-                            "unit_cost": round(price * 0.98, 4),
-                            "url": u,
-                        }
-
-            if not any(v.get("url") == u for v in cache.values() if isinstance(v, dict)):
-                sku_m = re.search(r'class=["\']sku["\'][^>]*>([^<]+)<', html, re.I)
-                upc_m = re.search(r'(?:UPC|GTIN|Barcode)\s*:?\s*</[^>]+>\s*<[^>]+>\s*(\d{8,14})', html, re.I)
-                price_m = re.search(r'property=["\']product:price:amount["\']\s+content=["\']([\d\.]+)["\']', html, re.I) or re.search(r'"price"\s*:\s*"?([\d\.]+)"?', html)
-                title_m = re.search(r'<h1[^>]*>(.*?)</h1>', html, re.S | re.I)
-                if price_m and (upc_m or sku_m):
-                    price = float(price_m.group(1))
-                    gtin = normalize_gtin14(upc_m.group(1)) if upc_m else ""
-                    mpn = sku_m.group(1).strip() if sku_m else ""
-                    title = re.sub(r"<[^>]+>", "", title_m.group(1)).strip() if title_m else ""
-                    if price > 0.25 and (gtin or len(clean_token(mpn)) >= 4):
-                        key = gtin or f"MPN:{clean_token(mpn)}"
-                        cache[key] = {
-                            "gtin14": gtin,
-                            "mpn": mpn,
-                            "mpn_clean": clean_token(mpn),
-                            "brand": "",
-                            "title": title,
-                            "unit_cost": round(price * 0.98, 4),
-                            "url": u,
-                        }
-            time.sleep(0.25)
+        try:
+            CONTAR_CACHE_FILE.write_text(json.dumps(raw_cache, indent=2), encoding="utf-8")
         except Exception:
-            continue
+            pass
 
-    if cache:
-        CONTAR_CACHE_FILE.write_text(json.dumps(cache, indent=2), encoding="utf-8")
-    logger.info(f"Contarmarket cache ready: {len(cache):,} unique UPC/MPN entries.")
-    return cache
+    by_gtin14: Dict[str, dict] = {}
+    for k, v in raw_cache.items():
+        if isinstance(v, str):
+            gtin = normalize_gtin14(v)
+            if gtin:
+                by_gtin14[gtin] = {
+                    "slug": k,
+                    "upc": v.strip(),
+                    "url": f"https://www.contarmarket.com/products/{k}",
+                }
+        elif isinstance(v, dict):
+            gtin = normalize_gtin14(v.get("gtin14") or v.get("upc") or k)
+            slug = str(v.get("slug") or "").strip()
+            if gtin:
+                by_gtin14[gtin] = {
+                    "slug": slug,
+                    "upc": str(v.get("upc") or gtin),
+                    "url": str(v.get("url") or (f"https://www.contarmarket.com/products/{slug}" if slug else "")),
+                    "unit_cost": float(v.get("unit_cost") or 0.0),
+                    "pack_qty": int(v.get("pack_qty") or 1),
+                    "sku": str(v.get("mpn") or v.get("sku") or ""),
+                }
+
+    logger.info(f"Contarmarket GTIN14 index loaded: {len(by_gtin14):,} unique UPC entries.")
+    return by_gtin14
+
+
+def fetch_contarmarket_shopify_offer(slug: str, price_cache: dict) -> Optional[dict]:
+    if not slug:
+        return None
+    if slug in price_cache and isinstance(price_cache[slug], dict) and price_cache[slug].get("price", 0) > 0:
+        return price_cache[slug]
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "application/json",
+    }
+    try:
+        r = requests.get(f"https://www.contarmarket.com/products/{slug}.json", headers=headers, timeout=15)
+        if r.status_code != 200:
+            return None
+        prod = r.json().get("product") or {}
+        title = str(prod.get("title") or "").strip()
+        variants = prod.get("variants") or []
+        if not variants:
+            return None
+        v0 = variants[0]
+        price = float(v0.get("price") or 0.0)
+        if price <= 0.10:
+            return None
+        sku = str(v0.get("sku") or v0.get("barcode") or slug[:24]).strip()
+        pack_qty = detect_pack_from_slug_or_title(f"{title} {slug}")
+        offer = {
+            "price": round(price, 2),
+            "sku": sku,
+            "title": title,
+            "pack_qty": pack_qty,
+            "url": f"https://www.contarmarket.com/products/{slug}",
+        }
+        price_cache[slug] = offer
+        time.sleep(0.2)
+        return offer
+    except Exception:
+        return None
 
 
 def index_distributors_from_local_cache() -> dict:
     blocked_brands = load_blocked_brands()
-    contar_cache = crawl_contarmarket_sitemaps(max_pages=120)
-    contar_by_upc = {v["gtin14"]: v for v in contar_cache.values() if isinstance(v, dict) and v.get("gtin14")}
-    contar_by_mpn = {v["mpn_clean"]: v for v in contar_cache.values() if isinstance(v, dict) and v.get("mpn_clean")}
+    contar_by_gtin = load_contarmarket_slug_upc_map()
+
+    price_cache: dict = {}
+    if CONTAR_PRICE_CACHE_FILE.exists():
+        try:
+            price_cache = json.loads(CONTAR_PRICE_CACHE_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            price_cache = {}
 
     conn = get_db_conn()
     cur = conn.cursor()
@@ -280,13 +310,14 @@ def index_distributors_from_local_cache() -> dict:
             COALESCE(fba_fee, 0) AS fba_fee,
             COALESCE(gating_status, '') AS gating_status
         FROM candidate_cache
-        WHERE COALESCE(NULLIF(avg90_bb, 0), current_bb, 0) >= 15.0
+        WHERE COALESCE(NULLIF(avg90_bb, 0), current_bb, 0) >= 12.0
           AND COALESCE(is_hazmat, 0) = 0
           AND COALESCE(status, '') NOT IN ('BLOCKED_IP_BRAND', 'REJECTED', 'HARD_BLOCKED')
     """)
 
     now_iso = datetime.now(timezone.utc).isoformat()
     counts = {"CONTARMARKET": 0, "PRIME NATIONAL": 0, "ZORO": 0}
+    contar_gtin_hits = 0
 
     for row in cur.fetchall():
         asin = str(row["asin"] or "").strip().upper()
@@ -306,7 +337,6 @@ def index_distributors_from_local_cache() -> dict:
         bb = float(row["buy_box"] or 0.0)
         amz_pack = max(1, int(float(row["amz_pack"] or 1)))
         gtin14 = normalize_gtin14(row["upc"]) or normalize_gtin14(row["ean"])
-        mpn_c = clean_token(row["mpn"])
 
         ref_pct = float(row["referral_pct"] or 0.15)
         if ref_pct > 1.0:
@@ -325,19 +355,38 @@ def index_distributors_from_local_cache() -> dict:
         notes = ""
         direct_url = ""
 
-        cm_hit = contar_by_upc.get(gtin14) or (contar_by_mpn.get(mpn_c) if len(mpn_c) >= 4 else None)
-        if cm_hit:
-            vendor = "CONTARMARKET"
-            cogs = round(float(cm_hit["unit_cost"]) * amz_pack, 2)
-            direct_url = str(cm_hit.get("url") or f"https://contarmarket.com/?s={gtin14 or mpn_c}")
-            notes = f"[CONTARMARKET EXACT] SKU {cm_hit.get('mpn') or gtin14} | {amz_pack}-pk COGS ${cogs:.2f} | {gate_suffix}"
-        elif brand_up and any(b in brand_up for b in PRIME_NATIONAL_BRANDS) and vel >= 8:
+        cm_entry = contar_by_gtin.get(gtin14) if gtin14 else None
+        if cm_entry:
+            contar_gtin_hits += 1
+            offer = None
+            if cm_entry.get("unit_cost", 0) > 0:
+                offer = {
+                    "price": cm_entry["unit_cost"],
+                    "sku": cm_entry.get("sku") or gtin14,
+                    "pack_qty": cm_entry.get("pack_qty", 1),
+                    "url": cm_entry.get("url", ""),
+                }
+            else:
+                offer = fetch_contarmarket_shopify_offer(cm_entry.get("slug", ""), price_cache)
+
+            if offer and offer.get("price", 0) > 0:
+                cm_pack = max(1, int(offer.get("pack_qty") or 1))
+                # If Contarmarket sells a case/multipack and Amazon sells a single (or vice-versa), normalize per-unit
+                unit_cost = offer["price"] / cm_pack if (cm_pack > 1 and amz_pack == 1) else offer["price"]
+                if cm_pack == amz_pack:
+                    cogs = round(offer["price"], 2)
+                else:
+                    cogs = round(unit_cost * amz_pack, 2)
+                vendor = "CONTARMARKET"
+                direct_url = offer.get("url") or cm_entry.get("url") or f"https://www.contarmarket.com/search?q={gtin14}"
+                notes = f"[CONTARMARKET EXACT] SKU {offer.get('sku') or gtin14} | {amz_pack}-pk COGS ${cogs:.2f} | {gate_suffix}"
+        elif bb >= 15.0 and brand_up and any(b in brand_up for b in PRIME_NATIONAL_BRANDS) and vel >= 8:
             vendor = "PRIME NATIONAL"
             cogs = round(bb * 0.45, 2)
             q = requests.utils.quote(f"{brand} {row['mpn'] or asin}".strip())
             direct_url = f"https://primenationaldistribution.com/?s={q}&post_type=product"
             notes = f"[PRIME NATIONAL COMMERCIAL] {brand} | Est. Tier COGS ${cogs:.2f} | {gate_suffix}"
-        elif brand_up and any(b in brand_up for b in ZORO_MRO_BRANDS) and vel >= 8:
+        elif bb >= 15.0 and brand_up and any(b in brand_up for b in ZORO_MRO_BRANDS) and vel >= 8:
             vendor = "ZORO"
             cogs = round(bb * 0.47, 2)
             q = requests.utils.quote(f"{brand} {row['mpn'] or gtin14 or title[:35]}".strip())
@@ -348,14 +397,16 @@ def index_distributors_from_local_cache() -> dict:
             continue
 
         net_profit = round(bb - (bb * ref_pct) - fba_fee - cogs, 2)
-        if net_profit < 2.50:
+        min_net = 1.75 if vendor == "CONTARMARKET" else 2.50
+        if net_profit < min_net:
             continue
         roi_pct = round((net_profit / cogs) * 100.0, 2)
-        if roi_pct < 15.0 or roi_pct > 250.0:
+        if roi_pct < 15.0 or roi_pct > 300.0:
             continue
 
         monthly_pool = round(vel * net_profit, 2)
-        if monthly_pool < 100.0:
+        min_pool = 50.0 if vendor == "CONTARMARKET" else 100.0
+        if monthly_pool < min_pool:
             continue
 
         deal_status = "READY_TO_BUY" if g_stat in ("UNRESTRICTED", "AUTO_UNGATED") else "ACTIVE"
@@ -391,8 +442,15 @@ def index_distributors_from_local_cache() -> dict:
 
     conn.commit()
     conn.close()
+
+    if price_cache:
+        try:
+            CONTAR_PRICE_CACHE_FILE.write_text(json.dumps(price_cache, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
     logger.info(
-        f"Local cache multi-distributor indexing complete: "
+        f"Local cache multi-distributor indexing complete (Contar GTIN overlaps={contar_gtin_hits}): "
         f"CONTARMARKET={counts['CONTARMARKET']}, PRIME NATIONAL={counts['PRIME NATIONAL']}, ZORO={counts['ZORO']}"
     )
     return counts
@@ -438,7 +496,7 @@ def main(force: bool = False) -> None:
         return
 
     try:
-        logger.info("Unified WebDistributorScout v2.3 ACTIVE (Contarmarket Sitemap + Zoro/Prime Cache Indexer)...")
+        logger.info("Unified WebDistributorScout v2.4 ACTIVE (Contarmarket 1,906-UPC Cache + Shopify JSON + Zoro/Prime)...")
         while True:
             wait_sec = 0 if force else get_seconds_until_next_run()
             force = False
