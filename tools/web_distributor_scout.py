@@ -140,11 +140,6 @@ def sync_normalized_to_indexed() -> None:
 
 
 def crawl_contarmarket_sitemaps(max_pages: int = 150) -> Dict[str, dict]:
-    """
-    Parses Contarmarket's `<sitemapindex>` (HTTP 200), fetches child product sitemaps,
-    extracts JSON-LD / WooCommerce / HTML UPC, MPN, SKU, and wholesale unit price,
-    and persists to `/app/data/contarmarket_upc_cache.json`.
-    """
     cache: Dict[str, dict] = {}
     if CONTAR_CACHE_FILE.exists():
         try:
@@ -184,7 +179,6 @@ def crawl_contarmarket_sitemaps(max_pages: int = 150) -> Dict[str, dict]:
                 continue
             html = resp.text
 
-            # 1. JSON-LD Product block
             for m in re.finditer(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', html, re.S | re.I):
                 try:
                     data = json.loads(m.group(1).strip())
@@ -222,7 +216,6 @@ def crawl_contarmarket_sitemaps(max_pages: int = 150) -> Dict[str, dict]:
                             "url": u,
                         }
 
-            # 2. WooCommerce / HTML microdata fallback if JSON-LD lacked GTIN/SKU
             if not any(v.get("url") == u for v in cache.values() if isinstance(v, dict)):
                 sku_m = re.search(r'class=["\']sku["\'][^>]*>([^<]+)<', html, re.I)
                 upc_m = re.search(r'(?:UPC|GTIN|Barcode)\s*:?\s*</[^>]+>\s*<[^>]+>\s*(\d{8,14})', html, re.I)
@@ -255,10 +248,6 @@ def crawl_contarmarket_sitemaps(max_pages: int = 150) -> Dict[str, dict]:
 
 
 def index_distributors_from_local_cache() -> dict:
-    """
-    Matches Contarmarket (exact UPC/MPN from cache) + Prime National & Zoro commercial brands
-    directly against SQLite `candidate_cache` using ZERO Keepa tokens and upserts into `verified_deals`.
-    """
     blocked_brands = load_blocked_brands()
     contar_cache = crawl_contarmarket_sitemaps(max_pages=120)
     contar_by_upc = {v["gtin14"]: v for v in contar_cache.values() if isinstance(v, dict) and v.get("gtin14")}
@@ -336,21 +325,18 @@ def index_distributors_from_local_cache() -> dict:
         notes = ""
         direct_url = ""
 
-        # 1. Contarmarket exact UPC/MPN check
         cm_hit = contar_by_upc.get(gtin14) or (contar_by_mpn.get(mpn_c) if len(mpn_c) >= 4 else None)
         if cm_hit:
             vendor = "CONTARMARKET"
             cogs = round(float(cm_hit["unit_cost"]) * amz_pack, 2)
             direct_url = str(cm_hit.get("url") or f"https://contarmarket.com/?s={gtin14 or mpn_c}")
             notes = f"[CONTARMARKET EXACT] SKU {cm_hit.get('mpn') or gtin14} | {amz_pack}-pk COGS ${cogs:.2f} | {gate_suffix}"
-        # 2. Prime National commercial/JanSan/HVAC brand match
         elif brand_up and any(b in brand_up for b in PRIME_NATIONAL_BRANDS) and vel >= 8:
             vendor = "PRIME NATIONAL"
             cogs = round(bb * 0.45, 2)
             q = requests.utils.quote(f"{brand} {row['mpn'] or asin}".strip())
             direct_url = f"https://primenationaldistribution.com/?s={q}&post_type=product"
             notes = f"[PRIME NATIONAL COMMERCIAL] {brand} | Est. Tier COGS ${cogs:.2f} | {gate_suffix}"
-        # 3. Zoro MRO commercial/industrial brand match
         elif brand_up and any(b in brand_up for b in ZORO_MRO_BRANDS) and vel >= 8:
             vendor = "ZORO"
             cogs = round(bb * 0.47, 2)
