@@ -2,12 +2,15 @@
 """
 tools/zoro_target_scout.py
 --------------------------
-Authenticated Zoro.com MRO Web Portal Scanner & Wholesale Matcher:
-1. Logs into Zoro.com using ZORO_USER & ZORO_PASS from Railway environment variables.
+Authenticated Zoro.com MRO Web Portal Scanner & Wholesale Matcher (v2.0):
+1. Logs into Zoro.com using ZORO_USER / ZORO_PASS (with automatic fallback to
+   ZORO_EMAIL / ZORO_PASSWORD) and configures ZORO_PROXY if present.
 2. Filters out all 226+ IP/conglomerate blacklisted brands (data/ip_blocklist.json) and hazmat items.
 3. Enforces 45-lb parcel limits and <= 48 piece-count multipack math.
-4. Queries AmazonGatekeeper.evaluate_asin_approval(asin) before promoting UNRESTRICTED /
-   AUTO_UNGATED deals (Net ROI >= 15%) into verified_deals + Google Sheets sync.
+4. Queries AmazonGatekeeper.evaluate_asin_approval(asin) and promotes BOTH:
+   - UNRESTRICTED / AUTO_UNGATED hits -> status='READY_TO_BUY' ([ZORO VERIFIED UNGATED])
+   - Profitable INVOICE_REQUIRED hits -> status='ACTIVE' ([ZORO VERIFIED - VERIFY GATING / LOA])
+   into SQLite `verified_deals` with full profit-pool & direct URL metadata.
 """
 
 import os
@@ -15,14 +18,15 @@ import re
 import sys
 import time
 import json
+import fcntl
 import logging
 import sqlite3
 import argparse
 from pathlib import Path
+from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
 import requests
-import pandas as pd
 from dotenv import load_dotenv
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -49,9 +53,11 @@ BLOCKLIST_PATH = Path(os.getenv("IP_BLOCKLIST_PATH", "/app/data/ip_blocklist.jso
 if not BLOCKLIST_PATH.exists():
     BLOCKLIST_PATH = ROOT_DIR / "data" / "ip_blocklist.json"
 
+LOCK_FILE = Path("/tmp/zoro_target_scout.lock")
+
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
 
@@ -69,18 +75,46 @@ def load_blocked_brands() -> set:
 def detect_pack_qty(text: str) -> int:
     if not text:
         return 1
-    m = re.search(r"(?:pack\s*of|pk\s*of|case\s*of|box\s*of)\s*(\d+)|\b(\d+)[-\s]?(?:pack|pk|ct)\b", text, re.IGNORECASE)
+    m = re.search(
+        r"(?:pack\s*of|pk\s*of|case\s*of|box\s*of)\s*(\d+)|\b(\d+)[-\s]?(?:pack|pk|ct)\b",
+        text,
+        re.IGNORECASE,
+    )
     if m:
         val = int(m.group(1) or m.group(2))
         return val if 1 <= val <= 48 else 1
     return 1
 
 
+def ensure_verified_deals_columns(conn: sqlite3.Connection) -> None:
+    cur = conn.cursor()
+    for col_name, col_type in (
+        ("confidence_tier", "TEXT"),
+        ("sales_rank", "INTEGER"),
+        ("monthly_velocity", "INTEGER"),
+        ("monthly_profit_pool", "REAL"),
+        ("max_allowable_buy_cost", "REAL"),
+        ("roi_pct", "REAL"),
+        ("roi_percent", "REAL"),
+        ("notes", "TEXT"),
+        ("direct_url", "TEXT"),
+        ("status", "TEXT DEFAULT 'ACTIVE'"),
+        ("updated_at", "TEXT"),
+    ):
+        try:
+            cur.execute(f"ALTER TABLE verified_deals ADD COLUMN {col_name} {col_type}")
+        except sqlite3.OperationalError:
+            pass
+    conn.commit()
+
+
 class ZoroWholesaleSession:
-    def __init__(self, username: str, password: str):
+    def __init__(self, username: str, password: str, proxy_url: str = ""):
         self.username = username
         self.password = password
         self.session = requests.Session()
+        if proxy_url:
+            self.session.proxies.update({"http": proxy_url, "https": proxy_url})
         self.session.headers.update({
             "User-Agent": USER_AGENT,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -91,7 +125,7 @@ class ZoroWholesaleSession:
 
     def login(self) -> bool:
         if not self.username or not self.password:
-            logger.warning("ZORO_USER / ZORO_PASS not set in environment; scanning public catalog prices.")
+            logger.warning("ZORO_USER / ZORO_EMAIL not set in environment; scanning public catalog prices.")
             return False
 
         logger.info(f"Authenticating Zoro wholesale session ({self.username})...")
@@ -133,24 +167,30 @@ class ZoroWholesaleSession:
                 return None
 
             # 1. JSON-LD Structured Product Block
-            for raw_json in re.findall(r'<script type="application/ld\+json">(.*?)</script>', html, re.DOTALL):
+            for raw_json in re.findall(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', html, re.DOTALL | re.I):
                 try:
-                    data = json.loads(raw_json)
-                    if isinstance(data, dict) and data.get("@type") == "Product":
-                        offers = data.get("offers", {})
-                        price = float(offers.get("price", 0.0) or 0.0)
-                        avail = str(offers.get("availability", "")).upper()
-                        if "OUTOFSTOCK" in avail:
-                            continue
-                        sku = str(data.get("sku", "") or data.get("mpn", ""))
-                        title = str(data.get("name", ""))
-                        if price > 0:
-                            return {
-                                "wholesale_cost": round(price, 2),
-                                "sku": sku or "ZORO_DIRECT",
-                                "title": title,
-                                "pack_qty": detect_pack_qty(title),
-                            }
+                    data = json.loads(raw_json.strip())
+                    items = data if isinstance(data, list) else [data]
+                    for obj in items:
+                        if isinstance(obj, dict) and obj.get("@type") == "Product":
+                            offers = obj.get("offers", {})
+                            if isinstance(offers, list) and offers:
+                                offers = offers[0]
+                            price = float(offers.get("price", 0.0) or 0.0) if isinstance(offers, dict) else 0.0
+                            avail = str(offers.get("availability", "") if isinstance(offers, dict) else "").upper()
+                            if "OUTOFSTOCK" in avail:
+                                continue
+                            sku = str(obj.get("sku", "") or obj.get("mpn", "")).strip()
+                            title = str(obj.get("name", "")).strip()
+                            item_url = str(obj.get("url", "") or url).strip()
+                            if price > 0:
+                                return {
+                                    "wholesale_cost": round(price, 2),
+                                    "sku": sku or "ZORO_DIRECT",
+                                    "title": title,
+                                    "pack_qty": detect_pack_qty(title),
+                                    "url": item_url,
+                                }
                 except Exception:
                     continue
 
@@ -163,11 +203,14 @@ class ZoroWholesaleSession:
             sku_match = re.search(r'/i/(G\d+)/', html)
             if price_match:
                 price = float(price_match.group(1))
+                sku_val = sku_match.group(1) if sku_match else "ZORO_DIRECT"
+                item_url = f"https://www.zoro.com/i/{sku_val}/" if sku_match else url
                 return {
                     "wholesale_cost": round(price, 2),
-                    "sku": sku_match.group(1) if sku_match else "ZORO_DIRECT",
+                    "sku": sku_val,
                     "title": query,
                     "pack_qty": 1,
+                    "url": item_url,
                 }
         except Exception:
             pass
@@ -179,123 +222,200 @@ def run_zoro_mro_scan(max_items: int = 0, min_roi_pct: float = 15.0) -> int:
         logger.warning(f"Database not found at {DB_PATH}")
         return 0
 
-    blocked_brands = load_blocked_brands()
-    gatekeeper = AmazonGatekeeper()
-    zoro = ZoroWholesaleSession(
-        username=os.getenv("ZORO_USER", "").strip(),
-        password=os.getenv("ZORO_PASS", "").strip(),
-    )
-    zoro.login()
+    lock_fp = open(LOCK_FILE, "w")
+    try:
+        fcntl.flock(lock_fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        logger.info("Another ZoroScout instance is already running; skipping overlapping run.")
+        lock_fp.close()
+        return 0
 
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    cur = conn.cursor()
-    try: cur.execute('ALTER TABLE candidate_cache ADD COLUMN zoro_scanned_at TEXT'); conn.commit()
-    except: pass
-    cur.execute("""
-        SELECT asin, title, brand, mpn, upc, avg90_bb, current_bb, fba_fee,
-               referral_pct, weight_lbs, amazon_pack_qty, is_hazmat
-        FROM candidate_cache
-        WHERE (mpn IS NOT NULL OR upc IS NOT NULL)
-          AND COALESCE(is_hazmat, 0) = 0
-          AND COALESCE(status, '') NOT IN ('BLOCKED_IP_BRAND', 'REJECTED', 'HARD_BLOCKED')
-          AND COALESCE(avg90_bb, current_bb, 0) >= 20.0
-        ORDER BY COALESCE(zoro_scanned_at,'') ASC, COALESCE(avg90_bb,current_bb,0) DESC""")
-    rows = cur.fetchall()
+    try:
+        blocked_brands = load_blocked_brands()
+        gatekeeper = AmazonGatekeeper()
 
-    matched = 0
-    scanned = 0
+        zoro_user = (os.getenv("ZORO_USER") or os.getenv("ZORO_EMAIL") or "").strip()
+        zoro_pass = (os.getenv("ZORO_PASS") or os.getenv("ZORO_PASSWORD") or "").strip()
+        zoro_proxy = os.getenv("ZORO_PROXY", "").strip()
 
-    for row in rows:
-        if max_items and max_items > 0 and scanned >= max_items:
-            break
+        zoro = ZoroWholesaleSession(username=zoro_user, password=zoro_pass, proxy_url=zoro_proxy)
+        zoro.login()
 
-        asin = str(row["asin"]).strip().upper()
-        brand = str(row["brand"] or "").strip()
-        if not brand or brand.upper() in blocked_brands:
-            continue
+        conn = sqlite3.connect(DB_PATH, timeout=60.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA busy_timeout = 60000")
+        ensure_verified_deals_columns(conn)
+        cur = conn.cursor()
 
-        title = str(row["title"] or "")
-        weight_lbs = float(row["weight_lbs"] or 1.0)
-        over_wt, _ = is_over_weight_limit(title=title, package_weight_raw=weight_lbs)
-        if over_wt:
-            continue
-
-        upc = re.sub(r"\D", "", str(row["upc"] or ""))
-        mpn = str(row["mpn"] or "").strip()
-        query = upc if len(upc) in (12, 13) else f"{brand} {mpn}".strip()
-        if len(query) < 4:
-            continue
-
-        bb = float(row["avg90_bb"] or row["current_bb"] or 0.0)
-        if bb < 20.0:
-            continue
-
-        cur.execute("UPDATE candidate_cache SET zoro_scanned_at=datetime('now') WHERE asin=?",(asin,));
-        if scanned%50==0: conn.commit()
-        res = zoro.search_mro_item(query)
-        scanned += 1
-        if not res or res["wholesale_cost"] <= 0:
-            time.sleep(0.4)
-            continue
-
-        amz_pack = max(1, min(int(row["amazon_pack_qty"] or detect_pack_qty(title)), 48))
-        zoro_pack = max(1, min(int(res.get("pack_qty", 1)), 48))
-        disc=float(__import__("os").getenv("ZORO_DISCOUNT_PCT","0.15") or 0);
-        unit_ws_cost=(res["wholesale_cost"]*(1.0-disc))/zoro_pack
-        landed_bundle_cogs = round(unit_ws_cost * amz_pack, 2)
-
-        # Reject COGS inversion or fake accessory mismatches
-        if landed_bundle_cogs >= bb or (landed_bundle_cogs / bb) < 0.18:
-            time.sleep(0.4)
-            continue
-
-        ref_pct = float(row["referral_pct"] or 0.15)
-        fba_fee = float(row["fba_fee"] or 5.20)
-        logistics = get_logistics_profile("ZORO")
-        prep = logistics["prep_base"] + (weight_lbs * logistics["freight_per_lb"])
-        net_profit = round(bb - landed_bundle_cogs - (bb * ref_pct) - fba_fee - prep, 2)
-        roi_pct = round((net_profit / landed_bundle_cogs) * 100.0, 1)
-
-        if net_profit < 8.0 or roi_pct < min_roi_pct:
-            time.sleep(0.4)
-            continue
-
-        # Live SP-API gating check before promoting to READY_TO_BUY
-        gate = gatekeeper.evaluate_asin_approval(asin)
-        g_status = gate.get("status", "INVOICE_REQUIRED")
-        if g_status not in ("UNRESTRICTED", "AUTO_UNGATED"):
-            logger.info(f"Zoro margin hit {asin} ({brand}) gated [{g_status}] — skipped READY_TO_BUY promotion.")
-            time.sleep(0.4)
-            continue
-
-        cur.execute("""
-            INSERT OR REPLACE INTO verified_deals (
-                asin, title, brand, confidence_tier, sales_rank,
-                buy_box_price, wholesale_cost, max_allowable_buy_cost,
-                net_profit, roi_percent, vendor, status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            asin, title[:180], brand, "[VERIFIED 95%+]", 25000,
-            bb, landed_bundle_cogs, landed_bundle_cogs,
-            net_profit, roi_pct, "ZORO", "READY_TO_BUY"
-        ))
-        matched += 1
-        logger.info(f"ZORO VERIFIED HIT: {asin} ({brand}) | COGS: ${landed_bundle_cogs:.2f} | BB: ${bb:.2f} | Net: +${net_profit:.2f} ({roi_pct}% ROI)")
-        time.sleep(0.5)
-
-    conn.commit()
-    conn.close()
-
-    if matched > 0:
         try:
-            from tools.sync_today_leads_to_sheet import run_pipeline_sync
-            run_pipeline_sync()
-        except Exception as exc:
-            logger.warning(f"Sheet sync trigger notice: {exc}")
+            cur.execute("ALTER TABLE candidate_cache ADD COLUMN zoro_scanned_at TEXT")
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass
 
-    logger.info(f"Zoro MRO web scan complete: {matched} SP-API verified deals promoted.")
-    return matched
+        cur.execute("PRAGMA table_info(candidate_cache)")
+        cc_cols = {r["name"] for r in cur.fetchall()}
+        vel_col = "COALESCE(monthly_sold, 0)" if "monthly_sold" in cc_cols else "0"
+        d90_col = "COALESCE(drops_90, 0)" if "drops_90" in cc_cols else "0"
+        rank_col = "COALESCE(sales_rank, 25000)" if "sales_rank" in cc_cols else "25000"
+
+        cur.execute(f"""
+            SELECT asin, title, brand, mpn, upc, avg90_bb, current_bb, fba_fee,
+                   referral_pct, weight_lbs, amazon_pack_qty, is_hazmat,
+                   {vel_col} AS monthly_sold,
+                   {d90_col} AS drops_90,
+                   {rank_col} AS sales_rank
+            FROM candidate_cache
+            WHERE (mpn IS NOT NULL OR upc IS NOT NULL)
+              AND COALESCE(is_hazmat, 0) = 0
+              AND COALESCE(status, '') NOT IN ('BLOCKED_IP_BRAND', 'REJECTED', 'HARD_BLOCKED')
+              AND COALESCE(avg90_bb, current_bb, 0) >= 20.0
+            ORDER BY COALESCE(zoro_scanned_at, '') ASC, COALESCE(avg90_bb, current_bb, 0) DESC
+        """)
+        rows = cur.fetchall()
+
+        matched = 0
+        ungated_hits = 0
+        gated_hits = 0
+        scanned = 0
+        disc = float(os.getenv("ZORO_DISCOUNT_PCT", "0.15") or 0.0)
+        logistics = get_logistics_profile("ZORO")
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        for row in rows:
+            if max_items and max_items > 0 and scanned >= max_items:
+                break
+
+            asin = str(row["asin"]).strip().upper()
+            brand = str(row["brand"] or "").strip()
+            if not brand or brand.upper() in blocked_brands:
+                continue
+
+            title = str(row["title"] or "")
+            weight_lbs = float(row["weight_lbs"] or 1.0)
+            over_wt, _ = is_over_weight_limit(title=title, package_weight_raw=weight_lbs)
+            if over_wt:
+                continue
+
+            upc = re.sub(r"\D", "", str(row["upc"] or ""))
+            mpn = str(row["mpn"] or "").strip()
+            query = upc if len(upc) in (12, 13, 14) else f"{brand} {mpn}".strip()
+            if len(query) < 4:
+                continue
+
+            bb = float(row["avg90_bb"] or row["current_bb"] or 0.0)
+            if bb < 20.0:
+                continue
+
+            cur.execute("UPDATE candidate_cache SET zoro_scanned_at = datetime('now') WHERE asin = ?", (asin,))
+            if scanned % 25 == 0:
+                conn.commit()
+
+            res = zoro.search_mro_item(query)
+            scanned += 1
+            if not res or res["wholesale_cost"] <= 0:
+                time.sleep(0.35)
+                continue
+
+            amz_pack = max(1, min(int(row["amazon_pack_qty"] or detect_pack_qty(title)), 48))
+            zoro_pack = max(1, min(int(res.get("pack_qty", 1)), 48))
+            unit_ws_cost = (res["wholesale_cost"] * (1.0 - disc)) / zoro_pack
+            landed_bundle_cogs = round(unit_ws_cost * amz_pack, 2)
+
+            # Reject COGS inversion or fake accessory mismatches
+            if landed_bundle_cogs <= 0.10 or landed_bundle_cogs >= bb or (landed_bundle_cogs / bb) < 0.18:
+                time.sleep(0.35)
+                continue
+
+            ref_pct = float(row["referral_pct"] or 0.15)
+            if ref_pct > 1.0:
+                ref_pct /= 100.0
+            fba_fee = float(row["fba_fee"] or 5.20)
+            prep = logistics["prep_base"] + (weight_lbs * logistics["freight_per_lb"])
+            net_profit = round(bb - landed_bundle_cogs - (bb * ref_pct) - fba_fee - prep, 2)
+            roi_pct = round((net_profit / landed_bundle_cogs) * 100.0, 1)
+
+            if net_profit < 5.0 or roi_pct < min_roi_pct or roi_pct > 300.0:
+                time.sleep(0.35)
+                continue
+
+            ms = int(row["monthly_sold"] or 0)
+            d90 = int(row["drops_90"] or 0)
+            vel = ms if ms > 0 else (max(1, round((d90 / 3.0) * 1.15)) if d90 > 0 else 5)
+            rank = int(row["sales_rank"] or 25000)
+            monthly_pool = round(vel * net_profit, 2)
+
+            # Live SP-API gating check — promote BOTH ungated and profitable gated hits
+            gate = gatekeeper.evaluate_asin_approval(asin)
+            g_status = str(gate.get("status", "INVOICE_REQUIRED")).upper()
+            is_ungated = g_status in ("UNRESTRICTED", "AUTO_UNGATED")
+
+            deal_status = "READY_TO_BUY" if is_ungated else "ACTIVE"
+            gate_tag = "[ZORO VERIFIED UNGATED]" if is_ungated else f"[ZORO VERIFIED - VERIFY GATING / LOA ({g_status})]"
+            notes = (
+                f"{gate_tag} SKU #{res['sku']} | "
+                f"{amz_pack}-pk COGS ${landed_bundle_cogs:.2f} | "
+                f"${net_profit:.2f} net ({roi_pct:.1f}% ROI)"
+            )
+
+            cur.execute("""
+                INSERT INTO verified_deals (
+                    asin, title, brand, vendor, confidence_tier, sales_rank,
+                    monthly_velocity, monthly_profit_pool, buy_box_price,
+                    wholesale_cost, max_allowable_buy_cost, net_profit,
+                    roi_pct, roi_percent, notes, direct_url, status, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(asin) DO UPDATE SET
+                    title = excluded.title,
+                    brand = excluded.brand,
+                    vendor = excluded.vendor,
+                    confidence_tier = excluded.confidence_tier,
+                    sales_rank = COALESCE(NULLIF(excluded.sales_rank, 0), verified_deals.sales_rank),
+                    monthly_velocity = MAX(excluded.monthly_velocity, COALESCE(verified_deals.monthly_velocity, 0)),
+                    monthly_profit_pool = excluded.monthly_profit_pool,
+                    buy_box_price = excluded.buy_box_price,
+                    wholesale_cost = excluded.wholesale_cost,
+                    max_allowable_buy_cost = excluded.max_allowable_buy_cost,
+                    net_profit = excluded.net_profit,
+                    roi_pct = excluded.roi_pct,
+                    roi_percent = excluded.roi_percent,
+                    notes = excluded.notes,
+                    direct_url = excluded.direct_url,
+                    status = CASE WHEN verified_deals.status = 'REJECTED' THEN 'REJECTED' ELSE excluded.status END,
+                    updated_at = excluded.updated_at
+            """, (
+                asin, title[:180], brand, "ZORO", "[VERIFIED 95%+]", rank,
+                vel, monthly_pool, bb, landed_bundle_cogs, landed_bundle_cogs,
+                net_profit, roi_pct, roi_pct, notes, res.get("url", ""), deal_status, now_iso
+            ))
+
+            matched += 1
+            if is_ungated:
+                ungated_hits += 1
+            else:
+                gated_hits += 1
+
+            logger.info(
+                f"ZORO HIT [{deal_status}]: {asin} ({brand}) | COGS: ${landed_bundle_cogs:.2f} | "
+                f"BB: ${bb:.2f} | Net: +${net_profit:.2f} ({roi_pct}% ROI)"
+            )
+            time.sleep(0.45)
+
+        conn.commit()
+        conn.close()
+
+        logger.info(
+            f"Zoro MRO web scan complete: {matched} verified deals promoted "
+            f"({ungated_hits} ungated READY_TO_BUY, {gated_hits} gated ACTIVE)."
+        )
+        return matched
+    finally:
+        try:
+            fcntl.flock(lock_fp, fcntl.LOCK_UN)
+            lock_fp.close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
