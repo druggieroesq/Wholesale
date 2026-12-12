@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """
-Wholesale Lead Pipeline Streamer (v20.58 — Lock-Coordinated Streaming + Priority New Distributors)
--------------------------------------------------------------------------------------------------
+Wholesale Lead Pipeline Streamer (v20.59 — Fast Priority Sync + Bounded Modeled Queue)
+-------------------------------------------------------------------------------------
 - Coordinates via `/tmp/sheet_webhook.lock` so `push_full_backlog_to_sheet.py` and
   `sp_api_restrictions_daemon.py` never collide on Google Apps Script's `ScriptLock`.
-- Prioritizes newly indexed distributors (`ZORO`, `PRIME NATIONAL`, `CONTARMARKET`) and all
-  `CATALOG_EXACT` rows in Batch 1 so they appear immediately in Google Sheets.
-- Streams 100% of active rows from `verified_deals` (`CATALOG_EXACT`) PLUS qualifying high-ROI
-  targets from `candidate_cache` (`MODELED_ESTIMATE`).
-- Excludes all ASINs in SQLite `rejected_asins` or `verified_deals.status IN ('REJECTED', 'BLOCKED_IP_BRAND')`.
+- Prioritizes `ZORO`, `PRIME NATIONAL`, `CONTARMARKET`, and all `CATALOG_EXACT` rows
+  in Batch 1 so every exact distributor SKU lands in Google Sheets within seconds.
+- Caps `MODELED_ESTIMATE` rows at `max_modeled` (default 2,500) so sync cycles finish
+  in <60 seconds instead of stalling Apps Script with 100+ modeled batches.
 """
 
 import os
@@ -39,7 +38,7 @@ else:
 DB_PATH = os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db"))
 WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
 
-BLOCKED_ASINS = {"B0FHHLY2D7", "B0GFTK78F2"}
+BLOCKED_ASINS = {"B0FHHLY2D7", "B0GFTK78F2", "B00000TEST"}
 BLOCKED_TITLE_TERMS = ("ceiling fan", "chandelier", "pendant light", "floor lamp", "table lamp", "area rug")
 PRIORITY_NEW_VENDORS = {"ZORO", "PRIME NATIONAL", "CONTARMARKET"}
 
@@ -58,25 +57,30 @@ def is_verified_vendor(vendor: str) -> bool:
     return True
 
 
-def post_with_retry(payload: dict, timeout: int = 120, retries: int = 3) -> dict:
+def post_with_retry(payload: dict, timeout: int = 180, retries: int = 3) -> dict:
     for attempt in range(1, retries + 1):
         try:
             r = requests.post(WEBHOOK_URL, json=payload, timeout=timeout)
             if r.status_code == 200:
                 try:
-                    return r.json()
+                    res = r.json()
                 except Exception:
                     return {"status": "ok", "http": 200}
+                if res.get("status") == "locked":
+                    print(f"    [Attempt {attempt}/{retries}] Apps Script locked; retrying...")
+                    time.sleep(5.0 * attempt)
+                    continue
+                return res
             print(f"    [Attempt {attempt}/{retries}] HTTP {r.status_code}")
         except Exception as e:
             print(f"    [Attempt {attempt}/{retries}] Timeout/error: {e}")
-        time.sleep(4.0 * attempt)
+        time.sleep(5.0 * attempt)
     return {"status": "failed"}
 
 
-def run_pipeline_sync(batch_size: int = 500, max_leads: int = 50000):
+def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 2500):
     print("=" * 72)
-    print("STARTING REAL-KEEPA PIPELINE SYNC (v20.58 — LOCK-SAFE + PRIORITY DISTRIBUTORS)")
+    print("STARTING REAL-KEEPA PIPELINE SYNC (v20.59 — FAST PRIORITY SYNC)")
     print("=" * 72)
 
     if not os.path.exists(DB_PATH):
@@ -116,7 +120,8 @@ def run_pipeline_sync(batch_size: int = 500, max_leads: int = 50000):
         cur.execute("PRAGMA table_info(candidate_cache)")
         cc_cols = {r["name"] for r in cur.fetchall()}
 
-        qualifying = []
+        exact_leads = []
+        modeled_leads = []
         seen = set()
 
         # PASS 1: 100% of active rows in verified_deals
@@ -221,7 +226,7 @@ def run_pipeline_sync(batch_size: int = 500, max_leads: int = 50000):
                 cost_source = "CATALOG_EXACT" if verified else "MODELED_ESTIMATE"
                 clean_vendor = vendor.upper() if verified else "Unmapped (Needs Catalog Match)"
                 seen.add(asin)
-                qualifying.append({
+                item = {
                     "asin": asin,
                     "title": title,
                     "brand": brand,
@@ -242,10 +247,14 @@ def run_pipeline_sync(batch_size: int = 500, max_leads: int = 50000):
                     "status": status_up,
                     "is_ungated": "YES" if str(r["gating_status"]).upper() in ("UNGATED", "APPROVED", "YES", "UNRESTRICTED", "AUTO_UNGATED") else "NO",
                     "is_hazmat": "YES" if r["is_hazmat"] else "NO"
-                })
+                }
+                if verified:
+                    exact_leads.append(item)
+                else:
+                    modeled_leads.append(item)
 
-        # PASS 2: Qualifying high-profit unmapped targets from candidate_cache
-        if cc_cols:
+        # PASS 2: Top high-profit unmapped targets from candidate_cache (capped at max_modeled)
+        if cc_cols and max_modeled > 0:
             cur.execute("""
                 SELECT
                     c.asin, c.title, c.brand,
@@ -265,7 +274,9 @@ def run_pipeline_sync(batch_size: int = 500, max_leads: int = 50000):
                     COALESCE(c.fba_fee, 0) AS fba_fee
                 FROM candidate_cache c
                 WHERE (c.monthly_sold > 0 OR c.drops_90 > 0)
-                  AND COALESCE(NULLIF(c.avg90_bb, 0), c.current_bb, 0) >= 12.0
+                  AND COALESCE(NULLIF(c.avg90_bb, 0), c.current_bb, 0) >= 15.0
+                ORDER BY COALESCE(c.monthly_sold, 0) * COALESCE(NULLIF(c.avg90_bb, 0), c.current_bb, 0) DESC
+                LIMIT 8000
             """)
 
             for r in cur.fetchall():
@@ -321,13 +332,13 @@ def run_pipeline_sync(batch_size: int = 500, max_leads: int = 50000):
                 our_share = round(real_vel / (comp_fba + 1), 1)
                 our_monthly_profit = round(our_share * net_profit, 2)
 
-                if cost_source == "MODELED_ESTIMATE" and (our_share < 10.0 or our_monthly_profit < 500.0):
+                if cost_source == "MODELED_ESTIMATE" and (our_share < 12.0 or our_monthly_profit < 600.0):
                     continue
                 if cost_source == "CATALOG_EXACT" and our_share < 5.0:
                     continue
 
                 seen.add(asin)
-                qualifying.append({
+                item = {
                     "asin": asin,
                     "title": title,
                     "brand": brand,
@@ -348,26 +359,27 @@ def run_pipeline_sync(batch_size: int = 500, max_leads: int = 50000):
                     "status": "ACTIVE",
                     "is_ungated": "YES" if str(r["gating_status"]).upper() in ("UNGATED", "APPROVED", "YES", "UNRESTRICTED", "AUTO_UNGATED") else "NO",
                     "is_hazmat": "YES" if r["is_hazmat"] else "NO"
-                })
+                }
+                if verified:
+                    exact_leads.append(item)
+                else:
+                    modeled_leads.append(item)
 
         conn.close()
 
-        # Sort priority new distributors (ZORO, PRIME NATIONAL, CONTARMARKET) + all CATALOG_EXACT first
-        qualifying.sort(
+        exact_leads.sort(
             key=lambda x: (
                 1 if x["vendor"] in PRIORITY_NEW_VENDORS else 0,
-                1 if x["cost_source"] == "CATALOG_EXACT" else 0,
                 x["monthly_velocity"] * x["net_profit"]
             ),
             reverse=True,
         )
-        if max_leads > 0:
-            qualifying = qualifying[:max_leads]
+        modeled_leads.sort(key=lambda x: x["monthly_velocity"] * x["net_profit"], reverse=True)
+        modeled_leads = modeled_leads[:max_modeled]
 
-        exact_count = sum(1 for x in qualifying if x["cost_source"] == "CATALOG_EXACT")
-        modeled_count = len(qualifying) - exact_count
+        qualifying = exact_leads + modeled_leads
         total_records = len(qualifying)
-        print(f"Total leads clearing thresholds: {total_records} (CATALOG_EXACT={exact_count}, MODELED_ESTIMATE={modeled_count})")
+        print(f"Total leads clearing thresholds: {total_records} (CATALOG_EXACT={len(exact_leads)}, MODELED_ESTIMATE={len(modeled_leads)})")
         if total_records == 0:
             return
 
@@ -381,11 +393,11 @@ def run_pipeline_sync(batch_size: int = 500, max_leads: int = 50000):
                 "preserve_formulas": True,
                 "preserve_tab_order": True,
                 "skip_sync": True
-            }, timeout=120)
+            }, timeout=180)
             print(f"  [{batch_num}/{total_batches}] APPEND_LEADS ({len(chunk)} rows) -> {res.get('status')} (added={res.get('count', '?')})")
-            time.sleep(3.5)
+            time.sleep(2.5)
 
-        fin = post_with_retry({"action": "REPAIR_SCHEMA", "preserve_formulas": True, "preserve_tab_order": True}, timeout=180)
+        fin = post_with_retry({"action": "REPAIR_SCHEMA", "preserve_formulas": True, "preserve_tab_order": True}, timeout=240)
         print(f"Final REPAIR_SCHEMA & Dashboard Refresh -> {fin}")
     finally:
         try:
@@ -397,7 +409,7 @@ def run_pipeline_sync(batch_size: int = 500, max_leads: int = 50000):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--batch-size", type=int, default=500)
-    parser.add_argument("--max-leads", type=int, default=50000)
+    parser.add_argument("--batch-size", type=int, default=250)
+    parser.add_argument("--max-modeled", type=int, default=2500)
     args = parser.parse_args()
-    run_pipeline_sync(batch_size=args.batch_size, max_leads=args.max_leads)
+    run_pipeline_sync(batch_size=args.batch_size, max_modeled=args.max_modeled)
