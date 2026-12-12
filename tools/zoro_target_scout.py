@@ -2,9 +2,10 @@
 """
 tools/zoro_target_scout.py
 --------------------------
-Authenticated Zoro.com MRO Web Portal Scanner & Wholesale Matcher (v2.0):
+Authenticated Zoro.com MRO Web Portal Scanner & Wholesale Matcher (v2.1):
 1. Logs into Zoro.com using ZORO_USER / ZORO_PASS (with automatic fallback to
-   ZORO_EMAIL / ZORO_PASSWORD) and configures ZORO_PROXY if present.
+   ZORO_EMAIL / ZORO_PASSWORD) and validates ZORO_PROXY before attaching (ignoring
+   placeholder 'host:port' values so direct requests succeed cleanly).
 2. Filters out all 226+ IP/conglomerate blacklisted brands (data/ip_blocklist.json) and hazmat items.
 3. Enforces 45-lb parcel limits and <= 48 piece-count multipack math.
 4. Queries AmazonGatekeeper.evaluate_asin_approval(asin) and promotes BOTH:
@@ -24,6 +25,7 @@ import sqlite3
 import argparse
 from pathlib import Path
 from datetime import datetime, timezone
+from urllib.parse import urlparse
 from typing import Any, Dict, Optional
 
 import requests
@@ -59,6 +61,21 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+
+def sanitize_proxy_url(raw_proxy: str) -> str:
+    p = str(raw_proxy or "").strip()
+    if not p or "host:port" in p.lower() or "placeholder" in p.lower() or "example.com" in p.lower():
+        return ""
+    if "://" not in p:
+        p = f"http://{p}"
+    try:
+        parsed = urlparse(p)
+        if not parsed.hostname or parsed.hostname.lower() == "host" or not parsed.port:
+            return ""
+        return p
+    except Exception:
+        return ""
 
 
 def load_blocked_brands() -> set:
@@ -113,8 +130,13 @@ class ZoroWholesaleSession:
         self.username = username
         self.password = password
         self.session = requests.Session()
-        if proxy_url:
-            self.session.proxies.update({"http": proxy_url, "https": proxy_url})
+        valid_proxy = sanitize_proxy_url(proxy_url)
+        if valid_proxy:
+            self.session.proxies.update({"http": valid_proxy, "https": valid_proxy})
+            logger.info("Configured validated ZORO_PROXY endpoint.")
+        elif proxy_url:
+            logger.warning("Ignoring unconfigured placeholder ZORO_PROXY ('host:port'); using direct session.")
+
         self.session.headers.update({
             "User-Agent": USER_AGENT,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -323,7 +345,6 @@ def run_zoro_mro_scan(max_items: int = 0, min_roi_pct: float = 15.0) -> int:
             unit_ws_cost = (res["wholesale_cost"] * (1.0 - disc)) / zoro_pack
             landed_bundle_cogs = round(unit_ws_cost * amz_pack, 2)
 
-            # Reject COGS inversion or fake accessory mismatches
             if landed_bundle_cogs <= 0.10 or landed_bundle_cogs >= bb or (landed_bundle_cogs / bb) < 0.18:
                 time.sleep(0.35)
                 continue
@@ -346,7 +367,6 @@ def run_zoro_mro_scan(max_items: int = 0, min_roi_pct: float = 15.0) -> int:
             rank = int(row["sales_rank"] or 25000)
             monthly_pool = round(vel * net_profit, 2)
 
-            # Live SP-API gating check — promote BOTH ungated and profitable gated hits
             gate = gatekeeper.evaluate_asin_approval(asin)
             g_status = str(gate.get("status", "INVOICE_REQUIRED")).upper()
             is_ungated = g_status in ("UNRESTRICTED", "AUTO_UNGATED")
