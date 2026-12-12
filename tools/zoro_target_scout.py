@@ -188,7 +188,6 @@ class ZoroWholesaleSession:
             if "OUT OF STOCK" in upper_html and "IN STOCK" not in upper_html:
                 return None
 
-            # 1. JSON-LD Structured Product Block
             for raw_json in re.findall(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', html, re.DOTALL | re.I):
                 try:
                     data = json.loads(raw_json.strip())
@@ -216,7 +215,6 @@ class ZoroWholesaleSession:
                 except Exception:
                     continue
 
-            # 2. Authenticated Contract / Price Fallback
             price_match = (
                 re.search(r'data-contract-price="([\d\.]+)"', html)
                 or re.search(r'class="[^"]*your-price[^"]*"\s*>\s*\$([\d\.]+)', html)
