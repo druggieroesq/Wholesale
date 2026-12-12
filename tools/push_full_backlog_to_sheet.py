@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
-Wholesale Lead Pipeline Streamer (v20.59 — Fast Priority Sync + Bounded Modeled Queue)
--------------------------------------------------------------------------------------
+Wholesale Lead Pipeline Streamer (v20.60 — Fast Priority Sync + --max-leads CLI Compat)
+---------------------------------------------------------------------------------------
 - Coordinates via `/tmp/sheet_webhook.lock` so `push_full_backlog_to_sheet.py` and
   `sp_api_restrictions_daemon.py` never collide on Google Apps Script's `ScriptLock`.
 - Prioritizes `ZORO`, `PRIME NATIONAL`, `CONTARMARKET`, and all `CATALOG_EXACT` rows
   in Batch 1 so every exact distributor SKU lands in Google Sheets within seconds.
-- Caps `MODELED_ESTIMATE` rows at `max_modeled` (default 2,500) so sync cycles finish
-  in <60 seconds instead of stalling Apps Script with 100+ modeled batches.
+- Accepts `--max-leads` for backward compatibility with existing cron/scheduler commands
+  while capping `MODELED_ESTIMATE` rows at `max_modeled` (default 2,500) so sync cycles
+  finish in <60 seconds and immediately run `REPAIR_SCHEMA`.
 """
 
 import os
@@ -78,9 +79,9 @@ def post_with_retry(payload: dict, timeout: int = 180, retries: int = 3) -> dict
     return {"status": "failed"}
 
 
-def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 2500):
+def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 2500, max_leads: int = 50000):
     print("=" * 72)
-    print("STARTING REAL-KEEPA PIPELINE SYNC (v20.59 — FAST PRIORITY SYNC)")
+    print("STARTING REAL-KEEPA PIPELINE SYNC (v20.60 — FAST PRIORITY SYNC)")
     print("=" * 72)
 
     if not os.path.exists(DB_PATH):
@@ -378,6 +379,8 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 2500):
         modeled_leads = modeled_leads[:max_modeled]
 
         qualifying = exact_leads + modeled_leads
+        if max_leads > 0:
+            qualifying = qualifying[:max_leads]
         total_records = len(qualifying)
         print(f"Total leads clearing thresholds: {total_records} (CATALOG_EXACT={len(exact_leads)}, MODELED_ESTIMATE={len(modeled_leads)})")
         if total_records == 0:
@@ -411,5 +414,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--batch-size", type=int, default=250)
     parser.add_argument("--max-modeled", type=int, default=2500)
+    parser.add_argument("--max-leads", type=int, default=50000)
     args = parser.parse_args()
-    run_pipeline_sync(batch_size=args.batch_size, max_modeled=args.max_modeled)
+    run_pipeline_sync(batch_size=args.batch_size, max_modeled=args.max_modeled, max_leads=args.max_leads)
