@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """
-Wholesale Lead Pipeline Streamer (v20.57 — Lock-Coordinated 500-Row Streaming + Exact Cost Lock)
-----------------------------------------------------------------------------------------------
+Wholesale Lead Pipeline Streamer (v20.58 — Lock-Coordinated Streaming + Priority New Distributors)
+-------------------------------------------------------------------------------------------------
 - Coordinates via `/tmp/sheet_webhook.lock` so `push_full_backlog_to_sheet.py` and
   `sp_api_restrictions_daemon.py` never collide on Google Apps Script's `ScriptLock`.
+- Prioritizes newly indexed distributors (`ZORO`, `PRIME NATIONAL`, `CONTARMARKET`) and all
+  `CATALOG_EXACT` rows in Batch 1 so they appear immediately in Google Sheets.
 - Streams 100% of active rows from `verified_deals` (`CATALOG_EXACT`) PLUS qualifying high-ROI
   targets from `candidate_cache` (`MODELED_ESTIMATE`).
 - Excludes all ASINs in SQLite `rejected_asins` or `verified_deals.status IN ('REJECTED', 'BLOCKED_IP_BRAND')`.
@@ -39,6 +41,7 @@ WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
 
 BLOCKED_ASINS = {"B0FHHLY2D7", "B0GFTK78F2"}
 BLOCKED_TITLE_TERMS = ("ceiling fan", "chandelier", "pendant light", "floor lamp", "table lamp", "area rug")
+PRIORITY_NEW_VENDORS = {"ZORO", "PRIME NATIONAL", "CONTARMARKET"}
 
 
 def is_verified_vendor(vendor: str) -> bool:
@@ -73,7 +76,7 @@ def post_with_retry(payload: dict, timeout: int = 120, retries: int = 3) -> dict
 
 def run_pipeline_sync(batch_size: int = 500, max_leads: int = 50000):
     print("=" * 72)
-    print("STARTING REAL-KEEPA PIPELINE SYNC (v20.57 — LOCK-SAFE + EXACT COST LOCK)")
+    print("STARTING REAL-KEEPA PIPELINE SYNC (v20.58 — LOCK-SAFE + PRIORITY DISTRIBUTORS)")
     print("=" * 72)
 
     if not os.path.exists(DB_PATH):
@@ -91,6 +94,8 @@ def run_pipeline_sync(batch_size: int = 500, max_leads: int = 50000):
     try:
         conn = sqlite3.connect(DB_PATH, timeout=60.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA busy_timeout = 60000")
         cur = conn.cursor()
 
         cur.execute("""
@@ -214,6 +219,7 @@ def run_pipeline_sync(batch_size: int = 500, max_leads: int = 50000):
                     continue
 
                 cost_source = "CATALOG_EXACT" if verified else "MODELED_ESTIMATE"
+                clean_vendor = vendor.upper() if verified else "Unmapped (Needs Catalog Match)"
                 seen.add(asin)
                 qualifying.append({
                     "asin": asin,
@@ -230,11 +236,11 @@ def run_pipeline_sync(batch_size: int = 500, max_leads: int = 50000):
                     "wholesale_cost": ws,
                     "cost_source": cost_source,
                     "net_profit": net_profit,
-                    "vendor": vendor if verified else "Unmapped (Needs Catalog Match)",
+                    "vendor": clean_vendor,
                     "notes": str(r["notes"] or "").strip(),
                     "direct_url": str(r["direct_url"] or "").strip(),
                     "status": status_up,
-                    "is_ungated": "YES" if str(r["gating_status"]).upper() in ("UNGATED", "APPROVED", "YES") else "NO",
+                    "is_ungated": "YES" if str(r["gating_status"]).upper() in ("UNGATED", "APPROVED", "YES", "UNRESTRICTED", "AUTO_UNGATED") else "NO",
                     "is_hazmat": "YES" if r["is_hazmat"] else "NO"
                 })
 
@@ -336,18 +342,23 @@ def run_pipeline_sync(batch_size: int = 500, max_leads: int = 50000):
                     "wholesale_cost": ws,
                     "cost_source": cost_source,
                     "net_profit": net_profit,
-                    "vendor": vendor,
+                    "vendor": vendor.upper() if verified else vendor,
                     "notes": "",
                     "direct_url": "",
                     "status": "ACTIVE",
-                    "is_ungated": "YES" if str(r["gating_status"]).upper() in ("UNGATED", "APPROVED", "YES") else "NO",
+                    "is_ungated": "YES" if str(r["gating_status"]).upper() in ("UNGATED", "APPROVED", "YES", "UNRESTRICTED", "AUTO_UNGATED") else "NO",
                     "is_hazmat": "YES" if r["is_hazmat"] else "NO"
                 })
 
         conn.close()
 
+        # Sort priority new distributors (ZORO, PRIME NATIONAL, CONTARMARKET) + all CATALOG_EXACT first
         qualifying.sort(
-            key=lambda x: (1 if x["cost_source"] == "CATALOG_EXACT" else 0, x["monthly_velocity"] * x["net_profit"]),
+            key=lambda x: (
+                1 if x["vendor"] in PRIORITY_NEW_VENDORS else 0,
+                1 if x["cost_source"] == "CATALOG_EXACT" else 0,
+                x["monthly_velocity"] * x["net_profit"]
+            ),
             reverse=True,
         )
         if max_leads > 0:
