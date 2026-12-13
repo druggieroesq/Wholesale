@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """
-tools/reverse_amazon_finder.py (v20.20 — Token-Aware Keepa Limiter + Real Velocity + $500/mo Our-Share Gate)
-----------------------------------------------------------------------------------------------------------
+tools/reverse_amazon_finder.py (v20.21 — Priority Catalog Gate + 20-Token/Min Limiter + Real Velocity + $500/mo Our-Share Gate)
+-----------------------------------------------------------------------------------------------------------------------------
 Reverse Amazon Hunter & Autonomous Sourcing Daemon (20,000-Lead Scale + 10-lb Standard-Size Edition):
-1. 22 Low-Return Commercial & Consumable Root Categories (< 5.0% FBA Return Rate)
-2. Expanded 5-Slice Keepa Product Finder (BSR 500 to 115,000 | 0-4 FBA | 2-15 Total Sellers)
-3. Token-Bucket Rate Limiter (_wait_for_keepa_tokens): checks tokensLeft & refillIn on every /query and /product
-   call and sleeps cleanly when tokensLeft < 120 or HTTP 429 occurs so Keepa tokens never go negative (-344).
-4. Strict 10.0-lb & Large Standard-Size (18" x 14" x 8") Enforcement.
-5. Multipack Loophole + Two-Tier Profit Gates + Real Keepa monthlySold / drops_90 Persistence.
+1. Priority Catalog Gate Integration (_respect_priority_catalog_gate): automatically pauses reverse discovery
+   whenever `priority_catalog_gate_state.json` is active so EE Distribution, Ferguson, and JB Tools receive
+   100% of Keepa token refills without HTTP 429 starvation.
+2. 22 Low-Return Commercial & Consumable Root Categories (< 5.0% FBA Return Rate).
+3. Expanded 8-Slice Keepa Product Finder (BSR 500 to 2,500,000 | 0-4 FBA | 2-15 Total Sellers).
+4. Token-Bucket Rate Limiter (_wait_for_keepa_tokens): uses 15-ASIN batches and checks tokensLeft & refillIn
+   on every /query and /product call (sleeping when tokensLeft < 20 or HTTP 429 occurs).
+5. Strict 10.0-lb & Large Standard-Size (18" x 14" x 8") Enforcement + CONTOUR purge.
 """
 
 import os
@@ -158,6 +160,14 @@ SEARCH_SLICES = [
 ]
 
 
+def _respect_priority_catalog_gate() -> None:
+    try:
+        from tools.catalog_priority_gate import wait_for_priority_catalog_gate
+        wait_for_priority_catalog_gate("ReverseAmazonFinder", check_interval=30)
+    except Exception:
+        pass
+
+
 def norm_unicode_upper(text: Any) -> str:
     s = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode("ascii")
     return s.upper().strip()
@@ -222,14 +232,18 @@ def detect_vendor_from_path(filepath: Path) -> str:
         return "Zoro"
     if "jb_tool" in fn or "jbtool" in fn:
         return "JB Tools"
-    if "contour" in fn:
-        return "Contour Abrasives"
     if "grainger" in fn:
         return "Grainger"
     if "global_industrial" in fn:
         return "Global Industrial"
     if "petedge" in fn:
         return "PetEdge"
+    if "prime_national" in fn or "primenational" in fn:
+        return "Prime National"
+    if "contar" in fn:
+        return "Contarmarket"
+    if "affirma" in fn:
+        return "Affirma"
     return filepath.stem.replace("_Catalog", "").replace("_normalized", "").upper()
 
 
@@ -404,7 +418,6 @@ class DatabaseManager:
             elapsed = now - (row["last_evaluated"] or 0)
             if status in ("STRUCTURAL_REJECT", "POOR_REVIEWS", "OVERWEIGHT", "RESTRICTED_BRAND", "BLOCKED_IP_BRAND", "PRIVATE_LABEL_TRAP", "HIGH_RETURN_CATEGORY"):
                 return elapsed > (30 * 86400)
-            # Preserve Keepa tokens if real sales data was already cached within 14 days
             if ((row["monthly_sold"] or 0) > 0 or (row["drops_90"] or 0) > 0) and elapsed < (14 * 86400):
                 return False
             return elapsed > (7 * 86400)
@@ -496,12 +509,16 @@ class IndustrialCatalogEngine:
         files: List[Path] = []
         for ext in ("*.parquet", "*.csv", "*.xlsx"):
             for f in sorted(CATALOG_BASE_DIR.rglob(ext)):
+                if "contour" in str(f).lower():
+                    continue
                 if f.name not in seen_paths:
                     seen_paths.add(f.name)
                     files.append(f)
 
         for cat_file in files:
             vendor_name = detect_vendor_from_path(cat_file)
+            if "CONTOUR" in vendor_name.upper():
+                continue
             tier = "MANUFACTURER" if "manufacturer" in str(cat_file).lower() else "WHOLESALE"
             try:
                 if cat_file.suffix.lower() == ".parquet":
@@ -593,7 +610,7 @@ class ReverseAmazonHunter:
                 brand_list = raw if isinstance(raw, list) else raw.get("blocked_brands", raw.get("brands", []))
                 self.blocked_brands = {norm_unicode_upper(b) for b in brand_list if b} - MEDIA_CATEGORY_GATED_BRANDS
                 self.blocked_multi_word = [b for b in sorted(self.blocked_brands) if len(b) >= 5]
-                logger.info(f"Loaded {len(self.blocked_brands)} restricted brands into hunter pre-filter (925-Brand Shield).")
+                logger.info(f"Loaded {len(self.blocked_brands)} restricted brands into hunter pre-filter.")
             except Exception as e:
                 logger.error(f"Failed loading IP blocklist: {e}")
 
@@ -613,7 +630,7 @@ class ReverseAmazonHunter:
                 return True
         return False
 
-    def _wait_for_keepa_tokens(self, resp_json: dict, min_tokens: int = 120):
+    def _wait_for_keepa_tokens(self, resp_json: dict, min_tokens: int = 20):
         tokens_left = resp_json.get("tokensLeft")
         refill_in_ms = resp_json.get("refillIn") or 60000
         if tokens_left is not None and int(tokens_left) < min_tokens:
@@ -961,10 +978,11 @@ class ReverseAmazonHunter:
                 logger.debug(f"Sheet dispatch error: {e}")
 
     def fetch_product_batch(self, asins: List[str]) -> List[Dict[str, Any]]:
+        _respect_priority_catalog_gate()
         clean = [a.strip().upper() for a in asins if a and len(a.strip()) == 10 and self.db.should_evaluate(a.strip())]
         if not clean:
             return []
-        batch = clean[:100]
+        batch = clean[:15]
         try:
             r = requests.get(
                 "https://api.keepa.com/product",
@@ -973,7 +991,7 @@ class ReverseAmazonHunter:
             )
             if r.status_code == 200:
                 payload = r.json()
-                self._wait_for_keepa_tokens(payload, min_tokens=120)
+                self._wait_for_keepa_tokens(payload, min_tokens=20)
                 return payload.get("products", [])
             elif r.status_code == 429:
                 logger.warning("Keepa HTTP 429 rate limit hit. Sleeping 65s for token refill...")
@@ -983,7 +1001,7 @@ class ReverseAmazonHunter:
         return []
 
     def run_sweep(self):
-        # Auto-trigger Keepa Reverse-Sourcing Finders (Zoro, Ferguson, Prime National, Contarmarket) every 24h
+        _respect_priority_catalog_gate()
         finder_stamp = DATA_DIR / "last_keepa_finders_run.txt"
         now_ts = int(time.time())
         last_run = int(finder_stamp.read_text().strip()) if finder_stamp.exists() and finder_stamp.read_text().strip().isdigit() else 0
@@ -996,7 +1014,7 @@ class ReverseAmazonHunter:
                 "sleep 15; python3 -u /app/tools/scrape_contarmarket_deals.py --refresh-cache >> /tmp/contarmarket.log 2>&1"
             )
             subprocess.Popen(["bash", "-c", cmd])
-        logger.info("Executing 5-slice expanded sweep across 22 low-return categories (BSR 500–115k | 0–4 FBA | <= 10.0 lbs standard-size)...")
+        logger.info("Executing 8-slice expanded sweep across 22 low-return categories (BSR 500–2.5M | 0–4 FBA | <= 10.0 lbs standard-size)...")
         if not KEEPA_API_KEY:
             logger.warning("No KEEPA_API_KEY configured.")
             return
@@ -1005,6 +1023,7 @@ class ReverseAmazonHunter:
             cur = conn.cursor()
             for slice_idx, slice_cfg in enumerate(SEARCH_SLICES):
                 for sector_id in list(SECTOR_DEFINITIONS.keys()):
+                    _respect_priority_catalog_gate()
                     slice_key = f"{sector_id}:{slice_idx}"
                     cur.execute("SELECT current_page FROM search_cursors WHERE slice_id = ?", (slice_key,))
                     row = cur.fetchone()
@@ -1042,7 +1061,7 @@ class ReverseAmazonHunter:
                         if res.status_code != 200:
                             continue
                         q_json = res.json()
-                        self._wait_for_keepa_tokens(q_json, min_tokens=120)
+                        self._wait_for_keepa_tokens(q_json, min_tokens=20)
                         asins = q_json.get("asinList", [])
 
                         if not asins:
@@ -1062,7 +1081,6 @@ class ReverseAmazonHunter:
                     except Exception as e:
                         logger.debug(f"Slice query error: {e}")
 
-        # Stream real-Keepa leads clearing the $500/mo Our-Share floor after each 22-category sweep
         backlog_script = ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"
         if backlog_script.exists():
             try:
@@ -1071,7 +1089,7 @@ class ReverseAmazonHunter:
                 logger.debug(f"Post-sweep backlog sync notice: {exc}")
 
     def start(self):
-        logger.info("Hunter Engine v20.20 Active — Token-Aware Keepa Limiter + 22 Low-Return Root Categories + Real Velocity Persistence.")
+        logger.info("Hunter Engine v20.21 Active — Priority Catalog Gate + 20-Token/Min Limiter + 22 Low-Return Root Categories + Real Velocity Persistence.")
         while True:
             try:
                 self.run_sweep()
