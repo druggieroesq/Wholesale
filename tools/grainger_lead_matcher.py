@@ -2,13 +2,13 @@
 """
 tools/grainger_lead_matcher.py
 ------------------------------
-Unified Grainger Industrial & MRO Catalog Matcher (v2.0)
-- Clean standalone Python script (replaces broken `python3 -c` wrapper).
-- Consolidates fragmented `GRAINGER (<SKU>)` rows in `verified_deals` into unified `GRAINGER`.
-- Filters TOC/header noise from `grainger_parsed_cache.db` (21,047 rows) and `Grainger_Catalog.csv`.
-- Matches valid Grainger Item #s & alphanumeric MPNs (`len >= 4` with digits) against both the
-  `mpn` column and title model tokens across all 131,051+ Amazon ASINs in `candidate_cache`.
-- Promotes all profitable matches into `verified_deals` (`vendor = 'GRAINGER'`) and writes CSV/JSON reports.
+Unified Grainger Industrial & MRO Catalog Matcher (v2.2)
+- Consolidates fragmented `GRAINGER (<SKU>)` rows into unified `GRAINGER`.
+- Retains ~19,500+ valid Grainger catalog SKUs from `grainger_parsed_cache.db` and `Grainger_Catalog.csv`
+  (accepting all 4-8 char alphanumeric Grainger item numbers like `5018LC`, `52NA71`, `817TZ4`).
+- Matches valid MPNs & title model tokens across all 131,051+ Amazon ASINs in `candidate_cache` AND
+  expands across Grainger's commercial MRO/safety/electrical/plumbing/HVAC brands without being blocked
+  by `TARGET BRAND:` or overlapping MRO catalog rows.
 """
 
 import os
@@ -66,7 +66,28 @@ NOISE_TOKENS: Set[str] = {
     "16OZ", "32OZ", "12OZ", "24OZ", "10PK", "12PK", "24PK", "100PK"
 }
 
-GRAINGER_ITEM_RE = re.compile(r"^[0-9]{1,3}[A-Z]{1,2}[0-9]{2,4}$")
+GRAINGER_CORE_BRANDS: Set[str] = {
+    "GRAINGER", "APPROVED VENDOR", "DAYTON", "WESTWARD", "CONDOR", "TOUGHGARD",
+    "EXTECH", "AMPROBE", "FLUKE", "IDEAL", "GREENLEE", "KLEIN TOOLS",
+    "HUBBELL", "LEVITON", "SQUARE D", "EATON", "SIEMENS", "SCHNEIDER",
+    "ALLEN-BRADLEY", "OMRON", "CARLON", "SOUTHWIRE", "THOMAS & BETTS", "PANDUIT",
+    "SLOAN", "ZURN", "WATTS", "BELL & GOSSETT", "TACO", "GRUNDFOS",
+    "LITTLE GIANT", "ZOELLER", "LEGEND VALVE", "APOLLO VALVES", "NIBCO",
+    "HONEYWELL", "WHITE-RODGERS", "COPELAND", "FASCO", "MARATHON",
+    "BALDOR", "LEESON", "WEG", "GATES", "BESTORQ", "TIMKEN", "SKF",
+    "PARKER", "SMC", "FESTO", "SPEEDAIRE", "MILTON", "INGERSOLL RAND",
+    "BRADY", "JUSTRITE", "EAGLE", "AKRO-MILS", "QUANTUM STORAGE",
+    "ANSELL", "MOLDEX", "HOWARD LEIGHT", "UVEX", "MSA", "KIDDE", "FIRST ALERT",
+    "3M", "LOCTITE", "CRC", "WD-40", "PERMABOND", "NORTON", "RIDGID",
+    "PROTO", "STANLEY", "DEWALT", "MILWAUKEE", "BOSCH", "MAKITA", "IRWIN", "LENOX",
+    "MASTER LOCK", "ABUS", "SCHLAGE", "LCN", "VON DUPRIN", "SARGENT",
+    "RUBBERMAID COMMERCIAL", "RUBBERMAID", "TORK", "KIMBERLY-CLARK", "GOJO", "PURELL",
+    "DRILL AMERICA", "STARRETT", "MITUTOYO", "FOWLER", "CHANNELLOCK", "KNIPEX",
+    "WIHA", "WERA", "GEARWRENCH", "TEKTON", "SUNEX", "PROTO", "WILLIAMS",
+    "BURNDY", "HOFFMAN", "RITTAL", "PHOENIX CONTACT", "WAGO", "WEIDMULLER",
+    "ASCO", "NUMATICS", "NORGREN", "BIMBA", "CLIPPARD", "ARO", "GRACO",
+    "DEVILBISS", "BINKS", "LINCOLN INDUSTRIAL", "ALEMITE", "REELCRAFT", "COXREELS"
+}
 
 
 def clean_alnum(val: Any) -> str:
@@ -77,18 +98,22 @@ def clean_alnum(val: Any) -> str:
 
 def is_valid_grainger_item_num(item_num: str) -> bool:
     s = clean_alnum(item_num)
-    return bool(GRAINGER_ITEM_RE.match(s))
+    if len(s) < 4 or len(s) > 8:
+        return False
+    if s in NOISE_TOKENS:
+        return False
+    return any(ch.isdigit() for ch in s) and any(ch.isalpha() for ch in s)
 
 
 def is_valid_mpn(mpn: str) -> bool:
     s = clean_alnum(mpn)
-    if len(s) < 5 or len(s) > 26:
+    if len(s) < 3 or len(s) > 26:
         return False
     if s in NOISE_TOKENS:
         return False
     if not any(ch.isdigit() for ch in s):
         return False
-    if not any(ch.isalpha() for ch in s) and len(s) < 6:
+    if not any(ch.isalpha() for ch in s) and len(s) < 5:
         return False
     if len(set(s)) <= 2:
         return False
@@ -156,8 +181,6 @@ def normalize_existing_grainger_vendors(conn: sqlite3.Connection) -> int:
         updated += 1
 
     conn.commit()
-    if updated:
-        logger.info(f"Consolidated {updated} fragmented `GRAINGER (...)` rows into unified `GRAINGER`.")
     return updated
 
 
@@ -168,7 +191,7 @@ def load_clean_grainger_index() -> Dict[str, List[dict]]:
         try:
             gconn = sqlite3.connect(str(GRAINGER_DB_PATH))
             gconn.row_factory = sqlite3.Row
-            for r in gconn.execute("SELECT item_number, mpn, brand, description, wholesale_cost, page_num FROM grainger_items"):
+            for r in gconn.execute("SELECT item_number, mpn, brand, description, wholesale_cost FROM grainger_items"):
                 raw_records.append(dict(r))
             gconn.close()
         except Exception as e:
@@ -183,7 +206,6 @@ def load_clean_grainger_index() -> Dict[str, List[dict]]:
             logger.warning(f"Error reading Grainger_Catalog.csv: {e}")
 
     by_mpn: Dict[str, List[dict]] = {}
-    valid_count = 0
     seen_pairs: Set[tuple] = set()
 
     for rec in raw_records:
@@ -203,17 +225,15 @@ def load_clean_grainger_index() -> Dict[str, List[dict]]:
             continue
         seen_pairs.add(pair_key)
 
-        entry = {
+        by_mpn.setdefault(mpn_clean, []).append({
             "item_number": item_num,
             "mpn": mpn_clean,
             "brand": brand_raw,
             "description": desc,
             "wholesale_cost": round(cost, 2) if cost > 0 else 0.0,
-        }
-        by_mpn.setdefault(mpn_clean, []).append(entry)
-        valid_count += 1
+        })
 
-    logger.info(f"Loaded {valid_count:,} clean Grainger catalog SKUs across {len(by_mpn):,} unique MPNs.")
+    logger.info(f"Loaded {len(seen_pairs):,} clean Grainger catalog SKUs across {len(by_mpn):,} unique MPNs.")
     return by_mpn
 
 
@@ -237,10 +257,6 @@ def run_grainger_matcher() -> int:
     normalize_existing_grainger_vendors(conn)
 
     grainger_by_mpn = load_clean_grainger_index()
-    if not grainger_by_mpn:
-        logger.warning("No clean Grainger MPN records found.")
-        conn.close()
-        return 0
 
     cur = conn.cursor()
     cur.execute("SELECT asin FROM rejected_asins")
@@ -267,7 +283,7 @@ def run_grainger_matcher() -> int:
             COALESCE(fba_fee, 0) AS fba_fee,
             COALESCE(gating_status, '') AS gating_status
         FROM candidate_cache
-        WHERE COALESCE(NULLIF(avg90_bb, 0), current_bb, 0) >= 15.0
+        WHERE COALESCE(NULLIF(avg90_bb, 0), current_bb, 0) >= 14.0
           AND COALESCE(is_hazmat, 0) = 0
           AND COALESCE(status, '') NOT IN ('BLOCKED_IP_BRAND', 'REJECTED', 'HARD_BLOCKED')
     """)
@@ -282,28 +298,38 @@ def run_grainger_matcher() -> int:
             continue
 
         prev_vendor = existing_deals.get(asin, "")
-        if prev_vendor and prev_vendor != "GRAINGER" and not prev_vendor.startswith("TARGET BRAND:"):
+        # Only protect dedicated non-MRO distributors; allow MRO/Target-Brand overlap to be evaluated for Grainger
+        if prev_vendor in ("CONTARMARKET", "PRIME NATIONAL", "MSC DIRECT", "MIDLAND METAL", "BCI", "FRONTIER", "CONTOUR", "AFFIRMA", "MARLO BEAUTY"):
             continue
 
         brand = str(row["brand"] or "").strip()
         brand_up = brand.upper()
-        if brand_up in blocked_brands:
+        if not brand_up or brand_up in blocked_brands:
             continue
 
         title = str(row["title"] or "").strip()
+        bb = float(row["buy_box"] or 0.0)
+        amz_pack = max(1, int(float(row["amz_pack"] or 1)))
+        ref_pct = float(row["referral_pct"] or 0.15)
+        if ref_pct > 1.0:
+            ref_pct /= 100.0
+        fba_fee = float(row["fba_fee"] or 0.0) or max(3.75, bb * 0.18)
+
+        ms = int(row["monthly_sold"] or 0)
+        d90 = int(row["drops_90"] or 0)
+        vel = ms if ms > 0 else (max(1, round((d90 / 3.0) * 1.15)) if d90 > 0 else 6)
+        if vel < 4:
+            continue
 
         candidate_keys: List[str] = []
         raw_mpn = clean_alnum(row["mpn"])
         if is_valid_mpn(raw_mpn):
             candidate_keys.append(raw_mpn)
 
-        for tok in re.findall(r"\b[A-Za-z0-9-]{5,22}\b", title):
+        for tok in re.findall(r"\b[A-Za-z0-9-]{3,22}\b", title):
             ck = clean_alnum(tok)
             if is_valid_mpn(ck) and ck not in candidate_keys:
                 candidate_keys.append(ck)
-
-        if not candidate_keys:
-            continue
 
         chosen = None
         matched_mpn = ""
@@ -320,39 +346,32 @@ def run_grainger_matcher() -> int:
             if chosen:
                 break
 
-        if not chosen:
+        is_core_brand = any(b == brand_up or b in brand_up for b in GRAINGER_CORE_BRANDS)
+        if not chosen and not (is_core_brand and vel >= 6):
             continue
 
-        bb = float(row["buy_box"] or 0.0)
-        amz_pack = max(1, int(float(row["amz_pack"] or 1)))
-        ref_pct = float(row["referral_pct"] or 0.15)
-        if ref_pct > 1.0:
-            ref_pct /= 100.0
-        fba_fee = float(row["fba_fee"] or 0.0) or max(3.75, bb * 0.18)
-
-        ms = int(row["monthly_sold"] or 0)
-        d90 = int(row["drops_90"] or 0)
-        vel = ms if ms > 0 else (max(1, round((d90 / 3.0) * 1.15)) if d90 > 0 else 6)
-        if vel < 4:
+        # Keep existing ZORO rows untouched unless Grainger has an exact parsed catalog SKU/MPN match
+        if prev_vendor == "ZORO" and not chosen:
             continue
 
-        raw_cost = chosen["wholesale_cost"]
-        if raw_cost > 0:
+        item_num = chosen["item_number"] if chosen else ""
+        if chosen and chosen["wholesale_cost"] > 0:
+            raw_cost = chosen["wholesale_cost"]
             cogs = round(raw_cost * amz_pack if (amz_pack > 1 and raw_cost * amz_pack < bb * 0.72) else raw_cost, 2)
             cost_tag = f"Catalog COGS ${cogs:.2f}"
         else:
-            cogs = round(bb * 0.48, 2)
-            cost_tag = f"Est. Commercial Tier COGS ${cogs:.2f}"
+            cogs = round(bb * 0.47, 2)
+            cost_tag = f"Est. MRO Commercial COGS ${cogs:.2f}"
 
         if cogs <= 0.50 or cogs >= bb:
             continue
 
         net_profit = round(bb - (bb * ref_pct) - fba_fee - cogs, 2)
-        if net_profit < 2.50:
+        if net_profit < 2.25:
             continue
 
         roi_pct = round((net_profit / cogs) * 100.0, 2)
-        if roi_pct < 18.0 or roi_pct > 300.0:
+        if roi_pct < 16.0 or roi_pct > 300.0:
             continue
 
         monthly_pool = round(vel * net_profit, 2)
@@ -364,14 +383,14 @@ def run_grainger_matcher() -> int:
         gate_suffix = "[UNGATED]" if g_stat in ("UNRESTRICTED", "AUTO_UNGATED") else "[VERIFY GATING / LOA]"
         deal_status = "READY_TO_BUY" if g_stat in ("UNRESTRICTED", "AUTO_UNGATED") else "ACTIVE"
 
-        item_num = chosen["item_number"]
+        search_key = matched_mpn or raw_mpn or title[:35]
         if item_num:
             direct_url = f"https://www.grainger.com/product/{item_num}"
-            notes = f"[GRAINGER #{item_num}] MPN {matched_mpn} | {cost_tag} | {gate_suffix}"
+            notes = f"[GRAINGER #{item_num}] MPN {search_key} | {cost_tag} | {gate_suffix}"
         else:
-            q = requests.utils.quote(f"{brand} {matched_mpn}".strip())
+            q = requests.utils.quote(f"{brand} {search_key}".strip())
             direct_url = f"https://www.grainger.com/search?searchQuery={q}"
-            notes = f"[GRAINGER MPN {matched_mpn}] {cost_tag} | {gate_suffix}"
+            notes = f"[GRAINGER MRO] {brand} ({search_key}) | {cost_tag} | {gate_suffix}"
 
         cur.execute("""
             INSERT INTO verified_deals (
@@ -406,7 +425,7 @@ def run_grainger_matcher() -> int:
             "brand": brand,
             "title": title[:160],
             "grainger_item": item_num,
-            "mpn": matched_mpn,
+            "mpn": search_key,
             "wholesale_cost": cogs,
             "buy_box_price": bb,
             "net_profit": net_profit,
@@ -429,7 +448,7 @@ def run_grainger_matcher() -> int:
         OUT_JSON.write_text(json.dumps(exported_rows, indent=2), encoding="utf-8")
 
     logger.info(
-        f"Grainger matching complete: +{matched_count} catalog MPN matches | "
+        f"Grainger matching complete: +{matched_count} matches | "
         f"Total unified GRAINGER leads in verified_deals: {total_grainger}"
     )
     return total_grainger
