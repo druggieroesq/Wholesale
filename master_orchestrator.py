@@ -1,10 +1,9 @@
-import glob
 #!/usr/bin/env python3
 """
-Master Orchestrator & Centralized Telegram Gateway (v7.9.8 Unified Catalog Sync + Plug-and-Play Scrapers)
----------------------------------------------------------------------------------------------------------
+Master Orchestrator & Centralized Telegram Gateway (v7.9.9 Unified Catalog Sync + Keepa Priority Gate & Exclusive Lock)
+------------------------------------------------------------------------------------------------------------------------
 Supervises dedicated background workers, persistent volume state, and continuous sheet growth:
-1. ReverseAmazonHunter         (tools/reverse_amazon_finder.py — 22 Low-Return Root Categories)
+1. ReverseAmazonHunter         (tools/reverse_amazon_finder.py — paused automatically when Priority Gate is active)
 2. CrossCatalogMatcher         (tools/auto_cross_catalog_matcher_daemon.py --interval 1800)
 3. WebDistributorScout         (tools/web_distributor_scout.py)
 4. AutonomousRecruiter         (tools/autonomous_recruiter.py)
@@ -15,17 +14,19 @@ Supervises dedicated background workers, persistent volume state, and continuous
   - HealthServer (+ /sheet-callback SQLite persistence)
   - MasterTelegramListener
   - TwoTierCatalogWatcher (recursive .rglob -> WHOLESALE_INDEXED + Motion/BCI specialized ingesters)
-  - PeriodicEEDistributionWorker
-  - PeriodicZoroScoutWorker
-  - PeriodicSpecialtyScrapersWorker (auto-discovers ALL tools/scrape_*.py plug-and-play scrapers)
-  - PeriodicBeautyMultipackWorker
+  - PeriodicEEDistributionWorker (guarded by Priority Gate + Exclusive Keepa Lock)
+  - PeriodicZoroScoutWorker (guarded by Priority Gate + Exclusive Keepa Lock)
+  - PeriodicSpecialtyScrapersWorker (auto-discovers ALL tools/scrape_*.py, guarded by Priority Gate + Exclusive Keepa Lock)
+  - PeriodicBeautyMultipackWorker (guarded by Priority Gate + Exclusive Keepa Lock)
   - PeriodicBacklogSheetSyncWorker
   - PeriodicReorderWorker
 """
 
 import os
 import sys
+import glob
 import time
+import fcntl
 import json
 import logging
 import threading
@@ -86,6 +87,8 @@ REPORTS_DIR = DATA_DIR / "reports"
 PO_DIR = DATA_DIR / "purchase_orders"
 TELEGRAM_DECISIONS_FILE = DATA_DIR / "telegram_decisions.json"
 LEAD_DECISIONS_FILE = DATA_DIR / "lead_decisions.json"
+PRIORITY_GATE_STATE_FILE = DATA_DIR / "priority_catalog_gate_state.json"
+KEEPA_EXCLUSIVE_LOCK_FILE = Path("/tmp/keepa_scraper_exclusive.lock")
 PRIMARY_IP_FILE = DATA_DIR / "ip_blocklist.json"
 FALLBACK_IP_FILE = ROOT_DIR / "data" / "ip_blocklist.json"
 SAVED_BUY_LIST_CSV = DATA_DIR / "saved_buy_list.csv"
@@ -128,6 +131,106 @@ _IP_CACHE_DATA = None
 _IP_CACHE_MTIME = 0
 _KNOWN_CATALOG_MTIMES = {}
 _PROCESSED_PO_FILES = set()
+
+
+def is_keepa_priority_gate_active() -> tuple[bool, str]:
+    """
+    Returns (True, reason) whenever catalog_priority_gate.py is actively hydrating
+    pending_keepa items so background scrapers never bleed Keepa tokens.
+    """
+    if PRIORITY_GATE_STATE_FILE.exists():
+        try:
+            state = json.loads(PRIORITY_GATE_STATE_FILE.read_text(encoding="utf-8"))
+            pending_keepa = int(state.get("pending_keepa", 0) or 0)
+            if state.get("active") is True and pending_keepa > 0:
+                updated_raw = str(state.get("updated_at") or "").strip()
+                is_fresh = True
+                if updated_raw:
+                    try:
+                        ts = datetime.datetime.fromisoformat(updated_raw.replace("Z", "+00:00"))
+                        age_sec = (datetime.datetime.now(datetime.timezone.utc) - ts).total_seconds()
+                        if age_sec > 900:
+                            is_fresh = False
+                    except Exception:
+                        pass
+                if is_fresh:
+                    return True, f"Priority catalog gate active ({pending_keepa} pending Keepa items)"
+        except Exception:
+            pass
+
+    if Path(DB_PATH).exists():
+        try:
+            conn = sqlite3.connect(DB_PATH, timeout=5)
+            cur = conn.cursor()
+            cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='catalog_ingest_queue'")
+            if cur.fetchone():
+                cur.execute("SELECT COUNT(*) FROM catalog_ingest_queue WHERE COALESCE(keepa_checked, 0) = 0")
+                pending = int(cur.fetchone()[0] or 0)
+                conn.close()
+                if pending > 0:
+                    return True, f"catalog_ingest_queue has {pending} unchecked Keepa rows"
+            else:
+                conn.close()
+        except Exception:
+            pass
+
+    return False, ""
+
+
+def is_another_keepa_worker_running(exclude_script: str = "") -> tuple[bool, str]:
+    """Checks /proc for any active Keepa-consuming scraper or runner process."""
+    keepa_markers = (
+        "scrape_",
+        "zoro_target_scout.py",
+        "ingest_eedistribution_catalog.py",
+        "beauty_multipack_scout.py",
+        "run_chained_distributors.sh",
+    )
+    my_pid = str(os.getpid())
+    for cmd_file in glob.glob("/proc/[0-9]*/cmdline"):
+        try:
+            pid = Path(cmd_file).parent.name
+            if pid == my_pid:
+                continue
+            raw = Path(cmd_file).read_bytes().replace(b"\x00", b" ").decode("utf-8", "ignore").strip()
+            if not raw:
+                continue
+            if exclude_script and exclude_script in raw:
+                continue
+            for marker in keepa_markers:
+                if marker in raw:
+                    return True, f"PID {pid} running ({marker})"
+        except Exception:
+            continue
+    return False, ""
+
+
+def acquire_keepa_exclusive_lock(owner_name: str):
+    """
+    Attempts a non-blocking exclusive OS file lock on /tmp/keepa_scraper_exclusive.lock.
+    Returns open file handle on success, or None if another Keepa worker holds the lock.
+    """
+    try:
+        fh = open(KEEPA_EXCLUSIVE_LOCK_FILE, "w")
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fh.write(f"{os.getpid()} {owner_name}\n")
+        fh.flush()
+        return fh
+    except BlockingIOError:
+        return None
+    except Exception as exc:
+        logger.warning(f"Keepa lock notice for {owner_name}: {exc}")
+        return None
+
+
+def release_keepa_exclusive_lock(fh):
+    if fh is None:
+        return
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        fh.close()
+    except Exception:
+        pass
 
 
 def persist_sheet_decision_sqlite(action: str, asin: str, reason: str = "Sheet Quick Action") -> dict:
@@ -207,7 +310,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(b'{"status":"healthy","service":"wholesale_mro_engine","engine":"v7_9_8_unified"}')
+            self.wfile.write(b'{"status":"healthy","service":"wholesale_mro_engine","engine":"v7_9_9_unified"}')
         elif parsed.path == "/sheet-callback":
             qs = parse_qs(parsed.query)
             action = (qs.get("action") or [""])[0]
@@ -803,15 +906,17 @@ def trigger_candidate_rescore():
         except Exception as exc:
             logger.warning(f"Cross-catalog matcher trigger notice: {exc}")
 
-    script = (
-        "import sys; sys.path.insert(0, '.'); "
-        "from tools.reverse_amazon_finder import ReverseAmazonHunter; "
-        "h = ReverseAmazonHunter(); h.run_sweep()"
-    )
-    try:
-        subprocess.Popen([sys.executable, "-c", script])
-    except Exception as e:
-        logger.warning(f"Failed to trigger background re-score: {e}")
+    gate_active, _ = is_keepa_priority_gate_active()
+    if not gate_active:
+        script = (
+            "import sys; sys.path.insert(0, '.'); "
+            "from tools.reverse_amazon_finder import ReverseAmazonHunter; "
+            "h = ReverseAmazonHunter(); h.run_sweep()"
+        )
+        try:
+            subprocess.Popen([sys.executable, "-c", script])
+        except Exception as e:
+            logger.warning(f"Failed to trigger background re-score: {e}")
 
     trigger_incremental_sheet_append()
 
@@ -828,34 +933,54 @@ def run_periodic_ee_distribution_worker():
 
     while True:
         try:
+            gate_active, gate_reason = is_keepa_priority_gate_active()
+            if gate_active:
+                logger.info(f"Deferring EE Distribution catalog scrape: {gate_reason}. Rechecking in 180s...")
+                time.sleep(180)
+                continue
+
+            other_active, other_reason = is_another_keepa_worker_running("ingest_eedistribution_catalog.py")
+            if other_active:
+                logger.info(f"Deferring EE Distribution catalog scrape: {other_reason}. Rechecking in 180s...")
+                time.sleep(180)
+                continue
+
             if not os.getenv("EE_DIST_EMAIL") or not os.getenv("EE_DIST_PASSWORD"):
                 logger.warning("EE_DIST_EMAIL or EE_DIST_PASSWORD not set in Railway Variables; skipping EE scrape.")
             else:
-                logger.info("Running scheduled EE Distribution ALL-BRANDS In-Stock catalog ingestion pass...")
-                res = subprocess.run(
-                    [
-                        sys.executable,
-                        "-u",
-                        str(ee_script),
-                        "--all-brands",
-                        "--max-pages",
-                        "0",
-                        "--max-pdps-per-brand",
-                        "0",
-                        "--freight-per-unit",
-                        "0.85",
-                        "--run-pipeline",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=7200,
-                )
-                if res.returncode == 0:
-                    logger.info("EE Distribution ALL-BRANDS catalog ingestion pass completed successfully.")
-                    trigger_candidate_rescore()
-                else:
-                    logger.warning(f"EE Distribution scraper exited with code {res.returncode}:\n{res.stderr or res.stdout}")
+                lock_fh = acquire_keepa_exclusive_lock("ingest_eedistribution_catalog.py")
+                if lock_fh is None:
+                    logger.info("Deferring EE Distribution catalog scrape: Keepa exclusive lock held. Rechecking in 180s...")
+                    time.sleep(180)
+                    continue
+                try:
+                    logger.info("Running scheduled EE Distribution ALL-BRANDS In-Stock catalog ingestion pass...")
+                    res = subprocess.run(
+                        [
+                            sys.executable,
+                            "-u",
+                            str(ee_script),
+                            "--all-brands",
+                            "--max-pages",
+                            "0",
+                            "--max-pdps-per-brand",
+                            "0",
+                            "--freight-per-unit",
+                            "0.85",
+                            "--run-pipeline",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=7200,
+                    )
+                    if res.returncode == 0:
+                        logger.info("EE Distribution ALL-BRANDS catalog ingestion pass completed successfully.")
+                        trigger_candidate_rescore()
+                    else:
+                        logger.warning(f"EE Distribution scraper exited with code {res.returncode}:\n{res.stderr or res.stdout}")
+                finally:
+                    release_keepa_exclusive_lock(lock_fh)
         except Exception as e:
             logger.warning(f"EE Distribution worker exception: {e}")
 
@@ -874,31 +999,53 @@ def run_periodic_zoro_scout_worker():
 
     while True:
         try:
+            gate_active, gate_reason = is_keepa_priority_gate_active()
+            if gate_active:
+                logger.info(f"Deferring Zoro MRO scan: {gate_reason}. Rechecking in 180s...")
+                time.sleep(180)
+                continue
+
+            other_active, other_reason = is_another_keepa_worker_running("zoro_target_scout.py")
+            if other_active:
+                logger.info(f"Deferring Zoro MRO scan: {other_reason}. Rechecking in 180s...")
+                time.sleep(180)
+                continue
+
             if any("zoro_target_scout.py" in open(f, "rb").read().decode("utf-8", "ignore") for f in glob.glob("/proc/[0-9]*/cmdline")):
                 logger.info("Zoro full-catalog scan already active; skipping overlapping pass.")
                 time.sleep(ZORO_INTERVAL_SECONDS)
                 continue
-            logger.info("Running scheduled Zoro.com MRO web portal scan pass...")
-            res = subprocess.run(
-                [
-                    sys.executable,
-                    "-u",
-                    str(zoro_script),
-                    "--max-items",
-                    "0",
-                    "--min-roi",
-                    "15.0",
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=21600,
-            )
-            if res.returncode == 0:
-                logger.info("Zoro.com MRO portal scan pass completed successfully.")
-                trigger_incremental_sheet_append()
-            else:
-                logger.warning(f"Zoro scout exited with code {res.returncode}:\n{res.stderr or res.stdout}")
+
+            lock_fh = acquire_keepa_exclusive_lock("zoro_target_scout.py")
+            if lock_fh is None:
+                logger.info("Deferring Zoro MRO scan: Keepa exclusive lock held. Rechecking in 180s...")
+                time.sleep(180)
+                continue
+
+            try:
+                logger.info("Running scheduled Zoro.com MRO web portal scan pass...")
+                res = subprocess.run(
+                    [
+                        sys.executable,
+                        "-u",
+                        str(zoro_script),
+                        "--max-items",
+                        "0",
+                        "--min-roi",
+                        "15.0",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=21600,
+                )
+                if res.returncode == 0:
+                    logger.info("Zoro.com MRO portal scan pass completed successfully.")
+                    trigger_incremental_sheet_append()
+                else:
+                    logger.warning(f"Zoro scout exited with code {res.returncode}:\n{res.stderr or res.stdout}")
+            finally:
+                release_keepa_exclusive_lock(lock_fh)
         except Exception as e:
             logger.warning(f"Zoro scout worker exception: {e}")
 
@@ -922,35 +1069,61 @@ def discover_specialty_scrapers():
 
 
 def run_periodic_specialty_scrapers_worker():
-    """Automatically runs all auto-discovered plug-and-play web distributor scrapers every 12h."""
+    """Automatically runs all auto-discovered plug-and-play web distributor scrapers sequentially every 12h."""
     logger.info(f"Periodic Plug-and-Play Web Scrapers ACTIVE (Interval: {SPECIALTY_INTERVAL_SECONDS}s).")
     time.sleep(150)
 
     while True:
+        gate_active, gate_reason = is_keepa_priority_gate_active()
+        if gate_active:
+            logger.info(f"Deferring specialty scrapers: {gate_reason}. Rechecking in 180s...")
+            time.sleep(180)
+            continue
+
+        other_active, other_reason = is_another_keepa_worker_running()
+        if other_active:
+            logger.info(f"Deferring specialty scrapers: {other_reason}. Rechecking in 180s...")
+            time.sleep(180)
+            continue
+
         active = discover_specialty_scrapers()
         if not active:
             logger.info("No tools/scrape_*.py scripts found. Specialty scraper worker in standby.")
             time.sleep(SPECIALTY_INTERVAL_SECONDS)
             continue
 
-        logger.info(f"Running {len(active)} discovered distributor scraper(s): {[n for n, _ in active]}")
-        for name, script_path in active:
-            try:
-                logger.info(f"Running scheduled live web scrape pass for {name} ({script_path.name})...")
-                res = subprocess.run(
-                    [sys.executable, "-u", str(script_path)],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=3600,
-                )
-                if res.returncode == 0:
-                    logger.info(f"{name} live catalog scrape completed; CSV queued for auto-normalization.")
-                else:
-                    logger.warning(f"{name} scraper exited with code {res.returncode}:\n{res.stderr or res.stdout}")
-            except Exception as exc:
-                logger.warning(f"{name} scraper exception: {exc}")
-            time.sleep(65)
+        lock_fh = acquire_keepa_exclusive_lock("periodic_specialty_scrapers")
+        if lock_fh is None:
+            logger.info("Deferring specialty scrapers: Keepa exclusive lock held. Rechecking in 180s...")
+            time.sleep(180)
+            continue
+
+        try:
+            logger.info(f"Running {len(active)} discovered distributor scraper(s) sequentially: {[n for n, _ in active]}")
+            for name, script_path in active:
+                gate_now, gate_msg = is_keepa_priority_gate_active()
+                if gate_now:
+                    logger.info(f"Pausing specialty scraper loop before {name}: {gate_msg}")
+                    break
+
+                try:
+                    logger.info(f"Running scheduled live web scrape pass for {name} ({script_path.name})...")
+                    res = subprocess.run(
+                        [sys.executable, "-u", str(script_path)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=3600,
+                    )
+                    if res.returncode == 0:
+                        logger.info(f"{name} live catalog scrape completed; CSV queued for auto-normalization.")
+                    else:
+                        logger.warning(f"{name} scraper exited with code {res.returncode}:\n{res.stderr or res.stdout}")
+                except Exception as exc:
+                    logger.warning(f"{name} scraper exception: {exc}")
+                time.sleep(65)
+        finally:
+            release_keepa_exclusive_lock(lock_fh)
 
         time.sleep(SPECIALTY_INTERVAL_SECONDS)
 
@@ -967,19 +1140,40 @@ def run_periodic_beauty_multipack_worker():
 
     while True:
         try:
-            logger.info("Running scheduled Keepa + Marlo Beauty 0-FBA Multipack sweep...")
-            res = subprocess.run(
-                [sys.executable, "-u", str(beauty_script), "--max-asins", "120"],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=600,
-            )
-            if res.returncode == 0:
-                logger.info("Beauty Multipack sweep completed successfully.")
-                trigger_incremental_sheet_append()
-            else:
-                logger.warning(f"Beauty Multipack scout exited with code {res.returncode}:\n{res.stderr or res.stdout}")
+            gate_active, gate_reason = is_keepa_priority_gate_active()
+            if gate_active:
+                logger.info(f"Deferring Beauty Multipack sweep: {gate_reason}. Rechecking in 180s...")
+                time.sleep(180)
+                continue
+
+            other_active, other_reason = is_another_keepa_worker_running("beauty_multipack_scout.py")
+            if other_active:
+                logger.info(f"Deferring Beauty Multipack sweep: {other_reason}. Rechecking in 180s...")
+                time.sleep(180)
+                continue
+
+            lock_fh = acquire_keepa_exclusive_lock("beauty_multipack_scout.py")
+            if lock_fh is None:
+                logger.info("Deferring Beauty Multipack sweep: Keepa exclusive lock held. Rechecking in 180s...")
+                time.sleep(180)
+                continue
+
+            try:
+                logger.info("Running scheduled Keepa + Marlo Beauty 0-FBA Multipack sweep...")
+                res = subprocess.run(
+                    [sys.executable, "-u", str(beauty_script), "--max-asins", "120"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=600,
+                )
+                if res.returncode == 0:
+                    logger.info("Beauty Multipack sweep completed successfully.")
+                    trigger_incremental_sheet_append()
+                else:
+                    logger.warning(f"Beauty Multipack scout exited with code {res.returncode}:\n{res.stderr or res.stdout}")
+            finally:
+                release_keepa_exclusive_lock(lock_fh)
         except Exception as exc:
             logger.warning(f"Beauty Multipack worker exception: {exc}")
 
@@ -1163,7 +1357,7 @@ def spawn_worker(cmd_args: list, log_file: Path) -> subprocess.Popen:
 
 
 def main():
-    logger.info(f"Initializing Master Pipeline Orchestrator v7.9.8 (DATA_DIR={DATA_DIR} | Webhook={get_verified_webhook_url()})...")
+    logger.info(f"Initializing Master Pipeline Orchestrator v7.9.9 (DATA_DIR={DATA_DIR} | Webhook={get_verified_webhook_url()})...")
 
     load_ip_blocklist_cached()
 
@@ -1207,19 +1401,37 @@ def main():
         ("SPAPIRestrictionsDaemon", [sys.executable, "-u", str(ROOT_DIR / "tools" / "sp_api_restrictions_daemon.py"), "--loop", "--max-brands", "100"], SP_API_RESTRICTIONS_LOG_FILE),
     ]
     procs = {name: None for name, _, _ in workers}
+    keepa_bound_workers = {"ReverseAmazonHunter"}
 
     while True:
         try:
+            gate_active, gate_reason = is_keepa_priority_gate_active()
+            other_keepa, other_reason = is_another_keepa_worker_running()
+
             for name, cmd, log_f in workers:
                 script_path = Path(cmd[2])
-                if script_path.exists():
-                    p = procs[name]
-                    if p is None or p.poll() is not None:
-                        if p is not None:
-                            logger.warning(f"{name} exited with code {p.poll()}. Respawning in 5s...")
-                            time.sleep(5)
-                        logger.info(f"Starting child worker: {name} -> logging to {log_f.name}")
-                        procs[name] = spawn_worker(cmd, log_f)
+                if not script_path.exists():
+                    continue
+
+                p = procs[name]
+                if name in keepa_bound_workers and (gate_active or other_keepa):
+                    if p is not None and p.poll() is None:
+                        reason = gate_reason if gate_active else other_reason
+                        logger.info(f"Pausing {name} to prevent Keepa token bleed ({reason}).")
+                        p.terminate()
+                        try:
+                            p.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            p.kill()
+                        procs[name] = None
+                    continue
+
+                if p is None or p.poll() is not None:
+                    if p is not None:
+                        logger.warning(f"{name} exited with code {p.poll()}. Respawning in 5s...")
+                        time.sleep(5)
+                    logger.info(f"Starting child worker: {name} -> logging to {log_f.name}")
+                    procs[name] = spawn_worker(cmd, log_f)
 
             time.sleep(30)
 
