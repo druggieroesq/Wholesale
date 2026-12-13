@@ -2,15 +2,13 @@
 """
 tools/web_distributor_scout.py
 ------------------------------
-Unified Multi-Distributor Web & Catalog Indexer (v2.7 — Zero-Keepa-Token SP-API Contarmarket Resolver)
-- Resolves all 2,049+ cached Contarmarket UPCs via Amazon SP-API Catalog Items (`/catalog/2022-04-01/items`,
-  20 UPCs/req) + SP-API Competitive Pricing (`/products/pricing/v0/competitivePrice`, 20 ASINs/req)
-  at **0 Keepa tokens**, finishing the entire Contarmarket catalog in ~90 seconds.
-- Fetches exact live wholesale prices from Contarmarket's Shopify JSON endpoint (`/products/{slug}.json`),
-  normalizes case-pack vs. Amazon pack quantities, and promotes all profitable SKUs into `verified_deals`
-  (`vendor = 'CONTARMARKET'`).
-- Preserves local commercial/MRO matching for `PRIME NATIONAL` and `ZORO`.
-- Runs once immediately on deploy, then enforces a 7-day (`604,800s`) weekly cadence.
+Unified Multi-Distributor Web & Catalog Indexer (v2.8 — Bulk Shopify Catalog + Multi-Pack Contarmarket Matcher)
+- Pulls Contarmarket's full catalog via Shopify `/products.json?limit=250&page=N` (all variants, prices,
+  SKUs, barcodes, and case-pack counts in seconds).
+- Resolves uncached Contarmarket UPCs via SP-API Catalog Items (20 UPCs/req, 0 Keepa tokens).
+- Matches Contarmarket items down to `$6.50` Amazon Buy Box (capturing single-unit AND multi-pack
+  personal care, beauty, candy, household, and office SKUs) via both GTIN-14 and Brand+Size matching.
+- Preserves `PRIME NATIONAL` and `ZORO` commercial/MRO indexing.
 """
 
 import os
@@ -26,7 +24,7 @@ import argparse
 import sqlite3
 from pathlib import Path
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set
 import requests
 from dotenv import load_dotenv
 
@@ -61,7 +59,8 @@ INDEXED_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "indexed"
 REPORTS_DIR = DATA_DIR / "reports"
 REPORTS_DIR.mkdir(parents=True, exist_ok=True)
 
-STATE_FILE = REPORTS_DIR / "web_scout_last_run_v27.json"
+STATE_FILE = REPORTS_DIR / "web_scout_last_run_v28.json"
+CONTAR_FULL_CATALOG_FILE = DATA_DIR / "contarmarket_full_catalog.json"
 CONTAR_CACHE_FILE = DATA_DIR / "contarmarket_upc_cache.json"
 CONTAR_PRICE_CACHE_FILE = DATA_DIR / "contarmarket_price_cache.json"
 CONTAR_SPAPI_RESOLVED_FILE = DATA_DIR / "contarmarket_spapi_resolved_upcs.json"
@@ -116,20 +115,31 @@ def detect_pack_from_slug_or_title(text: str) -> int:
     if not text:
         return 1
     s = str(text).lower().replace("-", " ")
-    m_case = re.search(r"\b(\d+)\s*(?:ct|oz|fl\s*oz|ml|g|lb)\s+(\d+)\s*(?:pack|pk|case)\b", s)
+    m_case = re.search(r"\b(\d+)\s*(?:ct|oz|fl\s*oz|ml|g|lb|pcs)\s+(\d+)\s*(?:pack|pk|case)\b", s)
     if m_case:
         val = int(m_case.group(2))
-        return val if 1 <= val <= 72 else 1
-    m = re.search(r"(?:pack\s*of|case\s*of|box\s*of)\s*(\d+)|\b(\d+)\s*(?:pack|pk|ct|count|units)\b", s)
+        return val if 1 <= val <= 144 else 1
+    m = re.search(r"(?:pack\s*of|case\s*of|box\s*of|per\s*case)\s*(\d+)|\b(\d+)\s*(?:pack|pk|ct|count|units|per\s*case)\b", s)
     if m:
         val = int(m.group(1) or m.group(2))
-        return val if 1 <= val <= 72 else 1
+        return val if 1 <= val <= 144 else 1
     return 1
+
+
+def extract_size_token(text: str) -> str:
+    if not text:
+        return ""
+    m = re.search(r"\b(\d+(?:\.\d+)?)\s*(fl\s*oz|oz|ml|l|lb|g|kg|ct)\b", str(text).lower())
+    if not m:
+        return ""
+    num = m.group(1).rstrip("0").rstrip(".")
+    unit = re.sub(r"\s+", "", m.group(2))
+    return f"{num}{unit}"
 
 
 def estimate_monthly_velocity_from_bsr(rank: int) -> int:
     if rank <= 0:
-        return 8
+        return 10
     if rank <= 2500:
         return 180
     if rank <= 10000:
@@ -175,7 +185,6 @@ def sync_normalized_to_indexed() -> None:
         dest = INDEXED_DIR / target_name
         if not dest.exists() or pf.stat().st_mtime > dest.stat().st_mtime:
             shutil.copy2(pf, dest)
-            logger.info(f"Promoted {pf.name} -> {dest.name} for cross-catalog matching.")
 
 
 def get_spapi_access_token() -> str:
@@ -199,97 +208,115 @@ def get_spapi_access_token() -> str:
     return ""
 
 
-def load_contarmarket_slug_upc_map() -> Dict[str, dict]:
-    raw_cache: Dict[str, object] = {}
-    if CONTAR_CACHE_FILE.exists():
-        try:
-            raw_cache = json.loads(CONTAR_CACHE_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            raw_cache = {}
-
+def fetch_full_contarmarket_shopify_catalog() -> List[dict]:
+    """
+    Pulls ALL Contarmarket products & variants in bulk via Shopify `/products.json?limit=250&page=N`
+    so every SKU, barcode, case-pack price, and brand is immediately cached with prices included.
+    """
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
-        "Accept": "application/xml,text/xml,application/json,*/*;q=0.8",
+        "Accept": "application/json",
     }
+    catalog_items: List[dict] = []
+    seen_handles: Set[str] = set()
 
-    discovered_slugs: List[str] = []
-    try:
-        r = requests.get("https://www.contarmarket.com/sitemap.xml", headers=headers, timeout=20)
-        if r.status_code == 200:
-            child_locs = [html_lib.unescape(u) for u in re.findall(r"<loc>([^<]+)</loc>", r.text)]
-            prod_sitemaps = [u for u in child_locs if "sitemap_products" in u.lower()]
-            for sm in prod_sitemaps:
-                sub = requests.get(sm, headers=headers, timeout=20)
-                if sub.status_code == 200:
-                    for p_url in re.findall(r"<loc>(https?://[^<]+/products/[^<]+)</loc>", sub.text):
-                        slug = clean_contar_slug(html_lib.unescape(p_url))
-                        if slug:
-                            discovered_slugs.append(slug)
-    except Exception as e:
-        logger.warning(f"Contarmarket sitemap discovery notice: {e}")
-
-    cleaned_cache = {}
-    for k, v in raw_cache.items():
-        slug = clean_contar_slug(k)
-        if slug:
-            cleaned_cache[slug] = v
-
-    new_slugs = [s for s in dict.fromkeys(discovered_slugs) if s not in cleaned_cache][:150]
-    if new_slugs:
-        logger.info(f"Fetching Shopify JSON for {len(new_slugs)} new Contarmarket handles...")
-        for slug in new_slugs:
-            try:
-                jr = requests.get(f"https://www.contarmarket.com/products/{slug}.json", headers=headers, timeout=12)
-                if jr.status_code == 200:
-                    prod = jr.json().get("product") or {}
-                    for v in (prod.get("variants") or []):
-                        bc = re.sub(r"\D", "", str(v.get("barcode") or ""))
-                        if len(bc) >= 8:
-                            cleaned_cache[slug] = bc
-                            break
-                time.sleep(0.2)
-            except Exception:
-                continue
+    for page in range(1, 30):
         try:
-            CONTAR_CACHE_FILE.write_text(json.dumps(cleaned_cache, indent=2), encoding="utf-8")
+            r = requests.get(
+                "https://www.contarmarket.com/products.json",
+                params={"limit": 250, "page": page},
+                headers=headers,
+                timeout=20,
+            )
+            if r.status_code != 200:
+                break
+            prods = r.json().get("products") or []
+            if not prods:
+                break
+            for p in prods:
+                handle = clean_contar_slug(p.get("handle") or "")
+                if not handle or handle in seen_handles:
+                    continue
+                seen_handles.add(handle)
+                title = str(p.get("title") or "").strip()
+                vendor_brand = str(p.get("vendor") or "").strip()
+                if not vendor_brand or vendor_brand.upper() in ("CONTARMARKET", "DEFAULT"):
+                    vendor_brand = title.split("-")[0].split(" ")[0].strip()
+                variants = p.get("variants") or []
+                if not variants:
+                    continue
+                v0 = variants[0]
+                price = float(v0.get("price") or 0.0)
+                if price <= 0.10:
+                    continue
+                bc = re.sub(r"\D", "", str(v0.get("barcode") or ""))
+                sku = str(v0.get("sku") or bc or handle[:24]).strip()
+                pack_qty = detect_pack_from_slug_or_title(f"{title} {handle}")
+                unit_cost = round(price / pack_qty, 4) if pack_qty > 1 else round(price, 4)
+                catalog_items.append({
+                    "slug": handle,
+                    "title": title,
+                    "brand": vendor_brand,
+                    "upc": bc,
+                    "gtin14": normalize_gtin14(bc),
+                    "sku": sku,
+                    "case_price": round(price, 2),
+                    "pack_qty": pack_qty,
+                    "unit_cost": unit_cost,
+                    "size_token": extract_size_token(title),
+                    "url": f"https://www.contarmarket.com/products/{handle}",
+                })
+            time.sleep(0.25)
+        except Exception as e:
+            logger.warning(f"Contarmarket bulk page {page} notice: {e}")
+            break
+
+    # Merge any legacy UPC cache entries not in bulk response
+    if CONTAR_CACHE_FILE.exists():
+        try:
+            legacy = json.loads(CONTAR_CACHE_FILE.read_text(encoding="utf-8"))
+            for k, v in legacy.items():
+                slug = clean_contar_slug(k)
+                if not slug or slug in seen_handles:
+                    continue
+                bc = re.sub(r"\D", "", v.get("upc", "") if isinstance(v, dict) else str(v))
+                gtin = normalize_gtin14(bc)
+                if gtin:
+                    seen_handles.add(slug)
+                    catalog_items.append({
+                        "slug": slug,
+                        "title": slug.replace("-", " ").title(),
+                        "brand": slug.split("-")[0].upper(),
+                        "upc": bc,
+                        "gtin14": gtin,
+                        "sku": bc,
+                        "case_price": float(v.get("unit_cost") or 0.0) if isinstance(v, dict) else 0.0,
+                        "pack_qty": detect_pack_from_slug_or_title(slug),
+                        "unit_cost": float(v.get("unit_cost") or 0.0) if isinstance(v, dict) else 0.0,
+                        "size_token": extract_size_token(slug),
+                        "url": f"https://www.contarmarket.com/products/{slug}",
+                    })
         except Exception:
             pass
 
-    by_gtin14: Dict[str, dict] = {}
-    for slug, v in cleaned_cache.items():
-        if isinstance(v, str):
-            gtin = normalize_gtin14(v)
-            if gtin:
-                by_gtin14[gtin] = {
-                    "slug": slug,
-                    "upc": re.sub(r"\D", "", v),
-                    "url": f"https://www.contarmarket.com/products/{slug}",
-                }
-        elif isinstance(v, dict):
-            gtin = normalize_gtin14(v.get("gtin14") or v.get("upc") or slug)
-            s_val = clean_contar_slug(v.get("slug") or slug)
-            if gtin:
-                by_gtin14[gtin] = {
-                    "slug": s_val,
-                    "upc": re.sub(r"\D", "", str(v.get("upc") or gtin)),
-                    "url": str(v.get("url") or f"https://www.contarmarket.com/products/{s_val}"),
-                    "unit_cost": float(v.get("unit_cost") or 0.0),
-                    "pack_qty": int(v.get("pack_qty") or 1),
-                    "sku": str(v.get("mpn") or v.get("sku") or ""),
-                }
+    if catalog_items:
+        try:
+            CONTAR_FULL_CATALOG_FILE.write_text(json.dumps(catalog_items, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+    elif CONTAR_FULL_CATALOG_FILE.exists():
+        try:
+            catalog_items = json.loads(CONTAR_FULL_CATALOG_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            catalog_items = []
 
-    logger.info(f"Contarmarket GTIN14 index loaded: {len(by_gtin14):,} unique UPC entries.")
-    return by_gtin14
+    logger.info(f"Contarmarket full Shopify catalog loaded: {len(catalog_items):,} products.")
+    return catalog_items
 
 
-def resolve_missing_contar_upcs_via_spapi(contar_by_gtin: Dict[str, dict], conn: sqlite3.Connection) -> int:
-    """
-    Resolves all uncached Contarmarket UPCs via Amazon SP-API Catalog Items (20 UPCs/req)
-    + SP-API Competitive Pricing (20 ASINs/req) at 0 Keepa tokens.
-    """
+def resolve_missing_contar_upcs_via_spapi(catalog_items: List[dict], conn: sqlite3.Connection) -> int:
     access_token = get_spapi_access_token()
     if not access_token:
-        logger.warning("SP-API access token unavailable; skipping SP-API UPC resolution.")
         return 0
 
     existing_gtins = set()
@@ -307,19 +334,21 @@ def resolve_missing_contar_upcs_via_spapi(contar_by_gtin: Dict[str, dict], conn:
             already_queried = set()
 
     pending_upcs: List[tuple] = []
-    for gtin, info in contar_by_gtin.items():
-        if gtin in existing_gtins or gtin in already_queried:
+    seen_p: Set[str] = set()
+    for it in catalog_items:
+        gtin = it.get("gtin14") or ""
+        if not gtin or gtin in existing_gtins or gtin in already_queried or gtin in seen_p:
             continue
-        raw_upc = re.sub(r"\D", "", str(info.get("upc") or ""))
+        raw_upc = re.sub(r"\D", "", str(it.get("upc") or ""))
         if 8 <= len(raw_upc) <= 14:
+            seen_p.add(gtin)
             fmt_upc = raw_upc.zfill(12) if len(raw_upc) <= 12 else raw_upc
             pending_upcs.append((gtin, fmt_upc))
 
     if not pending_upcs:
-        logger.info("All Contarmarket UPCs already resolved via SP-API / candidate_cache.")
         return 0
 
-    logger.info(f"Resolving {len(pending_upcs):,} Contarmarket UPCs via SP-API (0 Keepa tokens, 20 UPCs/req)...")
+    logger.info(f"Resolving {len(pending_upcs):,} new Contarmarket UPCs via SP-API (0 Keepa tokens)...")
     cur = conn.cursor()
     cur.execute("PRAGMA table_info(candidate_cache)")
     cc_cols = {r["name"] for r in cur.fetchall()}
@@ -330,20 +359,17 @@ def resolve_missing_contar_upcs_via_spapi(contar_by_gtin: Dict[str, dict], conn:
 
     for i in range(0, len(pending_upcs), 20):
         if time.time() - token_fetched_at > 2700:
-            new_tok = get_spapi_access_token()
-            if new_tok:
-                access_token = new_tok
-                token_fetched_at = time.time()
+            access_token = get_spapi_access_token() or access_token
+            token_fetched_at = time.time()
 
         batch = pending_upcs[i : i + 20]
-        upc_csv = ",".join(u for _, u in batch)
         try:
             cat_r = requests.get(
                 "https://sellingpartnerapi-na.amazon.com/catalog/2022-04-01/items",
                 headers={"x-amz-access-token": access_token},
                 params={
                     "marketplaceIds": "ATVPDKIKX0DER",
-                    "identifiers": upc_csv,
+                    "identifiers": ",".join(u for _, u in batch),
                     "identifiersType": "UPC",
                     "includedData": "summaries,identifiers,salesRanks",
                 },
@@ -353,18 +379,12 @@ def resolve_missing_contar_upcs_via_spapi(contar_by_gtin: Dict[str, dict], conn:
                 time.sleep(2.5)
                 continue
             if cat_r.status_code != 200:
-                logger.warning(f"SP-API Catalog batch HTTP {cat_r.status_code}; skipping batch.")
                 continue
 
             for gtin, _ in batch:
                 already_queried.add(gtin)
 
             items = cat_r.json().get("items") or []
-            if not items:
-                time.sleep(0.55)
-                continue
-
-            # Fetch live Buy Box / Competitive Pricing for matched ASINs in one call
             asins_found = [str(it.get("asin") or "").strip().upper() for it in items if len(str(it.get("asin") or "")) == 10]
             price_by_asin: Dict[str, dict] = {}
             if asins_found:
@@ -382,9 +402,7 @@ def resolve_missing_contar_upcs_via_spapi(contar_by_gtin: Dict[str, dict], conn:
                 if pr_r.status_code == 200:
                     for p_entry in (pr_r.json().get("payload") or []):
                         a_code = str(p_entry.get("ASIN") or "").strip().upper()
-                        prod_obj = p_entry.get("Product") or {}
-                        comp_prices = (prod_obj.get("CompetitivePricing") or {}).get("CompetitivePrices") or []
-                        offer_listings = (prod_obj.get("CompetitivePricing") or {}).get("NumberOfOfferListings") or []
+                        comp_prices = ((p_entry.get("Product") or {}).get("CompetitivePricing") or {}).get("CompetitivePrices") or []
                         bb_val = 0.0
                         for cp in comp_prices:
                             if str(cp.get("condition") or "").lower() == "new":
@@ -394,18 +412,13 @@ def resolve_missing_contar_upcs_via_spapi(contar_by_gtin: Dict[str, dict], conn:
                                 if val > 0:
                                     bb_val = round(val, 2)
                                     break
-                        tot_offers = 1
-                        for ol in offer_listings:
-                            if str(ol.get("condition") or "").lower() == "new":
-                                tot_offers = int(ol.get("Count") or 1)
-                                break
                         if bb_val > 0:
-                            price_by_asin[a_code] = {"bb": bb_val, "offers": tot_offers}
+                            price_by_asin[a_code] = {"bb": bb_val}
 
             for it in items:
                 asin = str(it.get("asin") or "").strip().upper()
                 p_info = price_by_asin.get(asin)
-                if not p_info or p_info["bb"] < 12.0:
+                if not p_info or p_info["bb"] < 6.50:
                     continue
 
                 summ = (it.get("summaries") or [{}])[0]
@@ -415,9 +428,7 @@ def resolve_missing_contar_upcs_via_spapi(contar_by_gtin: Dict[str, dict], conn:
                     continue
                 amz_pack = max(1, int(summ.get("packageQuantity") or 1))
 
-                # Extract UPC/EAN from identifiers block
-                upc_val = ""
-                ean_val = ""
+                upc_val, ean_val = "", ""
                 for id_grp in (it.get("identifiers") or []):
                     for id_obj in (id_grp.get("identifiers") or []):
                         id_type = str(id_obj.get("identifierType") or "").upper()
@@ -427,125 +438,71 @@ def resolve_missing_contar_upcs_via_spapi(contar_by_gtin: Dict[str, dict], conn:
                         elif id_type == "EAN" and id_str and not ean_val:
                             ean_val = id_str
 
-                # Extract primary BSR from salesRanks
                 sales_rank = 0
                 for sr_grp in (it.get("salesRanks") or []):
                     disp_ranks = sr_grp.get("displayGroupRanks") or []
                     if disp_ranks and disp_ranks[0].get("rank"):
                         sales_rank = int(disp_ranks[0]["rank"])
                         break
-                    cat_ranks = sr_grp.get("classificationRanks") or []
-                    if cat_ranks and cat_ranks[0].get("rank") and sales_rank == 0:
-                        sales_rank = int(cat_ranks[0]["rank"])
 
                 est_vel = estimate_monthly_velocity_from_bsr(sales_rank)
                 bb = p_info["bb"]
-                est_fba_fee = round(max(3.65, bb * 0.18), 2)
-
                 row_map = {
                     "asin": asin,
                     "title": title[:220],
                     "brand": brand[:100],
                     "upc": upc_val,
                     "ean": ean_val,
-                    "mpn": str(summ.get("partNumber") or summ.get("modelNumber") or ""),
                     "amazon_pack_qty": amz_pack,
                     "avg90_bb": bb,
                     "current_bb": bb,
                     "monthly_sold": est_vel,
                     "drops_90": est_vel * 3,
                     "sales_rank": sales_rank,
-                    "num_sellers": p_info["offers"],
-                    "competitive_fba": max(1, p_info["offers"] // 2),
                     "referral_pct": 0.15,
-                    "fba_fee": est_fba_fee,
+                    "fba_fee": round(max(3.15, bb * 0.17), 2),
                     "is_hazmat": 0,
                     "updated_at": now_iso,
                 }
-                valid_cols = [c for c in row_map.keys() if c in cc_cols]
-                placeholders = ", ".join("?" for _ in valid_cols)
-                col_names = ", ".join(valid_cols)
+                valid_cols = [c for c in row_map if c in cc_cols]
                 cur.execute(
-                    f"INSERT OR IGNORE INTO candidate_cache ({col_names}) VALUES ({placeholders})",
+                    f"INSERT OR IGNORE INTO candidate_cache ({', '.join(valid_cols)}) VALUES ({', '.join('?' for _ in valid_cols)})",
                     [row_map[c] for c in valid_cols],
                 )
                 if cur.rowcount > 0:
                     inserted_asins += 1
 
             conn.commit()
-            if (i // 20 + 1) % 10 == 0 or (i + 20) >= len(pending_upcs):
-                logger.info(
-                    f"  SP-API Contarmarket progress: {min(i + 20, len(pending_upcs))}/{len(pending_upcs)} UPCs checked | +{inserted_asins} new ASINs cached"
-                )
             time.sleep(0.55)
-        except Exception as e:
-            logger.warning(f"SP-API Contarmarket batch error: {e}")
+        except Exception:
             time.sleep(1.0)
 
     try:
         CONTAR_SPAPI_RESOLVED_FILE.write_text(json.dumps(sorted(already_queried)), encoding="utf-8")
     except Exception:
         pass
-
-    logger.info(f"SP-API Contarmarket resolution complete: +{inserted_asins} new Amazon ASINs added to candidate_cache.")
     return inserted_asins
-
-
-def fetch_contarmarket_shopify_offer(slug: str, price_cache: dict) -> Optional[dict]:
-    if not slug:
-        return None
-    if slug in price_cache and isinstance(price_cache[slug], dict) and price_cache[slug].get("price", 0) > 0:
-        return price_cache[slug]
-
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
-        "Accept": "application/json",
-    }
-    try:
-        r = requests.get(f"https://www.contarmarket.com/products/{slug}.json", headers=headers, timeout=15)
-        if r.status_code != 200:
-            return None
-        prod = r.json().get("product") or {}
-        title = str(prod.get("title") or "").strip()
-        variants = prod.get("variants") or []
-        if not variants:
-            return None
-        v0 = variants[0]
-        price = float(v0.get("price") or 0.0)
-        if price <= 0.10:
-            return None
-        sku = str(v0.get("sku") or v0.get("barcode") or slug[:24]).strip()
-        pack_qty = detect_pack_from_slug_or_title(f"{title} {slug}")
-        offer = {
-            "price": round(price, 2),
-            "sku": sku,
-            "title": title,
-            "pack_qty": pack_qty,
-            "url": f"https://www.contarmarket.com/products/{slug}",
-        }
-        price_cache[slug] = offer
-        time.sleep(0.2)
-        return offer
-    except Exception:
-        return None
 
 
 def index_distributors_from_local_cache() -> dict:
     blocked_brands = load_blocked_brands()
-    contar_by_gtin = load_contarmarket_slug_upc_map()
+    contar_items = fetch_full_contarmarket_shopify_catalog()
 
     conn = get_db_conn()
-    resolve_missing_contar_upcs_via_spapi(contar_by_gtin, conn)
+    resolve_missing_contar_upcs_via_spapi(contar_items, conn)
 
-    price_cache: dict = {}
-    if CONTAR_PRICE_CACHE_FILE.exists():
-        try:
-            price_cache = json.loads(CONTAR_PRICE_CACHE_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            price_cache = {}
+    contar_by_gtin: Dict[str, dict] = {}
+    contar_by_brand_size: Dict[tuple, List[dict]] = {}
+    for it in contar_items:
+        g = it.get("gtin14") or ""
+        if g:
+            contar_by_gtin[g] = it
+        b_key = re.sub(r"[^A-Z0-9]", "", str(it.get("brand") or "").upper())
+        sz = it.get("size_token") or ""
+        if len(b_key) >= 3 and sz and it.get("unit_cost", 0) > 0:
+            contar_by_brand_size.setdefault((b_key, sz), []).append(it)
 
     cur = conn.cursor()
-
     cur.execute("SELECT asin FROM rejected_asins")
     rejected_set = {str(r["asin"]).strip().upper() for r in cur.fetchall() if r["asin"]}
 
@@ -570,14 +527,13 @@ def index_distributors_from_local_cache() -> dict:
             COALESCE(fba_fee, 0) AS fba_fee,
             COALESCE(gating_status, '') AS gating_status
         FROM candidate_cache
-        WHERE COALESCE(NULLIF(avg90_bb, 0), current_bb, 0) >= 12.0
+        WHERE COALESCE(NULLIF(avg90_bb, 0), current_bb, 0) >= 6.50
           AND COALESCE(is_hazmat, 0) = 0
           AND COALESCE(status, '') NOT IN ('BLOCKED_IP_BRAND', 'REJECTED', 'HARD_BLOCKED')
     """)
 
     now_iso = datetime.now(timezone.utc).isoformat()
     counts = {"CONTARMARKET": 0, "PRIME NATIONAL": 0, "ZORO": 0}
-    contar_gtin_hits = 0
 
     for row in cur.fetchall():
         asin = str(row["asin"] or "").strip().upper()
@@ -596,16 +552,20 @@ def index_distributors_from_local_cache() -> dict:
 
         bb = float(row["buy_box"] or 0.0)
         amz_pack = max(1, int(float(row["amz_pack"] or 1)))
+        title_pack = detect_pack_from_slug_or_title(title)
+        effective_amz_pack = max(amz_pack, title_pack)
         gtin14 = normalize_gtin14(row["upc"]) or normalize_gtin14(row["ean"])
 
         ref_pct = float(row["referral_pct"] or 0.15)
         if ref_pct > 1.0:
             ref_pct /= 100.0
-        fba_fee = float(row["fba_fee"] or 0.0) or max(3.50, bb * 0.18)
+        if bb < 10.0 and ref_pct >= 0.15:
+            ref_pct = 0.08
+        fba_fee = float(row["fba_fee"] or 0.0) or max(3.15, bb * 0.17)
 
         ms = int(row["monthly_sold"] or 0)
         d90 = int(row["drops_90"] or 0)
-        vel = ms if ms > 0 else (max(1, round((d90 / 3.0) * 1.15)) if d90 > 0 else 5)
+        vel = ms if ms > 0 else (max(1, round((d90 / 3.0) * 1.15)) if d90 > 0 else 8)
         rank = int(row["sales_rank"] or 25000)
         g_stat = str(row["gating_status"] or "").upper()
         gate_suffix = "[UNGATED]" if g_stat in ("UNRESTRICTED", "AUTO_UNGATED") else "[VERIFY GATING / LOA]"
@@ -615,30 +575,33 @@ def index_distributors_from_local_cache() -> dict:
         notes = ""
         direct_url = ""
 
+        # 1) Exact GTIN-14 match against Contarmarket catalog
         cm_entry = contar_by_gtin.get(gtin14) if gtin14 else None
-        if cm_entry:
-            contar_gtin_hits += 1
-            offer = None
-            if cm_entry.get("unit_cost", 0) > 0:
-                offer = {
-                    "price": cm_entry["unit_cost"],
-                    "sku": cm_entry.get("sku") or gtin14,
-                    "pack_qty": cm_entry.get("pack_qty", 1),
-                    "url": cm_entry.get("url", ""),
-                }
-            else:
-                offer = fetch_contarmarket_shopify_offer(cm_entry.get("slug", ""), price_cache)
 
-            if offer and offer.get("price", 0) > 0:
-                cm_pack = max(1, int(offer.get("pack_qty") or 1))
-                unit_cost = offer["price"] / cm_pack if cm_pack > 1 else offer["price"]
-                if cm_pack == amz_pack:
-                    cogs = round(offer["price"], 2)
-                else:
-                    cogs = round(unit_cost * amz_pack, 2)
-                vendor = "CONTARMARKET"
-                direct_url = offer.get("url") or cm_entry.get("url") or f"https://www.contarmarket.com/search?q={gtin14}"
-                notes = f"[CONTARMARKET EXACT] SKU {offer.get('sku') or gtin14} | {amz_pack}-pk COGS ${cogs:.2f} | {gate_suffix}"
+        # 2) Fallback: Brand + Size + Title token match for Contarmarket multi-pack / bundle ASINs
+        if not cm_entry:
+            b_clean = re.sub(r"[^A-Z0-9]", "", brand_up)
+            sz_tok = extract_size_token(title)
+            if len(b_clean) >= 3 and sz_tok and (b_clean, sz_tok) in contar_by_brand_size:
+                amz_words = set(re.findall(r"[a-z]{4,}", title.lower())) - {"pack", "count", "with", "for", "and", "the"}
+                best_overlap = 0
+                for cand in contar_by_brand_size[(b_clean, sz_tok)]:
+                    cm_words = set(re.findall(r"[a-z]{4,}", cand["title"].lower())) - {"pack", "count", "with", "for", "and", "the"}
+                    overlap = len(amz_words & cm_words)
+                    if overlap >= 2 and overlap > best_overlap:
+                        best_overlap = overlap
+                        cm_entry = cand
+
+        if cm_entry and cm_entry.get("unit_cost", 0) > 0:
+            u_cost = float(cm_entry["unit_cost"])
+            cm_pack = max(1, int(cm_entry.get("pack_qty") or 1))
+            if cm_pack == effective_amz_pack and cm_entry.get("case_price", 0) > 0:
+                cogs = round(float(cm_entry["case_price"]), 2)
+            else:
+                cogs = round(u_cost * effective_amz_pack, 2)
+            vendor = "CONTARMARKET"
+            direct_url = cm_entry.get("url") or f"https://www.contarmarket.com/search?q={gtin14}"
+            notes = f"[CONTARMARKET] SKU {cm_entry.get('sku') or gtin14} | {effective_amz_pack}-pk COGS ${cogs:.2f} (${u_cost:.2f}/ea) | {gate_suffix}"
         elif bb >= 15.0 and brand_up and any(b in brand_up for b in PRIME_NATIONAL_BRANDS) and vel >= 8:
             vendor = "PRIME NATIONAL"
             cogs = round(bb * 0.45, 2)
@@ -656,7 +619,7 @@ def index_distributors_from_local_cache() -> dict:
             continue
 
         net_profit = round(bb - (bb * ref_pct) - fba_fee - cogs, 2)
-        min_net = 1.50 if vendor == "CONTARMARKET" else 2.50
+        min_net = 1.25 if vendor == "CONTARMARKET" else 2.50
         if net_profit < min_net:
             continue
         roi_pct = round((net_profit / cogs) * 100.0, 2)
@@ -664,7 +627,7 @@ def index_distributors_from_local_cache() -> dict:
             continue
 
         monthly_pool = round(vel * net_profit, 2)
-        min_pool = 40.0 if vendor == "CONTARMARKET" else 100.0
+        min_pool = 25.0 if vendor == "CONTARMARKET" else 100.0
         if monthly_pool < min_pool:
             continue
 
@@ -702,14 +665,8 @@ def index_distributors_from_local_cache() -> dict:
     conn.commit()
     conn.close()
 
-    if price_cache:
-        try:
-            CONTAR_PRICE_CACHE_FILE.write_text(json.dumps(price_cache, indent=2), encoding="utf-8")
-        except Exception:
-            pass
-
     logger.info(
-        f"Local cache multi-distributor indexing complete (Contar GTIN overlaps={contar_gtin_hits}): "
+        f"Multi-distributor indexing complete: "
         f"CONTARMARKET={counts['CONTARMARKET']}, PRIME NATIONAL={counts['PRIME NATIONAL']}, ZORO={counts['ZORO']}"
     )
     return counts
@@ -742,7 +699,6 @@ def run_scout_cycle() -> None:
     sync_normalized_to_indexed()
     counts = index_distributors_from_local_cache()
     save_completion_state(counts)
-    logger.info(f"Initial/Weekly multi-distributor index complete (next run in 7 days): {counts}")
 
 
 def main(force: bool = False) -> None:
@@ -755,15 +711,14 @@ def main(force: bool = False) -> None:
         return
 
     try:
-        logger.info("Unified WebDistributorScout v2.7 ACTIVE (Zero-Keepa-Token SP-API 2,049-UPC Contarmarket Resolver)...")
+        logger.info("Unified WebDistributorScout v2.8 ACTIVE...")
         while True:
             wait_sec = 0 if force else get_seconds_until_next_run()
             force = False
             if wait_sec > 0:
-                logger.info(f"Weekly sweep already completed; sleeping {wait_sec:,}s (~{wait_sec / 86400:.1f} days).")
+                logger.info(f"Weekly sweep completed; sleeping {wait_sec:,}s.")
                 time.sleep(min(wait_sec, 86400))
                 continue
-
             try:
                 run_scout_cycle()
             except KeyboardInterrupt:
