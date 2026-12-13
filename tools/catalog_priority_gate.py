@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
 """
-tools/catalog_priority_gate.py
-------------------------------
-Universal Distributor-First Priority Gate (v2.0):
-Automatically detects and prioritizes EVERY new catalog or scraper output across the entire container:
-1. Scans ALL catalog & scraper output locations under `/app/data/` (`incoming/`, `normalized/`, `indexed/`,
-   `*_full_catalog.json`, `*_upc_cache.json`, `*_parsed_cache.db`, `.csv`, `.xlsx`, `.parquet`).
-2. Watches `/app/tools/` for any newly added distributor scraper/matcher script (`*scout*.py`, `*scraper*.py`,
-   `*matcher*.py`, `*catalog*.py`) and automatically executes it once to harvest its catalog.
-3. Monitors SQLite (`verified_deals` & `candidate_cache`) for any newly inserted distributor rows that have
-   not yet been verified via SP-API + Keepa (`avg90_bb = 0` or `drops_90 = 0`), automatically queuing them.
-4. Immediately activates `priority_catalog_gate_state.json` (`"active": true`), pausing background discovery
-   daemons (`reverse_amazon_finder.py`, `weekly_catalog_refresh.py`) until 100% of every new catalog/scraper
-   output has been checked by SP-API + Keepa, scored into `verified_deals`, and synced to Google Sheets.
+tools/catalog_priority_gate.py (v2.1)
+-------------------------------------
+Universal Distributor-First Priority Gate & Auto-Discovery Watcher:
+1. Drains pending SQLite `catalog_ingest_queue` rows FIRST every cycle (SP-API -> Keepa ->
+   verified_deals -> Google Sheet) so queued catalogs like EEDISTRIBUTION never wait
+   behind subprocess script timeouts.
+2. Promotes qualified deals incrementally every 100 Keepa-hydrated ASINs instead of
+   holding the entire batch in memory until the end.
+3. Scans `/app/data/` for new/modified distributor catalogs (permanently excluding
+   purged CONTOUR files and restricted-skip logs).
+4. Coordinates with background searchers via `priority_catalog_gate_state.json`.
 """
 
 import os
@@ -51,41 +49,39 @@ elif Path("/app/data").exists():
 else:
     DATA_DIR = ROOT_DIR / "data"
 
-TOOLS_DIR = ROOT_DIR / "tools"
 DB_PATH = os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db"))
+TOOLS_DIR = ROOT_DIR / "tools"
+BLOCKLIST_PATH = DATA_DIR / "ip_blocklist.json"
+PRIORITY_LOCK_STATE = DATA_DIR / "priority_catalog_gate_state.json"
+INGESTED_REGISTRY = DATA_DIR / "catalog_priority_ingested_registry.json"
+
+LWA_CLIENT_ID = (os.getenv("SP_API_CLIENT_ID") or os.getenv("LWA_CLIENT_ID") or "").strip()
+LWA_CLIENT_SECRET = (os.getenv("SP_API_CLIENT_SECRET") or os.getenv("LWA_CLIENT_SECRET") or "").strip()
+LWA_REFRESH_TOKEN = (os.getenv("SP_API_REFRESH_TOKEN") or os.getenv("LWA_REFRESH_TOKEN") or "").strip()
 KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "").strip()
-LWA_CLIENT_ID = (os.getenv("LWA_CLIENT_ID") or os.getenv("SP_API_CLIENT_ID") or "").strip()
-LWA_CLIENT_SECRET = (os.getenv("LWA_CLIENT_SECRET") or os.getenv("SP_API_CLIENT_SECRET") or "").strip()
-LWA_REFRESH_TOKEN = (os.getenv("LWA_REFRESH_TOKEN") or os.getenv("SP_API_REFRESH_TOKEN") or "").strip()
-BLOCKLIST_PATH = Path(os.getenv("IP_BLOCKLIST_PATH", str(DATA_DIR / "ip_blocklist.json")))
 
 CATALOG_SEARCH_ROOTS = [
     DATA_DIR / "catalogs",
     DATA_DIR,
 ]
-for d in [DATA_DIR / "catalogs" / "incoming", DATA_DIR / "catalogs" / "wholesale_catalogs" / "incoming"]:
-    d.mkdir(parents=True, exist_ok=True)
-
-PRIORITY_LOCK_STATE = DATA_DIR / "priority_catalog_gate_state.json"
-INGESTED_REGISTRY = DATA_DIR / "ingested_catalogs_registry.json"
 
 IGNORE_DATA_FILES = {
-    "hunter_engine.db",
-    "hunter_engine.db-wal",
-    "hunter_engine.db-shm",
-    "priority_catalog_gate_state.json",
-    "ingested_catalogs_registry.json",
     "ip_blocklist.json",
-    "contarmarket_spapi_resolved_upcs.json",
-    "contarmarket_price_cache.json",
-    "grainger_cookies.json",
+    "priority_catalog_gate_state.json",
+    "catalog_priority_ingested_registry.json",
+    "ferguson_keepa_seen_asins.json",
+    "jb_tools_keepa_seen_asins.json",
+    "ee_marketplace_restricted_skipped.csv",
+    "hunter_engine.db",
+    "gating_cache.db",
 }
 
 IGNORE_TOOL_SCRIPTS = {
     "catalog_priority_gate.py",
+    "push_full_backlog_to_sheet.py",
+    "sp_api_restrictions_daemon.py",
     "reverse_amazon_finder.py",
     "weekly_catalog_refresh.py",
-    "push_full_backlog_to_sheet.py",
     "ungating_and_coverage_bot.py",
 }
 
@@ -144,6 +140,11 @@ def safe_float(val) -> float:
 def infer_vendor_from_name(name: str) -> str:
     stem = Path(name).stem.lower()
     known = {
+        "eedistribution": "EEDISTRIBUTION",
+        "ee_distribution": "EEDISTRIBUTION",
+        "ferguson": "FERGUSON",
+        "jb_tools": "JB TOOLS",
+        "jbtools": "JB TOOLS",
         "imperial": "IMPERIAL DADE",
         "dade": "IMPERIAL DADE",
         "fastenal": "FASTENAL",
@@ -159,7 +160,6 @@ def infer_vendor_from_name(name: str) -> str:
         "marlo": "MARLO BEAUTY",
         "affirma": "AFFIRMA",
         "bci": "BCI",
-        "contour": "CONTOUR",
     }
     for k, v in known.items():
         if k in stem:
@@ -248,7 +248,6 @@ def parse_any_catalog_source(path: Path) -> List[dict]:
                 elif "products" in data and isinstance(data["products"], list):
                     raw_rows = data["products"]
                 else:
-                    # Handle scraper slug->upc/dict caches like `*_upc_cache.json`
                     for k, v in data.items():
                         if isinstance(v, dict):
                             row = dict(v)
@@ -275,7 +274,7 @@ def parse_any_catalog_source(path: Path) -> List[dict]:
 def enqueue_distributor_catalog(vendor: str, items: List[dict]) -> int:
     ensure_priority_queue_schema()
     v_up = str(vendor or "").strip().upper()
-    if not v_up or not items:
+    if not v_up or "CONTOUR" in v_up or not items:
         return 0
 
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -287,6 +286,9 @@ def enqueue_distributor_catalog(vendor: str, items: List[dict]) -> int:
         gtin = normalize_gtin14(it.get("gtin14") or it.get("upc") or it.get("ean"))
         if not gtin:
             continue
+        cost = float(it.get("wholesale_cost") or 0.0)
+        if cost <= 0.05:
+            continue
         raw_upc = re.sub(r"\D", "", str(it.get("upc") or gtin))
         cur.execute("""
             INSERT INTO catalog_ingest_queue (
@@ -296,8 +298,6 @@ def enqueue_distributor_catalog(vendor: str, items: List[dict]) -> int:
                 wholesale_cost = CASE WHEN excluded.wholesale_cost > 0 THEN excluded.wholesale_cost ELSE catalog_ingest_queue.wholesale_cost END,
                 pack_qty = CASE WHEN excluded.pack_qty > 1 THEN excluded.pack_qty ELSE catalog_ingest_queue.pack_qty END,
                 direct_url = COALESCE(NULLIF(excluded.direct_url, ''), catalog_ingest_queue.direct_url),
-                spapi_checked = 0,
-                keepa_checked = 0,
                 updated_at = excluded.updated_at
         """, (
             v_up,
@@ -305,7 +305,7 @@ def enqueue_distributor_catalog(vendor: str, items: List[dict]) -> int:
             raw_upc,
             str(it.get("mpn") or it.get("sku") or "").strip(),
             str(it.get("title") or "").strip()[:200],
-            float(it.get("wholesale_cost") or 0.0),
+            cost,
             max(1, int(it.get("pack_qty") or 1)),
             str(it.get("direct_url") or "").strip(),
             now_iso,
@@ -451,8 +451,8 @@ def _score_verified_deals_for_vendor(vendor: Optional[str] = None) -> int:
         v_name = str(r["vendor"] or "").upper()
         rank = int(r["sales_rank"] or 25000)
         g_stat = str(r["gating_status"] or "").upper()
-        gate_suffix = "[UNGATED]" if g_stat in ("UNRESTRICTED", "AUTO_UNGATED") else "[VERIFY GATING / LOA]"
-        deal_status = "READY_TO_BUY" if g_stat in ("UNRESTRICTED", "AUTO_UNGATED") else "ACTIVE"
+        gate_suffix = "[UNGATED]" if g_stat in ("UNRESTRICTED", "AUTO_UNGATED", "UNGATED") else "[VERIFY GATING / LOA]"
+        deal_status = "READY_TO_BUY" if g_stat in ("UNRESTRICTED", "AUTO_UNGATED", "UNGATED") else "ACTIVE"
         notes = f"[{v_name} CATALOG] UPC {r['gtin14']} | COGS ${cogs:.2f} | {gate_suffix}"
 
         cur.execute("""
@@ -486,7 +486,8 @@ def _score_verified_deals_for_vendor(vendor: Optional[str] = None) -> int:
 
     conn.commit()
     conn.close()
-    logger.info(f"[PRIORITY GATE] Promoted {promoted:,} verified deals for {vendor or 'ALL VENDORS'}.")
+    if promoted > 0:
+        logger.info(f"[PRIORITY GATE] Promoted {promoted:,} verified deals for {vendor or 'ALL VENDORS'}.")
     return promoted
 
 
@@ -509,6 +510,7 @@ def process_entire_priority_queue(vendor: Optional[str] = None) -> dict:
         token_ts = time.time()
         logger.info(f"[PRIORITY GATE] Phase 1 (SP-API): Checking {len(pending_spapi):,} catalog products...")
 
+        matched_total = 0
         for i in range(0, len(pending_spapi), 20):
             if time.time() - token_ts > 2700:
                 access_token = _get_lwa_token() or access_token
@@ -523,19 +525,30 @@ def process_entire_priority_queue(vendor: Optional[str] = None) -> dict:
                 upc_to_rows.setdefault(fmt_u.zfill(14), []).append(r["id"])
                 upcs.append(fmt_u)
 
-            cat_r = requests.get(
-                "https://sellingpartnerapi-na.amazon.com/catalog/2022-04-01/items",
-                headers={"x-amz-access-token": access_token},
-                params={
-                    "marketplaceIds": "ATVPDKIKX0DER",
-                    "identifiers": ",".join(dict.fromkeys(upcs)),
-                    "identifiersType": "UPC",
-                    "includedData": "summaries,identifiers,salesRanks",
-                },
-                timeout=25,
-            )
+            try:
+                cat_r = requests.get(
+                    "https://sellingpartnerapi-na.amazon.com/catalog/2022-04-01/items",
+                    headers={"x-amz-access-token": access_token},
+                    params={
+                        "marketplaceIds": "ATVPDKIKX0DER",
+                        "identifiers": ",".join(dict.fromkeys(upcs)),
+                        "identifiersType": "UPC",
+                        "includedData": "summaries,identifiers,salesRanks",
+                    },
+                    timeout=25,
+                )
+            except Exception as e:
+                logger.warning(f"[PRIORITY GATE] SP-API request error: {e}")
+                time.sleep(2.0)
+                continue
+
             if cat_r.status_code == 429:
                 time.sleep(2.5)
+                continue
+            if cat_r.status_code in (401, 403):
+                access_token = _get_lwa_token() or access_token
+                token_ts = time.time()
+                time.sleep(1.5)
                 continue
             if cat_r.status_code != 200:
                 logger.warning(f"[PRIORITY GATE] SP-API HTTP {cat_r.status_code}; retrying batch...")
@@ -563,6 +576,7 @@ def process_entire_priority_queue(vendor: Optional[str] = None) -> dict:
                 g = r["gtin14"]
                 m = matched_by_gtin.get(g)
                 if m:
+                    matched_total += 1
                     cur.execute(
                         "UPDATE catalog_ingest_queue SET spapi_checked = 1, asin = ?, updated_at = ? WHERE id = ?",
                         (m["asin"], now_iso, r["id"]),
@@ -588,14 +602,17 @@ def process_entire_priority_queue(vendor: Optional[str] = None) -> dict:
 
             conn.commit()
             _refresh_gate_state_file()
+            if (i + 20) % 200 == 0 or (i + 20) >= len(pending_spapi):
+                logger.info(f"[PRIORITY GATE] SP-API progress: {min(i + 20, len(pending_spapi)):,}/{len(pending_spapi):,} checked ({matched_total:,} ASIN matches)")
             time.sleep(0.55)
 
+    keepa_batches = 0
     while True:
         pending_keepa = cur.execute(
             f"""
             SELECT DISTINCT asin FROM catalog_ingest_queue
             WHERE spapi_checked = 1 AND asin != '' AND keepa_checked = 0 {where_v}
-            LIMIT 100
+            LIMIT 25
             """,
             params_v,
         ).fetchall()
@@ -609,13 +626,19 @@ def process_entire_priority_queue(vendor: Optional[str] = None) -> dict:
             break
 
         asins = [r["asin"] for r in pending_keepa]
-        resp = requests.get(
-            "https://api.keepa.com/product",
-            params={"key": KEEPA_API_KEY, "domain": 1, "asin": ",".join(asins), "stats": 90, "history": 0},
-            timeout=45,
-        )
+        try:
+            resp = requests.get(
+                "https://api.keepa.com/product",
+                params={"key": KEEPA_API_KEY, "domain": 1, "asin": ",".join(asins), "stats": 90, "history": 0},
+                timeout=45,
+            )
+        except Exception as e:
+            logger.warning(f"[PRIORITY GATE] Keepa request error: {e}")
+            time.sleep(15)
+            continue
+
         if resp.status_code == 429:
-            logger.info("[PRIORITY GATE] Waiting 65s for Keepa 20-token/min refill...")
+            logger.info("[PRIORITY GATE] Waiting 65s for Keepa token refill...")
             time.sleep(65)
             continue
         if resp.status_code != 200:
@@ -670,7 +693,11 @@ def process_entire_priority_queue(vendor: Optional[str] = None) -> dict:
         )
         conn.commit()
         _refresh_gate_state_file()
+        keepa_batches += 1
         logger.info(f"[PRIORITY GATE] Keepa enriched {len(asins)} catalog ASINs (tokensLeft={tokens_left}).")
+
+        if keepa_batches % 4 == 0:
+            _score_verified_deals_for_vendor(vendor)
 
         if tokens_left < 25:
             logger.info("[PRIORITY GATE] Keepa bucket low (<25); sleeping 65s for refill before next batch...")
@@ -686,13 +713,6 @@ def process_entire_priority_queue(vendor: Optional[str] = None) -> dict:
 
 
 def scan_all_catalogs_and_scrapers() -> int:
-    """
-    1. Scans ALL directories under `DATA_DIR` and `DATA_DIR/catalogs` for any new or modified
-       catalog files or scraper caches (`.csv`, `.xlsx`, `.xls`, `.parquet`, `.json`, `.db`).
-    2. Scans `TOOLS_DIR` for any newly added scraper/matcher scripts (`*scout*.py`, `*scraper*.py`,
-       `*matcher*.py`, `*catalog*.py`) and runs them automatically so their outputs get prioritized.
-    3. Queues any un-enriched `verified_deals` ASINs (`avg90_bb = 0` or `drops_90 = 0`) for Keepa check.
-    """
     registry: Dict[str, str] = {}
     if INGESTED_REGISTRY.exists():
         try:
@@ -703,14 +723,19 @@ def scan_all_catalogs_and_scrapers() -> int:
     supported_exts = {".csv", ".xlsx", ".xls", ".parquet", ".json", ".db"}
     discovered_count = 0
 
-    # A. Discover new/updated catalog files & scraper caches anywhere under DATA_DIR
+    # 1. Drain any already-queued items in SQLite FIRST before scanning files/scripts
+    if get_pending_counts()["total_pending"] > 0:
+        process_entire_priority_queue()
+        discovered_count += 1
+
+    # 2. Discover new/updated catalog files & scraper caches anywhere under DATA_DIR
     candidate_files: List[Path] = []
     for root in CATALOG_SEARCH_ROOTS:
         if root.exists():
             for fp in root.rglob("*"):
                 if not fp.is_file() or fp.suffix.lower() not in supported_exts:
                     continue
-                if fp.name in IGNORE_DATA_FILES or "reports" in fp.parts:
+                if fp.name in IGNORE_DATA_FILES or "reports" in fp.parts or "contour" in fp.name.lower():
                     continue
                 candidate_files.append(fp)
 
@@ -724,6 +749,8 @@ def scan_all_catalogs_and_scrapers() -> int:
             continue
 
         vendor = infer_vendor_from_name(fp.name)
+        if "CONTOUR" in vendor.upper():
+            continue
         items = parse_any_catalog_source(fp)
         if items:
             logger.info(f"[AUTO-DISCOVER] Catalog/scraper output detected: {fp.name} -> Vendor '{vendor}' ({len(items):,} items)")
@@ -734,37 +761,15 @@ def scan_all_catalogs_and_scrapers() -> int:
         registry[key] = sig
         INGESTED_REGISTRY.write_text(json.dumps(registry, indent=2), encoding="utf-8")
 
-    # B. Discover any newly added scraper/matcher scripts in /app/tools/
-    if TOOLS_DIR.exists():
-        for sp in sorted(TOOLS_DIR.glob("*.py")):
-            if sp.name in IGNORE_TOOL_SCRIPTS:
-                continue
-            if not any(tag in sp.name.lower() for tag in ("scout", "scraper", "matcher", "catalog", "ingest", "parser")):
-                continue
-            stat = sp.stat()
-            sig = f"{stat.st_size}:{int(stat.st_mtime)}"
-            key = f"script:{sp.resolve()}"
-            if registry.get(key) == sig:
-                continue
-
-            logger.info(f"[AUTO-DISCOVER] New/updated scraper script detected: {sp.name}; running priority harvest...")
-            try:
-                subprocess.run([sys.executable, "-u", str(sp), "--once"], timeout=600, check=False)
-            except Exception as e:
-                logger.warning(f"[AUTO-DISCOVER] Script {sp.name} notice: {e}")
-
-            registry[key] = sig
-            INGESTED_REGISTRY.write_text(json.dumps(registry, indent=2), encoding="utf-8")
-            discovered_count += 1
-
-    # C. Queue any newly inserted `verified_deals` ASINs still missing Keepa 90-day stats
+    # 3. Queue any newly inserted `verified_deals` ASINs still missing Keepa 90-day stats
     conn = _conn()
     cur = conn.cursor()
     unenriched = cur.execute("""
         SELECT DISTINCT v.vendor, v.asin, COALESCE(c.upc, '') AS upc
         FROM verified_deals v
         LEFT JOIN candidate_cache c ON v.asin = c.asin
-        WHERE COALESCE(c.avg90_bb, 0) = 0 OR COALESCE(c.drops_90, 0) = 0
+        WHERE (COALESCE(c.avg90_bb, 0) = 0 OR COALESCE(c.drops_90, 0) = 0)
+          AND UPPER(COALESCE(v.vendor, '')) NOT LIKE '%CONTOUR%'
         LIMIT 200
     """).fetchall()
     if unenriched:
@@ -792,7 +797,7 @@ def scan_all_catalogs_and_scrapers() -> int:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Universal Distributor Priority Gate & Auto-Discovery Watcher")
+    parser = argparse.ArgumentParser(description="Universal Distributor Priority Gate & Auto-Discovery Watcher v2.1")
     parser.add_argument("--watch", action="store_true", help="Continuously watch all catalog paths, scrapers, and DB updates")
     parser.add_argument("--interval", type=int, default=15, help="Discovery poll interval in seconds")
     args = parser.parse_args()
@@ -801,7 +806,7 @@ def main() -> None:
     scan_all_catalogs_and_scrapers()
 
     if args.watch:
-        logger.info(f"[AUTO-DISCOVER] Watching all catalogs under {DATA_DIR}, scrapers in {TOOLS_DIR}, and SQLite updates every {args.interval}s...")
+        logger.info(f"[AUTO-DISCOVER] Watching all catalogs under {DATA_DIR} and SQLite updates every {args.interval}s...")
         while True:
             try:
                 scan_all_catalogs_and_scrapers()
