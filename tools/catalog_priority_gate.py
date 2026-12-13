@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """
-tools/catalog_priority_gate.py (v2.1)
+tools/catalog_priority_gate.py (v2.2)
 -------------------------------------
 Universal Distributor-First Priority Gate & Auto-Discovery Watcher:
 1. Drains pending SQLite `catalog_ingest_queue` rows FIRST every cycle (SP-API -> Keepa ->
    verified_deals -> Google Sheet) so queued catalogs like EEDISTRIBUTION never wait
    behind subprocess script timeouts.
-2. Promotes qualified deals incrementally every 100 Keepa-hydrated ASINs instead of
-   holding the entire batch in memory until the end.
-3. Scans `/app/data/` for new/modified distributor catalogs (permanently excluding
+2. Uses 15-ASIN Keepa batches (`LIMIT 15`, sleeping when `tokensLeft < 20`) so every
+   batch fits inside a single 20-token/min Keepa refill cycle without HTTP 429 stalls.
+3. Promotes qualified deals incrementally every 4 batches (60 Keepa-hydrated ASINs)
+   instead of holding the entire catalog in memory until the end.
+4. Scans `/app/data/` for new/modified distributor catalogs (permanently excluding
    purged CONTOUR files and restricted-skip logs).
-4. Coordinates with background searchers via `priority_catalog_gate_state.json`.
+5. Coordinates with background searchers via `priority_catalog_gate_state.json`.
 """
 
 import os
@@ -612,7 +614,7 @@ def process_entire_priority_queue(vendor: Optional[str] = None) -> dict:
             f"""
             SELECT DISTINCT asin FROM catalog_ingest_queue
             WHERE spapi_checked = 1 AND asin != '' AND keepa_checked = 0 {where_v}
-            LIMIT 25
+            LIMIT 15
             """,
             params_v,
         ).fetchall()
@@ -699,8 +701,8 @@ def process_entire_priority_queue(vendor: Optional[str] = None) -> dict:
         if keepa_batches % 4 == 0:
             _score_verified_deals_for_vendor(vendor)
 
-        if tokens_left < 25:
-            logger.info("[PRIORITY GATE] Keepa bucket low (<25); sleeping 65s for refill before next batch...")
+        if tokens_left < 20:
+            logger.info("[PRIORITY GATE] Keepa bucket low (<20); sleeping 65s for refill before next batch...")
             time.sleep(65)
         else:
             time.sleep(1.0)
@@ -797,7 +799,7 @@ def scan_all_catalogs_and_scrapers() -> int:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Universal Distributor Priority Gate & Auto-Discovery Watcher v2.1")
+    parser = argparse.ArgumentParser(description="Universal Distributor Priority Gate & Auto-Discovery Watcher v2.2")
     parser.add_argument("--watch", action="store_true", help="Continuously watch all catalog paths, scrapers, and DB updates")
     parser.add_argument("--interval", type=int, default=15, help="Discovery poll interval in seconds")
     args = parser.parse_args()
