@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
 """
-tools/ingest_eedistribution_catalog.py (v2.9)
+tools/ingest_eedistribution_catalog.py (v3.0)
 ---------------------------------------------
 Authenticated EE Distribution All-Brand Catalog & Strict Marketplace-Restriction Scraper
 - Authenticates via POST https://www.eedistribution.com/Account/Login with __RequestVerificationToken
-- Fail-closed authentication guard (aborts immediately if login fails so public pages
-  without account-level restriction notices are never scraped)
+- Fail-closed authentication guard (aborts immediately if login fails)
 - Auto-discovers ALL sellable brand slugs on eedistribution.com when --all-brands is passed
   (or no --brands restriction is specified), filtered by the IP blocklist
 - Polite 2.2s PDP pacing + adaptive 429 backoff
 - Incremental crash-safe CSV saves every 10 verified SKUs + finally-block flush
 - 5-Layer 3rd-Party / Amazon / eBay Restriction Detector on both listing cards and PDPs
-- Automatically creates/populates SQLite `catalog_ingest_queue` (auto-matching live columns
-  including `mpn_clean`, `upc_gtin14`, `unit_cost`, `status`, `priority`)
+- Automatically inserts verified ALLOWED_3RD_PARTY SKUs into SQLite `catalog_ingest_queue`
+  using the exact `(vendor, gtin14, raw_upc, mpn, title, wholesale_cost, pack_qty, direct_url)` schema
 - Optional --run-pipeline flag chains auto_cross_catalog_matcher_daemon.py ->
   multipack_reverse_upc_hunter.py -> push_full_backlog_to_sheet.py
 """
@@ -511,7 +510,10 @@ def parse_ee_product_page(
 
 
 def enqueue_records_to_sqlite(records: List[Dict[str, Any]]) -> int:
-    """Enqueues verified EE Distribution records into SQLite `catalog_ingest_queue` matching live table columns."""
+    """
+    Inserts verified EE Distribution records into SQLite `catalog_ingest_queue`
+    using exact schema `(vendor, gtin14, raw_upc, mpn, title, wholesale_cost, pack_qty, direct_url)`.
+    """
     if not records or not os.path.exists(DB_PATH):
         return 0
     conn = sqlite3.connect(DB_PATH, timeout=60.0)
@@ -519,22 +521,38 @@ def enqueue_records_to_sqlite(records: List[Dict[str, Any]]) -> int:
     conn.execute("PRAGMA busy_timeout = 60000")
     cur = conn.cursor()
 
-    table_info = cur.execute("PRAGMA table_info(catalog_ingest_queue)").fetchall()
-    if not table_info:
-        conn.close()
-        return 0
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS catalog_ingest_queue (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            vendor TEXT NOT NULL,
+            gtin14 TEXT NOT NULL,
+            raw_upc TEXT,
+            mpn TEXT,
+            title TEXT,
+            wholesale_cost REAL DEFAULT 0,
+            pack_qty INTEGER DEFAULT 1,
+            direct_url TEXT,
+            asin TEXT DEFAULT '',
+            spapi_checked INTEGER DEFAULT 0,
+            keepa_checked INTEGER DEFAULT 0,
+            created_at TEXT,
+            updated_at TEXT,
+            UNIQUE(vendor, gtin14)
+        )
+    """)
 
-    cols = [r[1] for r in table_info]
     now_iso = datetime.now(timezone.utc).isoformat()
     inserted = 0
 
     for r in records:
         if str(r.get("marketplace_status", "")).upper() not in ("", "ALLOWED_3RD_PARTY"):
             continue
-        upc = normalize_upc(r.get("upc"))
-        mpn = str(r.get("mpn") or "").strip()
-        if not upc and not mpn:
+        raw_upc = normalize_upc(r.get("upc"))
+        mpn = str(r.get("mpn") or "").strip().upper()
+        gtin14 = raw_upc.zfill(14) if raw_upc else (f"MPN:{mpn}" if mpn else "")
+        if not gtin14:
             continue
+
         try:
             cost = float(str(r.get("wholesale_cost") or r.get("unit_cost") or 0).replace("$", "").replace(",", ""))
         except ValueError:
@@ -547,39 +565,23 @@ def enqueue_records_to_sqlite(records: List[Dict[str, Any]]) -> int:
         except ValueError:
             pack_qty = 1
 
-        row_map = {
-            "vendor": "EEDISTRIBUTION",
-            "brand": str(r.get("brand") or "").strip().upper(),
-            "mpn": mpn,
-            "mpn_clean": re.sub(r"[^A-Z0-9]", "", mpn.upper()),
-            "upc": upc,
-            "upc_gtin14": upc.zfill(14) if upc else "",
-            "title": str(r.get("title") or "").strip(),
-            "wholesale_cost": cost,
-            "unit_cost": cost,
-            "cost": cost,
-            "pack_qty": pack_qty,
-            "uom": "EA",
-            "direct_url": str(r.get("direct_url") or "").strip(),
-            "source_file": OUT_CSV.name,
-            "status": "PENDING",
-            "priority": 100,
-            "enqueued_at": now_iso,
-            "created_at": now_iso,
-            "updated_at": now_iso,
-            "spapi_checked": 0,
-            "keepa_checked": 0,
-            "asin": "",
-        }
-        use_cols = [c for c in cols if c in row_map]
-        try:
-            cur.execute(
-                f"INSERT OR IGNORE INTO catalog_ingest_queue ({','.join(use_cols)}) VALUES ({','.join('?' for _ in use_cols)})",
-                [row_map[c] for c in use_cols],
-            )
-            inserted += cur.rowcount
-        except sqlite3.IntegrityError:
-            continue
+        cur.execute("""
+            INSERT OR IGNORE INTO catalog_ingest_queue
+            (vendor, gtin14, raw_upc, mpn, title, wholesale_cost, pack_qty, direct_url, asin, spapi_checked, keepa_checked, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 0, 0, ?, ?)
+        """, (
+            "EEDISTRIBUTION",
+            gtin14,
+            raw_upc,
+            mpn,
+            str(r.get("title") or "").strip()[:180],
+            round(cost, 4),
+            pack_qty,
+            str(r.get("direct_url") or "").strip(),
+            now_iso,
+            now_iso,
+        ))
+        inserted += cur.rowcount
 
     conn.commit()
     conn.close()
@@ -679,7 +681,7 @@ def trigger_downstream_match_and_sync():
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Authenticated EE Distribution All-Brand Scraper v2.9 with 5-Layer Marketplace Gate")
+    parser = argparse.ArgumentParser(description="Authenticated EE Distribution All-Brand Scraper v3.0 with 5-Layer Marketplace Gate")
     parser.add_argument(
         "--brands",
         nargs="+",
