@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
 """
-tools/ingest_eedistribution_catalog.py (v2.8)
+tools/ingest_eedistribution_catalog.py (v2.9)
 ---------------------------------------------
 Authenticated EE Distribution All-Brand Catalog & Strict Marketplace-Restriction Scraper
 - Authenticates via POST https://www.eedistribution.com/Account/Login with __RequestVerificationToken
 - Fail-closed authentication guard (aborts immediately if login fails so public pages
   without account-level restriction notices are never scraped)
 - Auto-discovers ALL sellable brand slugs on eedistribution.com when --all-brands is passed
-  (or no --brands restriction is specified), filtered by the 784-brand IP blocklist
-- Polite 2.2s PDP pacing + adaptive 429 backoff (stays under EE's 10 req / 20s sliding window)
-- Incremental crash-safe CSV saves every 10 verified SKUs + finally-block flush (Ctrl+C safe)
-- 5-Layer 3rd-Party / Amazon / eBay Restriction Detector on both listing cards and
-  every Product Detail Page (PDP)
-- Automatically enqueues all verified ALLOWED_3RD_PARTY SKUs into SQLite `catalog_ingest_queue`
-  (schema-safe) so `catalog_priority_gate.py` immediately matches them via SP-API & Keepa
+  (or no --brands restriction is specified), filtered by the IP blocklist
+- Polite 2.2s PDP pacing + adaptive 429 backoff
+- Incremental crash-safe CSV saves every 10 verified SKUs + finally-block flush
+- 5-Layer 3rd-Party / Amazon / eBay Restriction Detector on both listing cards and PDPs
+- Automatically creates/populates SQLite `catalog_ingest_queue` (auto-matching live columns
+  including `mpn_clean`, `upc_gtin14`, `unit_cost`, `status`, `priority`)
 - Optional --run-pipeline flag chains auto_cross_catalog_matcher_daemon.py ->
   multipack_reverse_upc_hunter.py -> push_full_backlog_to_sheet.py
 """
@@ -74,7 +73,7 @@ LOGIN_POST_URL = f"{BASE_URL}/Account/Login"
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     ),
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
@@ -237,7 +236,6 @@ def discover_all_ee_brand_slugs(
     blocked_brands: Set[str],
     blocked_multi: List[str],
 ) -> List[str]:
-    """Discovers every sellable brand slug from EE Distribution's brand directory and navigation."""
     discovered: List[str] = []
     seen: Set[str] = set()
 
@@ -273,7 +271,6 @@ def discover_all_ee_brand_slugs(
 
 
 def check_ee_marketplace_eligibility(soup: BeautifulSoup, raw_html: str) -> Tuple[bool, str]:
-    """5-Layer Marketplace Restriction Shield."""
     alert_selectors = [
         ".restriction", ".restrictions", ".marketplace-restriction",
         ".product-restrictions", ".alert-warning", ".alert-danger",
@@ -514,7 +511,7 @@ def parse_ee_product_page(
 
 
 def enqueue_records_to_sqlite(records: List[Dict[str, Any]]) -> int:
-    """Enqueues verified EE Distribution records into SQLite `catalog_ingest_queue` (schema-safe)."""
+    """Enqueues verified EE Distribution records into SQLite `catalog_ingest_queue` matching live table columns."""
     if not records or not os.path.exists(DB_PATH):
         return 0
     conn = sqlite3.connect(DB_PATH, timeout=60.0)
@@ -522,13 +519,15 @@ def enqueue_records_to_sqlite(records: List[Dict[str, Any]]) -> int:
     conn.execute("PRAGMA busy_timeout = 60000")
     cur = conn.cursor()
 
-    cols = [r[1] for r in cur.execute("PRAGMA table_info(catalog_ingest_queue)").fetchall()]
-    if not cols:
+    table_info = cur.execute("PRAGMA table_info(catalog_ingest_queue)").fetchall()
+    if not table_info:
         conn.close()
         return 0
 
+    cols = [r[1] for r in table_info]
     now_iso = datetime.now(timezone.utc).isoformat()
     inserted = 0
+
     for r in records:
         if str(r.get("marketplace_status", "")).upper() not in ("", "ALLOWED_3RD_PARTY"):
             continue
@@ -537,34 +536,50 @@ def enqueue_records_to_sqlite(records: List[Dict[str, Any]]) -> int:
         if not upc and not mpn:
             continue
         try:
-            cost = float(r.get("wholesale_cost") or r.get("unit_cost") or 0)
+            cost = float(str(r.get("wholesale_cost") or r.get("unit_cost") or 0).replace("$", "").replace(",", ""))
         except ValueError:
             cost = 0.0
         if cost <= 0.05:
             continue
 
+        try:
+            pack_qty = max(1, int(float(r.get("pack_qty") or 1)))
+        except ValueError:
+            pack_qty = 1
+
         row_map = {
             "vendor": "EEDISTRIBUTION",
             "brand": str(r.get("brand") or "").strip().upper(),
             "mpn": mpn,
+            "mpn_clean": re.sub(r"[^A-Z0-9]", "", mpn.upper()),
             "upc": upc,
+            "upc_gtin14": upc.zfill(14) if upc else "",
             "title": str(r.get("title") or "").strip(),
             "wholesale_cost": cost,
+            "unit_cost": cost,
             "cost": cost,
-            "pack_qty": max(1, int(float(r.get("pack_qty") or 1))),
+            "pack_qty": pack_qty,
+            "uom": "EA",
             "direct_url": str(r.get("direct_url") or "").strip(),
             "source_file": OUT_CSV.name,
+            "status": "PENDING",
+            "priority": 100,
             "enqueued_at": now_iso,
             "created_at": now_iso,
+            "updated_at": now_iso,
             "spapi_checked": 0,
             "keepa_checked": 0,
+            "asin": "",
         }
         use_cols = [c for c in cols if c in row_map]
-        cur.execute(
-            f"INSERT OR IGNORE INTO catalog_ingest_queue ({','.join(use_cols)}) VALUES ({','.join('?' for _ in use_cols)})",
-            [row_map[c] for c in use_cols],
-        )
-        inserted += cur.rowcount
+        try:
+            cur.execute(
+                f"INSERT OR IGNORE INTO catalog_ingest_queue ({','.join(use_cols)}) VALUES ({','.join('?' for _ in use_cols)})",
+                [row_map[c] for c in use_cols],
+            )
+            inserted += cur.rowcount
+        except sqlite3.IntegrityError:
+            continue
 
     conn.commit()
     conn.close()
@@ -664,7 +679,7 @@ def trigger_downstream_match_and_sync():
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Authenticated EE Distribution All-Brand Scraper v2.8 with 5-Layer Marketplace Gate")
+    parser = argparse.ArgumentParser(description="Authenticated EE Distribution All-Brand Scraper v2.9 with 5-Layer Marketplace Gate")
     parser.add_argument(
         "--brands",
         nargs="+",
