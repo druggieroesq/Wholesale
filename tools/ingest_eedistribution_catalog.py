@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-tools/ingest_eedistribution_catalog.py (v2.7)
+tools/ingest_eedistribution_catalog.py (v2.8)
 ---------------------------------------------
 Authenticated EE Distribution All-Brand Catalog & Strict Marketplace-Restriction Scraper
 - Authenticates via POST https://www.eedistribution.com/Account/Login with __RequestVerificationToken
@@ -11,16 +11,11 @@ Authenticated EE Distribution All-Brand Catalog & Strict Marketplace-Restriction
 - Polite 2.2s PDP pacing + adaptive 429 backoff (stays under EE's 10 req / 20s sliding window)
 - Incremental crash-safe CSV saves every 10 verified SKUs + finally-block flush (Ctrl+C safe)
 - 5-Layer 3rd-Party / Amazon / eBay Restriction Detector on both listing cards and
-  every Product Detail Page (PDP):
-    1. Listing grid restriction badges/icons
-    2. Alert/warning banners, tooltips (title / aria-label / data-original-title), & restriction divs
-    3. Specification table / attribute rows (e.g., "Amazon: No", "3rd Party Sales: Not Allowed")
-    4. Full visible page text regex sweep (Amazon, eBay, Walmart, 3rd Party, Brick & Mortar Only)
-    5. Embedded JSON / script state flags (amazonRestricted, thirdPartyRestricted, ebayRestricted)
-- Logs every excluded SKU + exact trigger phrase to data/reports/ee_marketplace_restricted_skipped.csv
-- Extracts exact Piece Price / Case Price (e.g., "6 pieces (1 case): $52.10" -> $8.68/ea) and multiline UPC
-- Writes clean CSV to both incoming/ and indexed/ so all daemons index it immediately
-- Optional --run-pipeline flag chains auto_cross_catalog_matcher_daemon.py -> multipack_reverse_upc_hunter.py -> push_full_backlog_to_sheet.py
+  every Product Detail Page (PDP)
+- Automatically enqueues all verified ALLOWED_3RD_PARTY SKUs into SQLite `catalog_ingest_queue`
+  (schema-safe) so `catalog_priority_gate.py` immediately matches them via SP-API & Keepa
+- Optional --run-pipeline flag chains auto_cross_catalog_matcher_daemon.py ->
+  multipack_reverse_upc_hunter.py -> push_full_backlog_to_sheet.py
 """
 
 import os
@@ -29,10 +24,12 @@ import sys
 import json
 import time
 import shutil
+import sqlite3
 import logging
 import argparse
 import subprocess
 import unicodedata
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urljoin
@@ -58,6 +55,7 @@ DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data"))
 if not DATA_DIR.exists():
     DATA_DIR = ROOT_DIR / "data"
 
+DB_PATH = os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db"))
 INCOMING_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "incoming"
 INDEXED_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "indexed"
 INCOMING_DIR.mkdir(parents=True, exist_ok=True)
@@ -124,6 +122,13 @@ DEFAULT_SEED_BRAND_SLUGS = [
 def norm_brand(b: Any) -> str:
     s = unicodedata.normalize("NFKD", str(b or "")).encode("ascii", "ignore").decode("ascii")
     return re.sub(r"\s+", " ", s.upper().strip())
+
+
+def normalize_upc(val: Any) -> str:
+    digits = re.sub(r"\D", "", str(val or ""))
+    if len(digits) == 11:
+        digits = "0" + digits
+    return digits if len(digits) in (12, 13, 14) else ""
 
 
 def load_blocked_brands() -> Tuple[Set[str], List[str]]:
@@ -419,8 +424,8 @@ def parse_ee_product_page(
                     b_val = it.get("brand", "")
                     brand = str(b_val.get("name") if isinstance(b_val, dict) else b_val or "").strip()
                     mpn = str(it.get("sku") or it.get("mpn") or sku_from_url).strip()
-                    raw_upc = str(it.get("gtin12") or it.get("gtin13") or it.get("upc") or "")
-                    upc = re.sub(r"\D", "", raw_upc)
+                    raw_upc = str(it.get("gtin12") or it.get("gtin13") or it.get("gtin") or it.get("upc") or "")
+                    upc = normalize_upc(raw_upc)
                     offers = it.get("offers", {})
                     if isinstance(offers, dict):
                         raw_price = float(offers.get("price", 0.0) or 0.0)
@@ -477,11 +482,11 @@ def parse_ee_product_page(
                             break
 
     if not upc:
-        m_upc = re.search(r"\b(?:UPC|GTIN)\s*:?\s*([0-9]{12,13})\b", page_text, re.IGNORECASE | re.MULTILINE)
+        m_upc = re.search(r"\b(?:UPC|GTIN)\s*:?\s*([0-9]{11,14})\b", page_text, re.IGNORECASE | re.MULTILINE)
         if not m_upc:
-            m_upc = re.search(r"\b(?:UPC|GTIN)[^0-9]{0,25}([0-9]{12,13})\b", raw_html, re.IGNORECASE | re.DOTALL)
+            m_upc = re.search(r"\b(?:UPC|GTIN)[^0-9]{0,25}([0-9]{11,14})\b", raw_html, re.IGNORECASE | re.DOTALL)
         if m_upc:
-            upc = m_upc.group(1)
+            upc = normalize_upc(m_upc.group(1))
 
     if not title or raw_price <= 0:
         return None, None
@@ -496,7 +501,7 @@ def parse_ee_product_page(
         "vendor": "EE DISTRIBUTION",
         "brand": brand.upper(),
         "mpn": mpn.upper(),
-        "upc": upc if len(upc) in (12, 13) else "",
+        "upc": upc,
         "title": title[:180],
         "wholesale_cost": unit_cogs,
         "unit_cost": unit_cogs,
@@ -506,6 +511,64 @@ def parse_ee_product_page(
         "marketplace_status": "ALLOWED_3RD_PARTY",
         "direct_url": url,
     }, None
+
+
+def enqueue_records_to_sqlite(records: List[Dict[str, Any]]) -> int:
+    """Enqueues verified EE Distribution records into SQLite `catalog_ingest_queue` (schema-safe)."""
+    if not records or not os.path.exists(DB_PATH):
+        return 0
+    conn = sqlite3.connect(DB_PATH, timeout=60.0)
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 60000")
+    cur = conn.cursor()
+
+    cols = [r[1] for r in cur.execute("PRAGMA table_info(catalog_ingest_queue)").fetchall()]
+    if not cols:
+        conn.close()
+        return 0
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    inserted = 0
+    for r in records:
+        if str(r.get("marketplace_status", "")).upper() not in ("", "ALLOWED_3RD_PARTY"):
+            continue
+        upc = normalize_upc(r.get("upc"))
+        mpn = str(r.get("mpn") or "").strip()
+        if not upc and not mpn:
+            continue
+        try:
+            cost = float(r.get("wholesale_cost") or r.get("unit_cost") or 0)
+        except ValueError:
+            cost = 0.0
+        if cost <= 0.05:
+            continue
+
+        row_map = {
+            "vendor": "EEDISTRIBUTION",
+            "brand": str(r.get("brand") or "").strip().upper(),
+            "mpn": mpn,
+            "upc": upc,
+            "title": str(r.get("title") or "").strip(),
+            "wholesale_cost": cost,
+            "cost": cost,
+            "pack_qty": max(1, int(float(r.get("pack_qty") or 1))),
+            "direct_url": str(r.get("direct_url") or "").strip(),
+            "source_file": OUT_CSV.name,
+            "enqueued_at": now_iso,
+            "created_at": now_iso,
+            "spapi_checked": 0,
+            "keepa_checked": 0,
+        }
+        use_cols = [c for c in cols if c in row_map]
+        cur.execute(
+            f"INSERT OR IGNORE INTO catalog_ingest_queue ({','.join(use_cols)}) VALUES ({','.join('?' for _ in use_cols)})",
+            [row_map[c] for c in use_cols],
+        )
+        inserted += cur.rowcount
+
+    conn.commit()
+    conn.close()
+    return inserted
 
 
 def flush_outputs(approved_records: List[Dict[str, Any]], rejected_records: List[Dict[str, str]]) -> int:
@@ -522,6 +585,9 @@ def flush_outputs(approved_records: List[Dict[str, Any]], rejected_records: List
                 pass
         df.to_csv(OUT_CSV, index=False)
         shutil.copy2(OUT_CSV, INDEXED_CSV)
+        enq = enqueue_records_to_sqlite(df.to_dict(orient="records"))
+        if enq > 0:
+            logger.info(f"Enqueued {enq:,} new EE Distribution SKUs into SQLite catalog_ingest_queue.")
         return len(df)
     return 0
 
@@ -589,7 +655,7 @@ def trigger_downstream_match_and_sync():
     for cmd in (
         [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
         [sys.executable, str(ROOT_DIR / "tools" / "multipack_reverse_upc_hunter.py")],
-        [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--wipe-first"],
+        [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "250", "--max-leads", "50000"],
     ):
         script_path = Path(cmd[1])
         if script_path.exists():
@@ -598,7 +664,7 @@ def trigger_downstream_match_and_sync():
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Authenticated EE Distribution All-Brand Scraper v2.7 with 5-Layer Marketplace Gate")
+    parser = argparse.ArgumentParser(description="Authenticated EE Distribution All-Brand Scraper v2.8 with 5-Layer Marketplace Gate")
     parser.add_argument(
         "--brands",
         nargs="+",
@@ -611,8 +677,15 @@ if __name__ == "__main__":
     parser.add_argument("--freight-per-unit", type=float, default=0.85, help="Estimated inbound freight per unit")
     parser.add_argument("--pdp-delay", type=float, default=2.2, help="Delay in seconds between PDP requests (avoids 429)")
     parser.add_argument("--include-preorders", action="store_true", help="Include pre-order items as well as In Stock Now")
+    parser.add_argument("--enqueue-existing", action="store_true", help="Immediately enqueue existing EEDistribution_Catalog.csv into catalog_ingest_queue without re-scraping")
     parser.add_argument("--run-pipeline", action="store_true", help="Run Cross-Catalog Matcher, Keepa UPC matcher, and Google Sheets sync after scraping")
     args = parser.parse_args()
+
+    if args.enqueue_existing and OUT_CSV.exists():
+        existing_rows = pd.read_csv(OUT_CSV, dtype=str).fillna("").to_dict(orient="records")
+        added = enqueue_records_to_sqlite(existing_rows)
+        logger.info(f"Enqueued {added:,} existing EE Distribution SKUs from {OUT_CSV} into catalog_ingest_queue.")
+        sys.exit(0)
 
     use_all = args.all_brands or (not args.brands)
     count = run_ee_ingestion(
