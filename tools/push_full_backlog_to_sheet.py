@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """
-Wholesale Lead Pipeline Streamer (v20.61 — Priority Grainger/Contarmarket Sync & Sub-$12 Support)
-------------------------------------------------------------------------------------------------
+tools/push_full_backlog_to_sheet.py (v20.62 — Unified Distributor Table & Border Fix)
+--------------------------------------------------------------------------------------
 - Coordinates via `/tmp/sheet_webhook.lock` so `push_full_backlog_to_sheet.py` and
   `sp_api_restrictions_daemon.py` never collide on Google Apps Script's `ScriptLock`.
-- Prioritizes `GRAINGER`, `CONTARMARKET`, `ZORO`, `PRIME NATIONAL`, and all `CATALOG_EXACT` rows
-  in Batch 1 so every exact distributor SKU lands in Google Sheets within seconds.
-- Lowers the verified catalog Buy Box floor to `$6.50` so profitable sub-$12 Contarmarket leads
-  are never filtered out before reaching Google Sheets.
-- Normalizes `GRAINGER (...)` vendor tags to `GRAINGER` during export.
+- Includes all active wholesale distributors (`GRAINGER`, `CONTARMARKET`, `ZORO`,
+  `PRIME NATIONAL`, `EEDISTRIBUTION`, `FERGUSON`, `JB TOOLS`, `MSC DIRECT`,
+  `MIDLAND METAL`, `BCI`, `IMPERIAL DADE`, `FASTENAL`) in the unified priority tier.
+- Sorts Ungated (`YES`) rows to the top, followed by highest monthly profit pool, so
+  newer distributors never appear stranded beneath an old mid-sheet horizontal border line.
+- Supports `--wipe-first` to clear purged/stale rows (such as deleted CONTOUR entries) and
+  rebuild clean, uniform table borders via `REPAIR_SCHEMA`.
 """
 
 import os
@@ -42,7 +44,22 @@ WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
 
 BLOCKED_ASINS = {"B0FHHLY2D7", "B0GFTK78F2", "B00000TEST"}
 BLOCKED_TITLE_TERMS = ("ceiling fan", "chandelier", "pendant light", "floor lamp", "table lamp", "area rug")
-PRIORITY_NEW_VENDORS = {"GRAINGER", "CONTARMARKET", "ZORO", "PRIME NATIONAL", "IMPERIAL DADE", "FASTENAL"}
+PRIORITY_NEW_VENDORS = {
+    "GRAINGER",
+    "CONTARMARKET",
+    "ZORO",
+    "PRIME NATIONAL",
+    "EEDISTRIBUTION",
+    "EE DISTRIBUTION",
+    "FERGUSON",
+    "JB TOOLS",
+    "JB",
+    "MSC DIRECT",
+    "MIDLAND METAL",
+    "BCI",
+    "IMPERIAL DADE",
+    "FASTENAL",
+}
 
 
 def normalize_vendor_name(vendor: str) -> str:
@@ -51,6 +68,10 @@ def normalize_vendor_name(vendor: str) -> str:
     v = str(vendor).strip()
     if re.match(r"^GRAINGER\s*\(", v, re.I):
         return "GRAINGER"
+    if v.upper() in ("EEDISTRIBUTION", "EE DISTRIBUTION"):
+        return "EE DISTRIBUTION"
+    if v.upper() in ("JB", "JB TOOLS"):
+        return "JB TOOLS"
     return v
 
 
@@ -61,6 +82,7 @@ def is_verified_vendor(vendor: str) -> bool:
     if (
         not v
         or "unmapped" in v
+        or "contour" in v
         or v.startswith("target brand:")
         or v in ("unknown", "none", "local hub", "distributor catalog")
     ):
@@ -68,7 +90,7 @@ def is_verified_vendor(vendor: str) -> bool:
     return True
 
 
-def post_with_retry(payload: dict, timeout: int = 180, retries: int = 3) -> dict:
+def post_with_retry(payload: dict, timeout: int = 180, retries: int = 4) -> dict:
     for attempt in range(1, retries + 1):
         try:
             r = requests.post(WEBHOOK_URL, json=payload, timeout=timeout)
@@ -89,9 +111,9 @@ def post_with_retry(payload: dict, timeout: int = 180, retries: int = 3) -> dict
     return {"status": "failed"}
 
 
-def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 2500, max_leads: int = 50000):
+def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 2500, max_leads: int = 50000, wipe_first: bool = False):
     print("=" * 72)
-    print("STARTING REAL-KEEPA PIPELINE SYNC (v20.61 — PRIORITY GRAINGER/CONTARMARKET SYNC)")
+    print("STARTING REAL-KEEPA PIPELINE SYNC (v20.62 — UNIFIED DISTRIBUTOR SYNC)")
     print("=" * 72)
 
     if not os.path.exists(DB_PATH):
@@ -135,7 +157,6 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 2500, max_leads:
         modeled_leads = []
         seen = set()
 
-        # PASS 1: 100% of active rows in verified_deals
         if vd_cols:
             vd_notes_col = "COALESCE(v.notes, '')" if "notes" in vd_cols else "''"
             vd_url_col = "COALESCE(v.direct_url, '')" if "direct_url" in vd_cols else "''"
@@ -198,6 +219,8 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 2500, max_leads:
                     continue
 
                 vendor = normalize_vendor_name(str(r["vendor"] or "").strip())
+                if "contour" in vendor.lower():
+                    continue
                 verified = is_verified_vendor(vendor)
                 bb = float(r["buy_box_price"] or 0.0)
                 ws = float(r["wholesale_cost"] or 0.0)
@@ -239,6 +262,16 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 2500, max_leads:
 
                 cost_source = "CATALOG_EXACT" if verified else "MODELED_ESTIMATE"
                 clean_vendor = vendor.upper() if verified else "Unmapped (Needs Catalog Match)"
+                notes_str = str(r["notes"] or "").strip()
+                is_ungated = (
+                    "YES"
+                    if (
+                        status_up == "READY_TO_BUY"
+                        or "[UNGATED]" in notes_str.upper()
+                        or str(r["gating_status"]).upper() in ("UNGATED", "APPROVED", "YES", "UNRESTRICTED", "AUTO_UNGATED")
+                    )
+                    else "NO"
+                )
                 seen.add(asin)
                 item = {
                     "asin": asin,
@@ -255,19 +288,19 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 2500, max_leads:
                     "wholesale_cost": ws,
                     "cost_source": cost_source,
                     "net_profit": net_profit,
+                    "roi_pct": round(roi_pct, 2),
                     "vendor": clean_vendor,
-                    "notes": str(r["notes"] or "").strip(),
+                    "notes": notes_str,
                     "direct_url": str(r["direct_url"] or "").strip(),
                     "status": status_up,
-                    "is_ungated": "YES" if str(r["gating_status"]).upper() in ("UNGATED", "APPROVED", "YES", "UNRESTRICTED", "AUTO_UNGATED") else "NO",
-                    "is_hazmat": "YES" if r["is_hazmat"] else "NO"
+                    "is_ungated": is_ungated,
+                    "is_hazmat": "YES" if r["is_hazmat"] else "NO",
                 }
                 if verified:
                     exact_leads.append(item)
                 else:
                     modeled_leads.append(item)
 
-        # PASS 2: Top high-profit unmapped targets from candidate_cache (capped at max_modeled)
         if cc_cols and max_modeled > 0:
             cur.execute("""
                 SELECT
@@ -312,6 +345,8 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 2500, max_leads:
                 bb = float(r["buy_box_price"] or 0.0)
                 raw_ws = float(r["wholesale_cost"] or 0.0)
                 vendor = normalize_vendor_name(str(r["vendor"] or "Unmapped (Needs Catalog Match)").strip())
+                if "contour" in vendor.lower():
+                    continue
                 verified = is_verified_vendor(vendor)
 
                 if verified and raw_ws > 0.05:
@@ -367,12 +402,13 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 2500, max_leads:
                     "wholesale_cost": ws,
                     "cost_source": cost_source,
                     "net_profit": net_profit,
+                    "roi_pct": round(roi_pct, 2),
                     "vendor": vendor.upper() if verified else vendor,
                     "notes": "",
                     "direct_url": "",
                     "status": "ACTIVE",
                     "is_ungated": "YES" if str(r["gating_status"]).upper() in ("UNGATED", "APPROVED", "YES", "UNRESTRICTED", "AUTO_UNGATED") else "NO",
-                    "is_hazmat": "YES" if r["is_hazmat"] else "NO"
+                    "is_hazmat": "YES" if r["is_hazmat"] else "NO",
                 }
                 if verified:
                     exact_leads.append(item)
@@ -381,14 +417,22 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 2500, max_leads:
 
         conn.close()
 
+        # Sort Ungated YES first, then priority distributors, then profit pool descending
         exact_leads.sort(
             key=lambda x: (
+                1 if x["is_ungated"] == "YES" else 0,
                 1 if x["vendor"] in PRIORITY_NEW_VENDORS else 0,
-                x["monthly_velocity"] * x["net_profit"]
+                x["monthly_velocity"] * x["net_profit"],
             ),
             reverse=True,
         )
-        modeled_leads.sort(key=lambda x: x["monthly_velocity"] * x["net_profit"], reverse=True)
+        modeled_leads.sort(
+            key=lambda x: (
+                1 if x["is_ungated"] == "YES" else 0,
+                x["monthly_velocity"] * x["net_profit"],
+            ),
+            reverse=True,
+        )
         modeled_leads = modeled_leads[:max_modeled]
 
         qualifying = exact_leads + modeled_leads
@@ -399,6 +443,11 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 2500, max_leads:
         if total_records == 0:
             return
 
+        if wipe_first:
+            wipe_res = post_with_retry({"action": "WIPE_DATA", "preserve_formulas": True, "preserve_tab_order": True}, timeout=180)
+            print(f"WIPE_DATA (clearing stale borders & purged rows) -> {wipe_res}")
+            time.sleep(2.0)
+
         total_batches = math.ceil(total_records / batch_size)
         for idx in range(0, total_records, batch_size):
             chunk = qualifying[idx : idx + batch_size]
@@ -408,13 +457,20 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 2500, max_leads:
                 "leads": chunk,
                 "preserve_formulas": True,
                 "preserve_tab_order": True,
-                "skip_sync": True
+                "sort_ungated_roi": True,
+                "skip_sync": True,
             }, timeout=180)
             print(f"  [{batch_num}/{total_batches}] APPEND_LEADS ({len(chunk)} rows) -> {res.get('status')} (added={res.get('count', '?')})")
             time.sleep(2.5)
 
-        fin = post_with_retry({"action": "REPAIR_SCHEMA", "preserve_formulas": True, "preserve_tab_order": True}, timeout=240)
-        print(f"Final REPAIR_SCHEMA & Dashboard Refresh -> {fin}")
+        fin = post_with_retry({
+            "action": "REPAIR_SCHEMA",
+            "preserve_formulas": True,
+            "preserve_tab_order": True,
+            "sort_ungated_roi": True,
+            "clean_borders": True,
+        }, timeout=240)
+        print(f"Final REPAIR_SCHEMA & Unified Border Refresh -> {fin}")
     finally:
         try:
             fcntl.flock(lock_fp, fcntl.LOCK_UN)
@@ -428,5 +484,11 @@ if __name__ == "__main__":
     parser.add_argument("--batch-size", type=int, default=250)
     parser.add_argument("--max-modeled", type=int, default=2500)
     parser.add_argument("--max-leads", type=int, default=50000)
+    parser.add_argument("--wipe-first", action="store_true", help="Wipe old data/borders before rebuilding unified table")
     args = parser.parse_args()
-    run_pipeline_sync(batch_size=args.batch_size, max_modeled=args.max_modeled, max_leads=args.max_leads)
+    run_pipeline_sync(
+        batch_size=args.batch_size,
+        max_modeled=args.max_modeled,
+        max_leads=args.max_leads,
+        wipe_first=args.wipe_first,
+    )
