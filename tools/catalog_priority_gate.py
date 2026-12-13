@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
 """
-tools/catalog_priority_gate.py (v2.2)
+tools/catalog_priority_gate.py (v2.3)
 -------------------------------------
 Universal Distributor-First Priority Gate & Auto-Discovery Watcher:
-1. Drains pending SQLite `catalog_ingest_queue` rows FIRST every cycle (SP-API -> Keepa ->
-   verified_deals -> Google Sheet) so queued catalogs like EEDISTRIBUTION never wait
-   behind subprocess script timeouts.
-2. Uses 15-ASIN Keepa batches (`LIMIT 15`, sleeping when `tokensLeft < 20`) so every
-   batch fits inside a single 20-token/min Keepa refill cycle without HTTP 429 stalls.
-3. Promotes qualified deals incrementally every 4 batches (60 Keepa-hydrated ASINs)
-   instead of holding the entire catalog in memory until the end.
-4. Scans `/app/data/` for new/modified distributor catalogs (permanently excluding
-   purged CONTOUR files and restricted-skip logs).
+1. Auto-migrates `candidate_cache` (`updated_at`, `gating_status`, `last_evaluated`) and
+   `verified_deals` (`roi_pct`, `roi_percent`, `direct_url`, `notes`) on startup so Keepa
+   enrichment and deal promotion never fail on older SQLite schemas.
+2. Drains pending SQLite `catalog_ingest_queue` rows FIRST every cycle (SP-API -> Keepa ->
+   verified_deals -> Google Sheet) using 15-ASIN Keepa batches (`LIMIT 15`, sleeping when
+   `tokensLeft < 20`) tuned to a 20-token/min Keepa refill rate.
+3. Promotes qualified deals incrementally every 4 batches (60 Keepa-hydrated ASINs).
+4. Permanently excludes purged CONTOUR files and restricted-skip logs.
 5. Coordinates with background searchers via `priority_catalog_gate_state.json`.
 """
 
@@ -118,6 +117,31 @@ def ensure_priority_queue_schema() -> None:
         )
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_ciq_pending ON catalog_ingest_queue(spapi_checked, keepa_checked, vendor)")
+
+    cc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(candidate_cache)").fetchall()}
+    if cc_cols:
+        for col_name, col_def in (
+            ("updated_at", "TEXT"),
+            ("gating_status", "TEXT DEFAULT ''"),
+            ("last_evaluated", "INTEGER DEFAULT 0"),
+            ("amazon_pack_qty", "INTEGER DEFAULT 1"),
+        ):
+            if col_name not in cc_cols:
+                conn.execute(f"ALTER TABLE candidate_cache ADD COLUMN {col_name} {col_def}")
+
+    vd_cols = {r["name"] for r in conn.execute("PRAGMA table_info(verified_deals)").fetchall()}
+    if vd_cols:
+        for col_name, col_def in (
+            ("monthly_velocity", "INTEGER DEFAULT 0"),
+            ("roi_pct", "REAL DEFAULT 0"),
+            ("roi_percent", "REAL DEFAULT 0"),
+            ("notes", "TEXT DEFAULT ''"),
+            ("direct_url", "TEXT DEFAULT ''"),
+            ("updated_at", "TEXT"),
+        ):
+            if col_name not in vd_cols:
+                conn.execute(f"ALTER TABLE verified_deals ADD COLUMN {col_name} {col_def}")
+
     conn.commit()
     conn.close()
 
@@ -651,6 +675,7 @@ def process_entire_priority_queue(vendor: Optional[str] = None) -> dict:
         tokens_left = int(payload.get("tokensLeft") or 0)
         products = payload.get("products") or []
         now_iso = datetime.now(timezone.utc).isoformat()
+        now_ts = int(time.time())
 
         for p in products:
             a = str(p.get("asin") or "").strip().upper()
@@ -685,9 +710,10 @@ def process_entire_priority_queue(vendor: Optional[str] = None) -> dict:
                     monthly_sold = MAX(?, COALESCE(monthly_sold, 0)),
                     fba_fee = COALESCE(NULLIF(?, 0), fba_fee),
                     referral_pct = COALESCE(NULLIF(?, 0), referral_pct),
+                    last_evaluated = ?,
                     updated_at = ?
                 WHERE asin = ?
-            """, (avg90_bb, curr_bb, rank, drops90, msold, pick_pack, ref_pct, now_iso, a))
+            """, (avg90_bb, curr_bb, rank, drops90, msold, pick_pack, ref_pct, now_ts, now_iso, a))
 
         cur.executemany(
             "UPDATE catalog_ingest_queue SET keepa_checked = 1, updated_at = ? WHERE asin = ?",
@@ -725,12 +751,10 @@ def scan_all_catalogs_and_scrapers() -> int:
     supported_exts = {".csv", ".xlsx", ".xls", ".parquet", ".json", ".db"}
     discovered_count = 0
 
-    # 1. Drain any already-queued items in SQLite FIRST before scanning files/scripts
     if get_pending_counts()["total_pending"] > 0:
         process_entire_priority_queue()
         discovered_count += 1
 
-    # 2. Discover new/updated catalog files & scraper caches anywhere under DATA_DIR
     candidate_files: List[Path] = []
     for root in CATALOG_SEARCH_ROOTS:
         if root.exists():
@@ -763,7 +787,6 @@ def scan_all_catalogs_and_scrapers() -> int:
         registry[key] = sig
         INGESTED_REGISTRY.write_text(json.dumps(registry, indent=2), encoding="utf-8")
 
-    # 3. Queue any newly inserted `verified_deals` ASINs still missing Keepa 90-day stats
     conn = _conn()
     cur = conn.cursor()
     unenriched = cur.execute("""
@@ -799,7 +822,7 @@ def scan_all_catalogs_and_scrapers() -> int:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Universal Distributor Priority Gate & Auto-Discovery Watcher v2.2")
+    parser = argparse.ArgumentParser(description="Universal Distributor Priority Gate & Auto-Discovery Watcher v2.3")
     parser.add_argument("--watch", action="store_true", help="Continuously watch all catalog paths, scrapers, and DB updates")
     parser.add_argument("--interval", type=int, default=15, help="Discovery poll interval in seconds")
     args = parser.parse_args()
