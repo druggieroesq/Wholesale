@@ -4,15 +4,13 @@ tools/scrape_ferguson_deals.py
 ------------------------------
 Ferguson Reverse-Sourcing Finder via Keepa Product Finder API (Zero ferguson.com Scraping)
 - Auto-discovered every 7 days by tools/weekly_catalog_refresh.py (scrape_*.py).
-- Queries Keepa POST /query (11 tokens for 50 ASINs) + GET /product with history=0 (1 token/ASIN)
-  and automatic HTTP 429 refill backoff across Ferguson's proprietary/house brands (PROFLO,
-  PROSELECT, FNW, Mirabelle, RAPTOR, Durastar) and core plumbing/HVAC lines (Moen, Kohler,
-  Delta, Jones Stephens, Watts, Zurn, Sloan, Honeywell Home, BrassCraft, Oatey, RectorSeal,
-  Nibco, Apollo Valves, Sioux Chief).
-- Fixes duplicate offerCountFBA_lte / current_COUNT_NEW_lte caps, lowers Buy Box floor to $9.50,
-  supports multi-page Keepa queries, saves all qualified leads into SQLite `verified_deals`
-  (so `sp_api_restrictions_daemon.py` audits gating automatically), and pushes leads to
-  Google Sheets under `/tmp/sheet_webhook.lock` with direct Ferguson MPN/UPC search links.
+- Queries Keepa POST /query + GET /product with history=0 and automatic HTTP 429 refill backoff
+  across Ferguson's proprietary/house brands (PROFLO, PROSELECT, FNW, Mirabelle, RAPTOR, Durastar)
+  and core plumbing/HVAC lines (Moen, Kohler, Delta, Jones Stephens, Watts, Zurn, Sloan,
+  Honeywell Home, BrassCraft, Oatey, RectorSeal, Nibco, Apollo Valves, Sioux Chief).
+- Removes duplicate offerCountFBA_lte / current_COUNT_NEW_lte caps, lowers Buy Box floor to $9.50,
+  supports multi-page Keepa queries, persists all leads into SQLite `verified_deals`, and pushes
+  leads to Google Sheets under `/tmp/sheet_webhook.lock` with direct Ferguson search links.
 """
 
 import argparse
@@ -56,7 +54,6 @@ SEEN_ASINS_FILE = DATA_DIR / "ferguson_keepa_seen_asins.json"
 WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
 SCRAPER_LOCK = Path("/tmp/scrape_ferguson.lock")
 
-# Ferguson exclusive/proprietary brands + core plumbing/HVAC trade brands
 DEFAULT_FERGUSON_BRANDS = [
     "PROFLO",
     "PROSELECT",
@@ -123,7 +120,6 @@ def keepa_request_with_retry(
     json_body: Optional[Dict[str, Any]] = None,
     max_retries: int = 12,
 ) -> Dict[str, Any]:
-    """Execute a Keepa API call, sleeping and retrying automatically on HTTP 429."""
     for attempt in range(1, max_retries + 1):
         if method == "POST":
             resp = requests.post(
@@ -218,7 +214,6 @@ def fetch_keepa_products(asins: List[str]) -> List[Dict[str, Any]]:
 
 
 def save_qualified_to_sqlite(qualified: List[Dict[str, Any]]) -> int:
-    """Persists qualified Ferguson leads into SQLite `verified_deals` (schema-safe)."""
     if not qualified or not os.path.exists(DB_PATH):
         return 0
     conn = sqlite3.connect(DB_PATH, timeout=60.0)
