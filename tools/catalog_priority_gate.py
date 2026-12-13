@@ -218,7 +218,6 @@ def process_entire_priority_queue(vendor: Optional[str] = None) -> dict:
     cur.execute("PRAGMA table_info(candidate_cache)")
     cc_cols = {r["name"] for r in cur.fetchall()}
 
-    # --- PHASE 1: 100% SP-API Resolution (20 UPCs/req, 0 Keepa tokens) ---
     where_v = "AND vendor = ?" if vendor else ""
     params_v = (vendor.upper(),) if vendor else ()
     pending_spapi = cur.execute(
@@ -312,7 +311,6 @@ def process_entire_priority_queue(vendor: Optional[str] = None) -> dict:
             _refresh_gate_state_file()
             time.sleep(0.55)
 
-    # --- PHASE 2: 100% Keepa 1-Token Enrichment for All Matched Distributor ASINs ---
     while True:
         pending_keepa = cur.execute(
             f"""
@@ -332,7 +330,6 @@ def process_entire_priority_queue(vendor: Optional[str] = None) -> dict:
             break
 
         asins = [r["asin"] for r in pending_keepa]
-        # 1 token/product: `stats=90&history=0` (no `offers` or `buybox` overhead)
         resp = requests.get(
             "https://api.keepa.com/product",
             params={"key": KEEPA_API_KEY, "domain": 1, "asin": ",".join(asins), "stats": 90, "history": 0},
