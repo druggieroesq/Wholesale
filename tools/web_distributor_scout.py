@@ -2,15 +2,18 @@
 """
 tools/web_distributor_scout.py
 ------------------------------
-Unified Multi-Distributor Web & Catalog Indexer (v2.5 — Keepa 2,049-UPC Contarmarket Resolver + Shopify JSON)
-- Batch-resolves all 2,049+ cached Contarmarket UPCs against Keepa (`/product?code=...`, 100 UPCs/req)
-  so every Contarmarket SKU with an Amazon listing enters `candidate_cache` with real 90-day Buy Box,
-  sales velocity, FBA seller counts, and fees.
+Unified Multi-Distributor Web & Catalog Indexer (v2.6 — 1-Token Keepa 2,049-UPC Resolver + Auto-Refill Resume)
+- Batch-resolves all 2,049+ cached Contarmarket UPCs against Keepa (`/product?code=...&stats=90`,
+  costing just 1 token/product instead of 9 tokens/product) so every Contarmarket SKU with an
+  Amazon listing enters `candidate_cache` with real 90-day Buy Box, sales velocity, FBA seller counts,
+  and FBA/referral fees.
+- Automatically resumes every 10 minutes while unqueried Contarmarket UPCs remain so Keepa token
+  refills complete the full 2,049-UPC catalog without waiting 7 days; once complete, enforces a
+  7-day (`604,800s`) weekly cadence.
 - Fetches exact live wholesale prices from Contarmarket's Shopify JSON endpoint (`/products/{slug}.json`),
   normalizes case-pack vs. Amazon pack quantities, and promotes all profitable SKUs into `verified_deals`
   (`vendor = 'CONTARMARKET'`).
 - Preserves local commercial/MRO matching for `PRIME NATIONAL` and `ZORO`.
-- Runs once immediately on deploy, then enforces a 7-day (`604,800s`) weekly cadence.
 """
 
 import os
@@ -58,12 +61,13 @@ INDEXED_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "indexed"
 REPORTS_DIR = DATA_DIR / "reports"
 REPORTS_DIR.mkdir(parents=True, exist_ok=True)
 
-STATE_FILE = REPORTS_DIR / "web_scout_last_run_v25.json"
+STATE_FILE = REPORTS_DIR / "web_scout_last_run_v26.json"
 CONTAR_CACHE_FILE = DATA_DIR / "contarmarket_upc_cache.json"
 CONTAR_PRICE_CACHE_FILE = DATA_DIR / "contarmarket_price_cache.json"
 CONTAR_KEEPA_RESOLVED_FILE = DATA_DIR / "contarmarket_keepa_resolved_upcs.json"
 LOCK_FILE = Path("/tmp/web_distributor_scout.lock")
 WEEKLY_INTERVAL_SEC = 7 * 86400
+REFILL_RESUME_SEC = 600
 
 PRIME_NATIONAL_BRANDS = {
     "KIMBERLY-CLARK", "KIMBERLY CLARK", "KLEENEX", "SCOTT", "WYPALL",
@@ -271,7 +275,7 @@ def resolve_missing_contar_upcs_via_keepa(contar_by_gtin: Dict[str, dict], conn:
         logger.info("All Contarmarket UPCs already checked against Keepa/candidate_cache.")
         return 0
 
-    logger.info(f"Resolving {len(pending_upcs):,} uncached Contarmarket UPCs via Keepa bulk batching (100/req)...")
+    logger.info(f"Resolving {len(pending_upcs):,} uncached Contarmarket UPCs via 1-token Keepa batching (100/req)...")
     cur = conn.cursor()
     cur.execute("PRAGMA table_info(candidate_cache)")
     cc_cols = {r["name"] for r in cur.fetchall()}
@@ -290,8 +294,6 @@ def resolve_missing_contar_upcs_via_keepa(contar_by_gtin: Dict[str, dict], conn:
                     "domain": 1,
                     "code": code_param,
                     "stats": 90,
-                    "buybox": 1,
-                    "offers": 20,
                 },
                 timeout=45,
             )
@@ -383,10 +385,10 @@ def resolve_missing_contar_upcs_via_keepa(contar_by_gtin: Dict[str, dict], conn:
             logger.info(
                 f"  Keepa UPC batch {i // 100 + 1}: +{inserted_asins} new Amazon ASINs cached (tokensLeft={tokens_left})"
             )
-            if tokens_left < 150:
-                logger.warning("Keepa token buffer low (<150); pausing remaining UPC batches.")
+            if tokens_left < 120:
+                logger.warning("Keepa token buffer low (<120); pausing remaining UPC batches for refill.")
                 break
-            time.sleep(1.2)
+            time.sleep(1.0)
         except Exception as e:
             logger.warning(f"Keepa UPC batch error: {e}")
             break
@@ -623,7 +625,25 @@ def index_distributors_from_local_cache() -> dict:
     return counts
 
 
+def has_pending_contarmarket_upcs() -> bool:
+    if not CONTAR_CACHE_FILE.exists() or not CONTAR_KEEPA_RESOLVED_FILE.exists():
+        return False
+    try:
+        raw_cm = json.loads(CONTAR_CACHE_FILE.read_text(encoding="utf-8"))
+        unique_gtins = set()
+        for k, v in raw_cm.items():
+            g = normalize_gtin14(v.get("gtin14") or v.get("upc") or k) if isinstance(v, dict) else normalize_gtin14(v)
+            if g:
+                unique_gtins.add(g)
+        done_gtins = set(json.loads(CONTAR_KEEPA_RESOLVED_FILE.read_text(encoding="utf-8")))
+        return len(done_gtins) + 25 < len(unique_gtins)
+    except Exception:
+        return False
+
+
 def get_seconds_until_next_run() -> int:
+    if has_pending_contarmarket_upcs():
+        return 0
     if not STATE_FILE.exists():
         return 0
     try:
@@ -650,7 +670,7 @@ def run_scout_cycle() -> None:
     sync_normalized_to_indexed()
     counts = index_distributors_from_local_cache()
     save_completion_state(counts)
-    logger.info(f"Initial/Weekly multi-distributor index complete (next run in 7 days): {counts}")
+    logger.info(f"Multi-distributor index pass complete: {counts}")
 
 
 def main(force: bool = False) -> None:
@@ -663,7 +683,7 @@ def main(force: bool = False) -> None:
         return
 
     try:
-        logger.info("Unified WebDistributorScout v2.5 ACTIVE (Keepa 2,049-UPC Contarmarket Resolver + Shopify JSON)...")
+        logger.info("Unified WebDistributorScout v2.6 ACTIVE (1-Token Keepa 2,049-UPC Resolver + Auto-Refill Resume)...")
         while True:
             wait_sec = 0 if force else get_seconds_until_next_run()
             force = False
@@ -674,6 +694,9 @@ def main(force: bool = False) -> None:
 
             try:
                 run_scout_cycle()
+                if has_pending_contarmarket_upcs():
+                    logger.info(f"More Contarmarket UPCs waiting for Keepa token refill; resuming in {REFILL_RESUME_SEC}s (10 mins)...")
+                    time.sleep(REFILL_RESUME_SEC)
             except KeyboardInterrupt:
                 break
             except Exception as e:
