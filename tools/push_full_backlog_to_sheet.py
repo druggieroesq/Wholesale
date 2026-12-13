@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """
-Wholesale Lead Pipeline Streamer (v20.60 — Fast Priority Sync + --max-leads CLI Compat)
----------------------------------------------------------------------------------------
+Wholesale Lead Pipeline Streamer (v20.61 — Priority Grainger/Contarmarket Sync & Sub-$12 Support)
+------------------------------------------------------------------------------------------------
 - Coordinates via `/tmp/sheet_webhook.lock` so `push_full_backlog_to_sheet.py` and
   `sp_api_restrictions_daemon.py` never collide on Google Apps Script's `ScriptLock`.
-- Prioritizes `ZORO`, `PRIME NATIONAL`, `CONTARMARKET`, and all `CATALOG_EXACT` rows
+- Prioritizes `GRAINGER`, `CONTARMARKET`, `ZORO`, `PRIME NATIONAL`, and all `CATALOG_EXACT` rows
   in Batch 1 so every exact distributor SKU lands in Google Sheets within seconds.
-- Accepts `--max-leads` for backward compatibility with existing cron/scheduler commands
-  while capping `MODELED_ESTIMATE` rows at `max_modeled` (default 2,500) so sync cycles
-  finish in <60 seconds and immediately run `REPAIR_SCHEMA`.
+- Lowers the verified catalog Buy Box floor to `$6.50` so profitable sub-$12 Contarmarket leads
+  are never filtered out before reaching Google Sheets.
+- Normalizes `GRAINGER (...)` vendor tags to `GRAINGER` during export.
 """
 
 import os
+import re
 import time
 import math
 import fcntl
@@ -41,13 +42,22 @@ WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
 
 BLOCKED_ASINS = {"B0FHHLY2D7", "B0GFTK78F2", "B00000TEST"}
 BLOCKED_TITLE_TERMS = ("ceiling fan", "chandelier", "pendant light", "floor lamp", "table lamp", "area rug")
-PRIORITY_NEW_VENDORS = {"ZORO", "PRIME NATIONAL", "CONTARMARKET"}
+PRIORITY_NEW_VENDORS = {"GRAINGER", "CONTARMARKET", "ZORO", "PRIME NATIONAL", "IMPERIAL DADE", "FASTENAL"}
+
+
+def normalize_vendor_name(vendor: str) -> str:
+    if not vendor:
+        return ""
+    v = str(vendor).strip()
+    if re.match(r"^GRAINGER\s*\(", v, re.I):
+        return "GRAINGER"
+    return v
 
 
 def is_verified_vendor(vendor: str) -> bool:
     if not vendor:
         return False
-    v = vendor.strip().lower()
+    v = normalize_vendor_name(vendor).strip().lower()
     if (
         not v
         or "unmapped" in v
@@ -81,7 +91,7 @@ def post_with_retry(payload: dict, timeout: int = 180, retries: int = 3) -> dict
 
 def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 2500, max_leads: int = 50000):
     print("=" * 72)
-    print("STARTING REAL-KEEPA PIPELINE SYNC (v20.60 — FAST PRIORITY SYNC)")
+    print("STARTING REAL-KEEPA PIPELINE SYNC (v20.61 — PRIORITY GRAINGER/CONTARMARKET SYNC)")
     print("=" * 72)
 
     if not os.path.exists(DB_PATH):
@@ -187,11 +197,12 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 2500, max_leads:
                 if any(term in title.lower() for term in BLOCKED_TITLE_TERMS):
                     continue
 
-                vendor = str(r["vendor"] or "").strip()
+                vendor = normalize_vendor_name(str(r["vendor"] or "").strip())
                 verified = is_verified_vendor(vendor)
                 bb = float(r["buy_box_price"] or 0.0)
                 ws = float(r["wholesale_cost"] or 0.0)
-                if bb < 12.0 or ws <= 0.05 or ws >= bb:
+                min_bb = 6.50 if verified else 12.0
+                if bb < min_bb or ws <= 0.05 or ws >= bb:
                     continue
 
                 vd_vel = int(r["vd_velocity"] or 0)
@@ -202,7 +213,9 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 2500, max_leads:
                 ref_pct = float(r["referral_pct"] or 0.15)
                 if ref_pct > 1.0:
                     ref_pct /= 100.0
-                fba_fee = float(r["fba_fee"] or 0.0) or max(3.50, bb * 0.18)
+                if bb < 10.0 and ref_pct >= 0.15:
+                    ref_pct = 0.08
+                fba_fee = float(r["fba_fee"] or 0.0) or max(3.15, bb * 0.17)
                 calc_net = round(bb - (bb * ref_pct) - fba_fee - ws, 2)
                 net_profit = float(r["stored_net_profit"] or 0.0)
                 if net_profit <= 0.0 or net_profit >= bb:
@@ -298,7 +311,7 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 2500, max_leads:
 
                 bb = float(r["buy_box_price"] or 0.0)
                 raw_ws = float(r["wholesale_cost"] or 0.0)
-                vendor = str(r["vendor"] or "Unmapped (Needs Catalog Match)").strip()
+                vendor = normalize_vendor_name(str(r["vendor"] or "Unmapped (Needs Catalog Match)").strip())
                 verified = is_verified_vendor(vendor)
 
                 if verified and raw_ws > 0.05:
