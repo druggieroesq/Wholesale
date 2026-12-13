@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -e
 
-mkdir -p /app/data/catalogs/wholesale_catalogs/incoming \
+mkdir -p /app/data/catalogs/incoming \
+         /app/data/catalogs/wholesale_catalogs/incoming \
          /app/data/catalogs/wholesale_catalogs/indexed \
          /app/data/catalogs/manufacturer_catalogs/incoming \
          /app/data/reports
@@ -33,14 +34,21 @@ if brands:
     print(f"[Boot] IP blocklist synchronized: {len(merged)} brands", flush=True)
 EOF
 
-# 2. Launch weekly catalog refresh in background (all other daemons supervised by master_orchestrator.py)
+# 2. Launch Universal Priority Catalog & Scraper Watcher in background
+GATE_PID=""
+if [ -f /app/tools/catalog_priority_gate.py ]; then
+  python3 -u /app/tools/catalog_priority_gate.py --watch >> /app/data/reports/priority_gate.log 2>&1 &
+  GATE_PID=$!
+fi
+
+# 3. Launch weekly catalog refresh in background (all other daemons supervised by master_orchestrator.py)
 WEEKLY_PID=""
 if [ -f /app/tools/weekly_catalog_refresh.py ]; then
   python3 -u /app/tools/weekly_catalog_refresh.py >> /app/data/reports/weekly_refresh.log 2>&1 &
   WEEKLY_PID=$!
 fi
 
-trap "kill $WEEKLY_PID 2>/dev/null || true" EXIT INT TERM
+trap "kill $GATE_PID $WEEKLY_PID 2>/dev/null || true" EXIT INT TERM
 
-# 3. Launch primary foreground orchestrator
+# 4. Launch primary foreground orchestrator
 exec python3 -u /app/master_orchestrator.py
