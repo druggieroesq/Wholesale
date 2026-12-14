@@ -29,7 +29,7 @@ import unicodedata
 import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import pandas as pd
 import requests
@@ -318,8 +318,18 @@ def harvest_ferguson_catalog_playwright(
         logger.warning("Playwright not installed; skipping Ferguson storefront crawl.")
         return []
 
-    user = (os.getenv("FERGUSON_USER") or os.getenv("FERGUSON_EMAIL") or "").strip().strip('"').strip("'")
-    pwd = (os.getenv("FERGUSON_PASS") or os.getenv("FERGUSON_PASSWORD") or "").strip().strip('"').strip("'")
+    user = (
+        os.getenv("FERGUSON_USER")
+        or os.getenv("FERGUSON_EMAIL")
+        or os.getenv("DISTRIBUTOR_USER")
+        or ""
+    ).strip().strip('"').strip("'")
+    pwd = (
+        os.getenv("FERGUSON_PASS")
+        or os.getenv("FERGUSON_PASSWORD")
+        or os.getenv("DISTRIBUTOR_PASS")
+        or ""
+    ).strip().strip('"').strip("'")
 
     records: List[Dict[str, Any]] = []
     seen_skus: Set[str] = set()
@@ -376,19 +386,19 @@ def harvest_ferguson_catalog_playwright(
                 page.wait_for_timeout(2000)
 
                 user_input = page.locator(
-                    "input[type='email'], input[name*='user' i], input[name*='email' i], input[id*='user' i], input[id*='email' i]"
+                    "input[type='email']:visible, input[name*='user' i]:visible, input[name*='email' i]:visible, input[id*='user' i]:visible, input[id*='email' i]:visible"
                 ).first
                 if user_input.count() > 0:
                     user_input.fill(user, timeout=10000)
-                    next_btn = page.locator("button:has-text('Next'), button:has-text('Continue'), button[type='submit']").first
+                    next_btn = page.locator("button:has-text('Next'):visible, button:has-text('Continue'):visible, button[type='submit']:visible").first
                     if next_btn.count() > 0:
                         next_btn.click()
                         page.wait_for_timeout(1500)
 
-                    pwd_input = page.locator("input[type='password']").first
+                    pwd_input = page.locator("input[type='password']:visible").first
                     if pwd_input.count() > 0:
                         pwd_input.fill(pwd, timeout=10000)
-                        submit_btn = page.locator("button:has-text('Sign In'), button:has-text('Log In'), button[type='submit']").first
+                        submit_btn = page.locator("button:has-text('Sign In'):visible, button:has-text('Log In'):visible, button[type='submit']:visible").first
                         submit_btn.click()
                         page.wait_for_timeout(4500)
 
