@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
 """
-tools/weekly_catalog_refresh.py (v3.2 — Preserves Unmapped Leads + Auto-Runs Unexecuted Scrapers on Boot)
-----------------------------------------------------------------------------------------------------------
+tools/weekly_catalog_refresh.py (v3.3 — Full 18-Vendor B2B Fleet + Boot Auto-Run + Integrity Guard)
+--------------------------------------------------------------------------------------------------
 Weekly Catalog Refresh Scheduler & Overnight Automation Bootstrapper.
 Runs alongside master_orchestrator.py via:
   python3 -u tools/weekly_catalog_refresh.py & python -u master_orchestrator.py
 
-Upgrades in v3.2:
+Upgrades in v3.3:
+- Wires all 7 new B2B portals (`Midland Metal`, `Global Industrial`, `MSC Direct`,
+  `Motion Industries`, `Imperial Dade`, `Clearbrand`, `LollicupStore`) into `SCRIPT_ARGS_MAP`,
+  `run_startup_db_hygiene()`, and `multipack_reverse_upc_hunter.py`.
 - Preserves `UNMAPPED (NEEDS CATALOG MATCH)` rows in SQLite so `Brand Opportunity Matrix` continues
-  tracking unmapped brand demand while purging only legacy speculative vendor estimates (`Est. MRO`,
-  `Est. Tier COGS`, `Target Brand:`, `Candidate Cache Target`).
+  tracking unmapped brand demand while purging legacy speculative vendor estimates.
 - Tracks per-script execution timestamps in `weekly_catalog_refresh_state.json` (`script_last_runs`)
-  so any newly added or never-run scraper (`PetEdge`, `Ferguson`, `Fastenal`, `Atlantic Spice`, etc.)
-  runs automatically on boot instead of waiting up to 7 days.
-- Chains `multipack_reverse_upc_hunter.py`, `verify_catalog_match_integrity.py`, and safe 40-row
-  batched Google Sheets syncing automatically.
+  so any newly added or never-run scraper executes automatically on boot instead of waiting 7 days.
+- Chains `auto_cross_catalog_matcher_daemon.py`, `multipack_reverse_upc_hunter.py`,
+  `verify_catalog_match_integrity.py`, and safe 40-row batched Google Sheets syncing automatically.
 """
 import fcntl
 import json
@@ -65,6 +66,13 @@ SCRIPT_ARGS_MAP: Dict[str, List[str]] = {
     "scrape_jb_tools.py": ["--max-items", "15000", "--run-upc-hunter"],
     "scrape_prime_national.py": ["--max-pages", "3", "--pages", "2", "--run-upc-hunter"],
     "scrape_zoro_deals.py": ["--pages", "2", "--verify-live"],
+    "scrape_midland_metal.py": ["--max-items", "3000", "--max-pages", "8"],
+    "scrape_global_industrial.py": ["--max-items", "3000", "--max-pages", "4"],
+    "scrape_msc_direct.py": ["--max-items", "3000", "--max-pages", "4"],
+    "scrape_motion_industries.py": ["--max-items", "3000", "--max-pages", "4"],
+    "scrape_imperial_dade.py": ["--max-items", "3000", "--max-pages", "4"],
+    "scrape_clearbrand.py": ["--max-items", "3000", "--max-pages", "4"],
+    "scrape_lollicupstore.py": ["--max-items", "4000"],
 }
 
 
@@ -101,9 +109,9 @@ def run_startup_db_hygiene() -> None:
     """
     One-time startup cleanup:
     - Preserves `UNMAPPED (NEEDS CATALOG MATCH)` leads so `Brand Opportunity Matrix` retains full
-      demand visibility, as well as `MSC Direct`, `Midland Metal`, and `BCI`.
+      demand visibility, as well as all active catalog-backed distributors.
     - Purges only legacy speculative/modeled vendor estimates (`Est. MRO`, `Est. Tier COGS`, etc.).
-    - Backfills direct_url links for BCI (bcidist.com), MSC Direct, and Midland Metal.
+    - Backfills direct_url search links across all B2B distributor portals.
     """
     db_file = Path(os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db")))
     if not db_file.exists():
@@ -132,42 +140,37 @@ def run_startup_db_hygiene() -> None:
                OR COALESCE(notes, '') LIKE '%Target Brand:%'
                OR COALESCE(notes, '') LIKE '%TARGET PRIME NATL BUY%'
                OR COALESCE(notes, '') LIKE '%TARGET ZORO BUY%'
+               OR COALESCE(notes, '') LIKE '%TARGET FASTENAL BUY%'
                OR COALESCE(notes, '') LIKE '%Candidate Cache Target%'
         """)
         purged = cur.rowcount
 
-        cur.execute("""
-            UPDATE verified_deals
-            SET direct_url = 'https://www.bcidist.com/search?q=' || COALESCE(NULLIF(mpn, ''), NULLIF(upc, ''), asin)
-            WHERE UPPER(COALESCE(vendor, '')) = 'BCI'
-              AND (COALESCE(direct_url, '') = '' OR direct_url LIKE '%bci-distributors.com%')
-        """)
-        bci_updated = cur.rowcount
-
-        cur.execute("""
-            UPDATE verified_deals
-            SET direct_url = 'https://www.mscdirect.com/browse/tn?searchterm=' || COALESCE(NULLIF(mpn, ''), asin)
-            WHERE UPPER(COALESCE(vendor, '')) = 'MSC DIRECT'
-              AND COALESCE(direct_url, '') = ''
-        """)
-        msc_updated = cur.rowcount
-
-        cur.execute("""
-            UPDATE verified_deals
-            SET direct_url = 'https://www.midlandindustries.com/search?q=' || COALESCE(NULLIF(mpn, ''), asin)
-            WHERE UPPER(COALESCE(vendor, '')) = 'MIDLAND METAL'
-              AND COALESCE(direct_url, '') = ''
-        """)
-        mid_updated = cur.rowcount
+        url_backfills = [
+            ("BCI", "https://www.bcidist.com/search?q=", "COALESCE(direct_url, '') = '' OR direct_url LIKE '%bci-distributors.com%'"),
+            ("MSC DIRECT", "https://www.mscdirect.com/browse/tn?searchterm=", "COALESCE(direct_url, '') = ''"),
+            ("MIDLAND METAL", "https://www.midlandindustries.com/search?q=", "COALESCE(direct_url, '') = ''"),
+            ("MOTION INDUSTRIES", "https://www.motion.com/products/search?q=", "COALESCE(direct_url, '') = ''"),
+            ("IMPERIAL DADE", "https://www.imperialdade.com/search?q=", "COALESCE(direct_url, '') = ''"),
+            ("GLOBAL INDUSTRIAL", "https://www.globalindustrial.com/searchResult?q=", "COALESCE(direct_url, '') = ''"),
+            ("CLEARBRAND", "https://www.clearbrand.com/search?q=", "COALESCE(direct_url, '') = ''"),
+            ("LOLLICUPSTORE", "https://lollicupstore.com/search?q=", "COALESCE(direct_url, '') = ''"),
+        ]
+        updated_counts: Dict[str, int] = {}
+        for vendor_name, base_search, where_clause in url_backfills:
+            cur.execute(f"""
+                UPDATE verified_deals
+                SET direct_url = '{base_search}' || COALESCE(NULLIF(mpn, ''), NULLIF(upc, ''), asin)
+                WHERE UPPER(COALESCE(vendor, '')) = ?
+                  AND ({where_clause})
+            """, (vendor_name,))
+            updated_counts[vendor_name] = cur.rowcount
 
         conn.commit()
         conn.close()
         logger.info(
-            "Startup DB hygiene complete (Unmapped leads preserved): purged %d speculative rows | backfilled URLs (BCI=%d, MSC=%d, Midland=%d).",
+            "Startup DB hygiene complete (Unmapped leads preserved): purged %d speculative rows | backfilled URLs=%s.",
             purged,
-            bci_updated,
-            msc_updated,
-            mid_updated,
+            updated_counts,
         )
     except Exception as exc:
         logger.warning("Startup DB hygiene notice: %s", exc)
@@ -408,7 +411,7 @@ def run_due_catalog_scripts() -> None:
                     "-u",
                     str(upc_hunter),
                     "--vendors",
-                    "PetEdge,Fastenal,Ferguson,Marlo Beauty Supply,Atlantic Spice,JB Tools,Prime National,Zoro,Contarmarket,BCI,Affirma",
+                    "PetEdge,Fastenal,Ferguson,Marlo Beauty Supply,Atlantic Spice,JB Tools,Prime National,Zoro,Contarmarket,BCI,Affirma,Midland Metal,Global Industrial,MSC Direct,Motion Industries,Imperial Dade,Clearbrand,LollicupStore",
                 ],
                 check=False,
                 timeout=5400,
@@ -445,7 +448,7 @@ def main() -> None:
 
     try:
         logger.info(
-            "Weekly Catalog Refresh Scheduler v3.2 active (preserves unmapped leads + auto-runs unexecuted scrapers on boot)."
+            "Weekly Catalog Refresh Scheduler v3.3 active (full 18-vendor B2B fleet + auto-runs unexecuted scrapers on boot)."
         )
         start_background_daemons()
 
