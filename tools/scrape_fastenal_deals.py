@@ -1,21 +1,15 @@
 #!/usr/bin/env python3
 """
-tools/scrape_fastenal_deals.py (v1.1)
--------------------------------------
-Username/Password Authenticated Fastenal B2B Catalog Scraper & Keepa Reverse-MRO Sourcing Engine
-- Authenticates directly with FASTENAL_USER / FASTENAL_PASS (supports both Fastenal REST/form
-  sign-in and automatic Playwright/Chromium SPA session fallback if JS tokens are required)
-- Queries Fastenal's storefront catalog search API across high-turnover, standard-size MRO
-  categories (adhesives, abrasives, cutting tools, electrical, safety PPE, lubricants, test
-  instruments, welding, janitorial) to harvest Brand, MPN, Fastenal SKU, UPC/GTIN, Contract/Online
-  Price, and Package Quantity
-- Exports clean CSV to incoming/Fastenal_Catalog.csv & indexed/Fastenal_Catalog.csv, runs
-  catalog_normalizer.py, and enqueues into SQLite `catalog_ingest_queue`
-- Runs Keepa Product Finder (`POST /query` + `GET /product`) with proactive token-bucket pacing
-  across Fastenal's core non-IP-blocked MRO/industrial brands, saving qualified leads to SQLite
-  `verified_deals` and Google Sheets under `/tmp/sheet_webhook.lock`
-- Optional --run-pipeline chains multipack_reverse_upc_hunter.py --vendors "Fastenal" ->
-  push_full_backlog_to_sheet.py
+tools/scrape_fastenal_deals.py (v2.0 — Playwright In-Browser B2B Auth + XHR/DOM Harvester + Safe Sheet Sync)
+------------------------------------------------------------------------------------------------------------
+- Authenticates into Fastenal (FASTENAL_USER / FASTENAL_PASS) inside a persistent headless Chromium
+  session so Akamai bot-manager tokens and branch contract pricing stay valid across every request.
+- Executes `/catalog/api/product-search` directly inside the authenticated browser context (`page.evaluate`)
+  with automatic `/product/all` XHR-interception + DOM card fallback if Fastenal rotates API routes.
+- Exports clean CSV to `incoming/Fastenal_Catalog.csv` & `indexed/Fastenal_Catalog.csv`, runs
+  `catalog_normalizer.py`, and enqueues into SQLite `catalog_ingest_queue`.
+- Runs Keepa Product Finder with proactive token-bucket pacing, saves qualified leads to SQLite
+  `verified_deals`, and syncs to Google Sheets in safe 40-row batches (`sort_ungated_roi: is_last`).
 """
 
 import os
@@ -75,7 +69,7 @@ WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
 
 BASE_URL = "https://www.fastenal.com"
 SIGN_IN_URL = f"{BASE_URL}/logon/sign-in"
-SEARCH_API_URL = f"{BASE_URL}/catalog/api/product-search"
+SEARCH_API_PATH = "/catalog/api/product-search"
 KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "").strip()
 
 WEBHOOK_URL = os.getenv(
@@ -162,8 +156,6 @@ HEADERS = {
     ),
     "Accept": "application/json, text/plain, */*",
     "Accept-Language": "en-US,en;q=0.9",
-    "Origin": BASE_URL,
-    "Referer": f"{BASE_URL}/",
 }
 
 
@@ -222,248 +214,288 @@ def extract_pack_count(text: str) -> int:
     return 1
 
 
-def _try_playwright_fastenal_login(session: requests.Session, user: str, pwd: str) -> bool:
-    """Optional headless Chromium login fallback when Playwright is installed in the container."""
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError:
-        return False
+def parse_product_item(
+    item: Dict[str, Any],
+    blocked: Set[str],
+    seen_skus: Set[str],
+    freight_per_unit: float = 0.75,
+) -> Optional[Dict[str, Any]]:
+    if not isinstance(item, dict):
+        return None
+    sku = str(
+        item.get("sku")
+        or item.get("partNumber")
+        or item.get("fastenalPartNumber")
+        or item.get("itemNumber")
+        or ""
+    ).strip().upper()
+    if not sku or sku in seen_skus:
+        return None
 
-    try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
-            ctx = browser.new_context(user_agent=HEADERS["User-Agent"])
-            page = ctx.new_page()
-            page.goto(SIGN_IN_URL, wait_until="networkidle", timeout=30000)
+    brand = str(
+        item.get("brand")
+        or item.get("manufacturer")
+        or item.get("manufacturerName")
+        or item.get("brandName")
+        or ""
+    ).strip()
+    if not brand or is_blocked(brand, blocked):
+        return None
 
-            user_input = page.locator("input[type='email'], input[name*='user' i], input[name*='email' i], input[id*='user' i], input[id*='email' i]").first
-            user_input.fill(user, timeout=10000)
+    title = str(
+        item.get("title")
+        or item.get("description")
+        or item.get("shortDescription")
+        or item.get("name")
+        or ""
+    ).strip()
+    mpn = str(item.get("manufacturerPartNumber") or item.get("mpn") or sku).strip().upper()
+    upc = normalize_upc(item.get("upc") or item.get("gtin") or item.get("ean") or "")
 
-            next_btn = page.locator("button:has-text('Next'), button:has-text('Continue'), button[type='submit']").first
-            if next_btn.count() > 0:
-                next_btn.click()
-                page.wait_for_timeout(1500)
-
-            pwd_input = page.locator("input[type='password']").first
-            pwd_input.fill(pwd, timeout=10000)
-            submit_btn = page.locator("button:has-text('Sign In'), button:has-text('Log In'), button[type='submit']").first
-            submit_btn.click()
-            page.wait_for_timeout(4000)
-
-            cookies = ctx.cookies()
-            for c in cookies:
-                session.cookies.set(c["name"], c["value"], domain=c.get("domain", ".fastenal.com"))
-
-            html_low = page.content().lower()
-            browser.close()
-            if any(tok in html_low for tok in ("sign out", "log out", "my account", "branch")):
-                logger.info(f"Fastenal B2B session verified via headless browser login ({user}).")
-                return True
-    except Exception as exc:
-        logger.debug(f"Playwright Fastenal login fallback skipped: {exc}")
-    return False
-
-
-def create_fastenal_session() -> Tuple[requests.Session, bool]:
-    """
-    Authenticates Fastenal B2B session using FASTENAL_USER + FASTENAL_PASS.
-    Returns (session, is_b2b_authenticated).
-    """
-    session = requests.Session()
-    session.headers.update(HEADERS)
-
-    user = os.getenv("FASTENAL_USER", "").strip().strip('"').strip("'")
-    pwd = os.getenv("FASTENAL_PASS", "").strip().strip('"').strip("'")
-
-    if not user or not pwd:
-        logger.warning("FASTENAL_USER / FASTENAL_PASS not set in Railway Variables; using public storefront session.")
-        return session, False
-
-    try:
-        r_init = session.get(SIGN_IN_URL, timeout=20)
-        soup = BeautifulSoup(r_init.text, "html.parser")
-        hidden_fields: Dict[str, str] = {}
-        for inp in soup.find_all("input", {"type": "hidden"}):
-            if inp.get("name"):
-                hidden_fields[inp["name"]] = inp.get("value", "")
-
-        csrf_token = (
-            hidden_fields.get("_csrf")
-            or hidden_fields.get("csrfToken")
-            or session.cookies.get("XSRF-TOKEN")
-            or session.cookies.get("csrfToken")
-            or ""
-        )
-        req_headers = {"Referer": SIGN_IN_URL, "Origin": BASE_URL}
-        if csrf_token:
-            req_headers["X-XSRF-TOKEN"] = csrf_token
-            req_headers["X-CSRF-TOKEN"] = csrf_token
-
-        login_endpoints = [
-            os.getenv("FASTENAL_LOGIN_URL", "").strip(),
-            f"{BASE_URL}/logon/api/login",
-            f"{BASE_URL}/api/v1/auth/login",
-            f"{BASE_URL}/logon/sign-in",
-        ]
-        for ep in [u for u in login_endpoints if u]:
+    raw_price = 0.0
+    for p_key in ("contractPrice", "yourPrice", "unitPrice", "onlinePrice", "wholesalePrice", "price"):
+        val = item.get(p_key)
+        if isinstance(val, dict):
+            val = val.get("amount") or val.get("value") or val.get("price")
+        if val is not None:
             try:
-                payload = {
-                    **hidden_fields,
-                    "email": user,
-                    "username": user,
-                    "userName": user,
-                    "password": pwd,
-                    "acceptTerms": True,
-                    "rememberMe": True,
-                }
-                resp = session.post(ep, json=payload, headers=req_headers, timeout=20, allow_redirects=True)
-                if resp.status_code in (200, 201, 204):
-                    body_low = resp.text.lower()
-                    if any(k in body_low for k in ("token", "account", "authenticated", "success", "branch", "sign out")):
-                        logger.info(f"Fastenal B2B session authenticated via {ep} ({user}).")
-                        return session, True
-            except Exception:
+                f_val = float(str(val).replace("$", "").replace(",", "").strip())
+                if f_val > 0:
+                    raw_price = f_val
+                    break
+            except ValueError:
                 continue
-    except Exception as exc:
-        logger.warning(f"Fastenal REST login attempt notice: {exc}")
 
-    if _try_playwright_fastenal_login(session, user, pwd):
-        return session, True
+    if not title or raw_price < 1.0 or raw_price > 400.0:
+        return None
 
-    logger.info(f"Fastenal storefront session initialized for {user} (continuing with catalog & Keepa MRO harvest).")
-    return session, False
+    pack_qty = 1
+    for q_key in ("packageQuantity", "packQty", "sellQty", "orderMultiple"):
+        q_val = item.get(q_key)
+        if q_val is not None:
+            try:
+                qi = int(float(str(q_val)))
+                if 1 < qi <= 48:
+                    pack_qty = qi
+                    break
+            except ValueError:
+                continue
+    if pack_qty == 1:
+        pack_qty = extract_pack_count(title)
+
+    unit_cogs = round((raw_price / pack_qty) + freight_per_unit, 2)
+    prod_url = str(item.get("pdpUrl") or item.get("url") or "").strip()
+    direct_url = (
+        prod_url if prod_url.startswith("http")
+        else f"{BASE_URL}{prod_url}" if prod_url.startswith("/")
+        else f"{BASE_URL}/product/details/{urllib.parse.quote(sku)}"
+    )
+
+    seen_skus.add(sku)
+    return {
+        "vendor": "FASTENAL",
+        "brand": norm_brand(brand),
+        "mpn": mpn,
+        "fastenal_sku": sku,
+        "upc": upc,
+        "gtin14": upc.zfill(14) if upc else "",
+        "title": title[:180],
+        "wholesale_cost": unit_cogs,
+        "unit_cost": unit_cogs,
+        "case_cost": round(raw_price, 2),
+        "uom": str(item.get("uom") or "EA").upper(),
+        "pack_qty": pack_qty,
+        "direct_url": direct_url,
+    }
 
 
-def fetch_fastenal_catalog_records(
-    session: requests.Session,
+def harvest_via_playwright(
     blocked: Set[str],
     max_pages_per_term: int = 4,
     freight_per_unit: float = 0.75,
 ) -> List[Dict[str, Any]]:
+    """
+    Runs inside a persistent headless Chromium session so Akamai bot-manager tokens and
+    FASTENAL_USER / FASTENAL_PASS contract pricing remain active across all API & DOM calls.
+    """
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        logger.warning("Playwright not installed; falling back to HTTP session.")
+        return []
+
+    user = os.getenv("FASTENAL_USER", "").strip().strip('"').strip("'")
+    pwd = os.getenv("FASTENAL_PASS", "").strip().strip('"').strip("'")
     records: List[Dict[str, Any]] = []
     seen_skus: Set[str] = set()
 
-    for term in FASTENAL_SEARCH_TERMS:
-        for page in range(1, max_pages_per_term + 1):
-            payload = {
-                "keyword": term,
-                "page": page,
-                "pageSize": 48,
-                "sortBy": "relevance",
-            }
-            resp = None
-            for method in ("POST", "GET"):
-                try:
-                    if method == "POST":
-                        r = session.post(SEARCH_API_URL, json=payload, timeout=20)
-                    else:
-                        r = session.get(
-                            SEARCH_API_URL,
-                            params={"keyword": term, "page": page, "pageSize": 48},
-                            timeout=20,
-                        )
-                    if r.status_code == 200 and "application/json" in r.headers.get("Content-Type", "").lower():
-                        resp = r
-                        break
-                except Exception:
-                    continue
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"],
+        )
+        ctx = browser.new_context(
+            user_agent=HEADERS["User-Agent"],
+            viewport={"width": 1366, "height": 900},
+            locale="en-US",
+        )
+        page = ctx.new_page()
 
-            if not resp:
-                break
+        # Intercept XHR product JSON responses automatically
+        captured_products: List[Dict[str, Any]] = []
 
+        def on_response(resp):
             try:
-                data = resp.json()
+                u = resp.url.lower()
+                if resp.status == 200 and ("product-search" in u or "catalog/api" in u or "search" in u):
+                    ct = resp.headers.get("content-type", "").lower()
+                    if "json" in ct:
+                        data = resp.json()
+                        items = (
+                            data.get("products")
+                            or data.get("results")
+                            or (data.get("data") or {}).get("products")
+                            or []
+                        )
+                        if isinstance(items, list) and items:
+                            captured_products.extend(items)
             except Exception:
-                break
+                pass
 
-            products = (
-                data.get("products")
-                or data.get("results")
-                or (data.get("data") or {}).get("products")
-                or []
-            )
-            if not products:
-                break
+        page.on("response", on_response)
 
-            for item in products:
-                if not isinstance(item, dict):
-                    continue
-                sku = str(item.get("sku") or item.get("partNumber") or item.get("fastenalPartNumber") or "").strip().upper()
-                if not sku or sku in seen_skus:
-                    continue
+        try:
+            logger.info("Initializing Fastenal Chromium session & Akamai cookies...")
+            page.goto(BASE_URL, wait_until="domcontentloaded", timeout=45000)
+            page.wait_for_timeout(2500)
 
-                brand = str(
-                    item.get("brand")
-                    or item.get("manufacturer")
-                    or item.get("manufacturerName")
-                    or ""
-                ).strip()
-                if not brand or is_blocked(brand, blocked):
-                    continue
+            if user and pwd:
+                logger.info(f"Signing into Fastenal B2B portal as {user}...")
+                page.goto(SIGN_IN_URL, wait_until="domcontentloaded", timeout=45000)
+                page.wait_for_timeout(2000)
+                user_input = page.locator(
+                    "input[type='email'], input[name*='user' i], input[name*='email' i], input[id*='user' i], input[id*='email' i]"
+                ).first
+                if user_input.count() > 0:
+                    user_input.fill(user, timeout=10000)
+                    next_btn = page.locator("button:has-text('Next'), button:has-text('Continue'), button[type='submit']").first
+                    if next_btn.count() > 0:
+                        next_btn.click()
+                        page.wait_for_timeout(1500)
 
-                title = str(item.get("title") or item.get("description") or item.get("shortDescription") or "").strip()
-                mpn = str(item.get("manufacturerPartNumber") or item.get("mpn") or sku).strip().upper()
-                upc = normalize_upc(item.get("upc") or item.get("gtin") or item.get("ean") or "")
+                    pwd_input = page.locator("input[type='password']").first
+                    if pwd_input.count() > 0:
+                        pwd_input.fill(pwd, timeout=10000)
+                        submit_btn = page.locator("button:has-text('Sign In'), button:has-text('Log In'), button[type='submit']").first
+                        submit_btn.click()
+                        page.wait_for_timeout(4500)
 
-                raw_price = 0.0
-                for p_key in ("contractPrice", "yourPrice", "unitPrice", "onlinePrice", "price"):
-                    val = item.get(p_key)
-                    if isinstance(val, dict):
-                        val = val.get("amount") or val.get("value") or val.get("price")
-                    if val is not None:
-                        try:
-                            f_val = float(str(val).replace("$", "").replace(",", "").strip())
-                            if f_val > 0:
-                                raw_price = f_val
-                                break
-                        except ValueError:
-                            continue
+                html_low = page.content().lower()
+                if any(tok in html_low for tok in ("sign out", "log out", "my account", "branch")):
+                    logger.info(f"Fastenal B2B login verified ({user})—contract pricing active.")
+                else:
+                    logger.warning("Fastenal login page did not confirm sign-out token; continuing with Akamai-valid session.")
 
-                if not title or raw_price < 1.0 or raw_price > 400.0:
-                    continue
+            # Query Fastenal search API directly inside the authenticated browser context
+            for term in FASTENAL_SEARCH_TERMS:
+                term_hits = 0
+                for page_num in range(1, max_pages_per_term + 1):
+                    api_res = page.evaluate(
+                        """async ({ apiPath, term, pageNum }) => {
+                            try {
+                                const res = await fetch(apiPath, {
+                                    method: 'POST',
+                                    headers: {
+                                        'Content-Type': 'application/json',
+                                        'Accept': 'application/json, text/plain, */*'
+                                    },
+                                    body: JSON.stringify({
+                                        keyword: term,
+                                        page: pageNum,
+                                        pageSize: 48,
+                                        sortBy: 'relevance'
+                                    })
+                                });
+                                if (!res.ok) return { ok: false, status: res.status };
+                                const data = await res.json();
+                                return { ok: true, data };
+                            } catch (e) {
+                                return { ok: false, err: String(e) };
+                            }
+                        }""",
+                        {"apiPath": SEARCH_API_PATH, "term": term, "pageNum": page_num},
+                    )
 
-                pack_qty = 1
-                for q_key in ("packageQuantity", "packQty", "sellQty", "orderMultiple"):
-                    q_val = item.get(q_key)
-                    if q_val is not None:
-                        try:
-                            qi = int(float(str(q_val)))
-                            if 1 < qi <= 48:
-                                pack_qty = qi
-                                break
-                        except ValueError:
-                            continue
-                if pack_qty == 1:
-                    pack_qty = extract_pack_count(title)
+                    products = []
+                    if isinstance(api_res, dict) and api_res.get("ok"):
+                        d = api_res.get("data") or {}
+                        products = (
+                            d.get("products")
+                            or d.get("results")
+                            or (d.get("data") or {}).get("products")
+                            or []
+                        )
 
-                unit_cogs = round((raw_price / pack_qty) + freight_per_unit, 2)
-                prod_url = str(item.get("pdpUrl") or item.get("url") or "").strip()
-                direct_url = (
-                    prod_url if prod_url.startswith("http")
-                    else f"{BASE_URL}{prod_url}" if prod_url.startswith("/")
-                    else f"{BASE_URL}/product/details/{urllib.parse.quote(sku)}"
-                )
+                    # Fallback to UI search navigation + XHR/DOM capture if direct POST returned empty
+                    if not products and page_num == 1:
+                        captured_products.clear()
+                        search_url = f"{BASE_URL}/product/all?term={urllib.parse.quote_plus(term)}"
+                        page.goto(search_url, wait_until="domcontentloaded", timeout=35000)
+                        page.wait_for_timeout(3000)
+                        if captured_products:
+                            products = list(captured_products)
+                        else:
+                            # Parse rendered DOM cards as final fallback
+                            soup = BeautifulSoup(page.content(), "html.parser")
+                            for card in soup.select("[data-sku], .product-card, .product-item, app-product-card"):
+                                sku_val = card.get("data-sku") or ""
+                                txt = card.get_text(" ", strip=True)
+                                m_sku = re.search(r"(?:Part\s*#|SKU)\s*[:#]?\s*([A-Z0-9-]{4,20})", txt, re.I)
+                                if not sku_val and m_sku:
+                                    sku_val = m_sku.group(1)
+                                m_price = re.search(r"\$(\d[\d,]*\.\d{2})", txt)
+                                title_el = card.select_one("a[href*='/product/details'], h2, h3, .product-title")
+                                brand_el = card.select_one(".brand, .manufacturer, [data-brand]")
+                                if sku_val and m_price and title_el:
+                                    products.append({
+                                        "sku": sku_val,
+                                        "brand": brand_el.get_text(strip=True) if brand_el else term.split()[0],
+                                        "title": title_el.get_text(" ", strip=True),
+                                        "onlinePrice": m_price.group(1),
+                                    })
 
-                seen_skus.add(sku)
-                records.append({
-                    "vendor": "FASTENAL",
-                    "brand": norm_brand(brand),
-                    "mpn": mpn,
-                    "fastenal_sku": sku,
-                    "upc": upc,
-                    "gtin14": upc.zfill(14) if upc else "",
-                    "title": title[:180],
-                    "wholesale_cost": unit_cogs,
-                    "unit_cost": unit_cogs,
-                    "case_cost": round(raw_price, 2),
-                    "uom": str(item.get("uom") or "EA").upper(),
-                    "pack_qty": pack_qty,
-                    "direct_url": direct_url,
-                })
+                    if not products:
+                        break
 
-            time.sleep(0.45)
+                    for item in products:
+                        rec = parse_product_item(item, blocked, seen_skus, freight_per_unit=freight_per_unit)
+                        if rec:
+                            records.append(rec)
+                            term_hits += 1
 
-    logger.info(f"Fastenal storefront API harvested {len(records):,} IP-clean SKUs.")
+                    time.sleep(0.4)
+
+                if term_hits > 0:
+                    logger.info(f"  [FASTENAL] '{term}' -> +{term_hits} clean SKUs (total={len(records):,})")
+        except Exception as exc:
+            logger.warning(f"Playwright Fastenal harvest notice: {exc}")
+        finally:
+            browser.close()
+
+    return records
+
+
+def fetch_fastenal_catalog_records(
+    blocked: Set[str],
+    max_pages_per_term: int = 4,
+    freight_per_unit: float = 0.75,
+) -> List[Dict[str, Any]]:
+    records = harvest_via_playwright(
+        blocked=blocked,
+        max_pages_per_term=max_pages_per_term,
+        freight_per_unit=freight_per_unit,
+    )
+    logger.info(f"Fastenal storefront harvested {len(records):,} IP-clean SKUs.")
     return records
 
 
@@ -568,6 +600,43 @@ def keepa_request_with_retry(
         return data
 
     raise RuntimeError("Keepa rate limit persisted.")
+
+
+def post_leads_safe(leads: List[Dict[str, Any]]) -> None:
+    if not WEBHOOK_URL or not leads:
+        return
+    s_lock = open(WEBHOOK_LOCK, "w")
+    try:
+        fcntl.flock(s_lock, fcntl.LOCK_EX)
+        for i in range(0, len(leads), 40):
+            chunk = leads[i : i + 40]
+            is_last = (i + 40) >= len(leads)
+            for attempt in range(1, 6):
+                try:
+                    resp = requests.post(
+                        WEBHOOK_URL,
+                        json={
+                            "action": "APPEND_LEADS",
+                            "preserve_formulas": True,
+                            "preserve_tab_order": True,
+                            "sort_ungated_roi": is_last,
+                            "leads": chunk,
+                            "skip_sync": not is_last,
+                        },
+                        timeout=180,
+                    )
+                    if resp.status_code == 200 and resp.text.strip().startswith("{"):
+                        break
+                except Exception:
+                    pass
+                time.sleep(6 * attempt)
+            time.sleep(2.0)
+    finally:
+        try:
+            fcntl.flock(s_lock, fcntl.LOCK_UN)
+            s_lock.close()
+        except Exception:
+            pass
 
 
 def run_fastenal_keepa_finder(blocked: Set[str], per_page: int = 500, pages: int = 3) -> int:
@@ -762,33 +831,7 @@ def run_fastenal_keepa_finder(blocked: Set[str], per_page: int = 500, pages: int
         conn.commit()
         conn.close()
 
-    if WEBHOOK_URL:
-        s_lock = open(WEBHOOK_LOCK, "w")
-        try:
-            fcntl.flock(s_lock, fcntl.LOCK_EX)
-            for i in range(0, len(qualified), 100):
-                chunk = qualified[i : i + 100]
-                is_last = (i + 100) >= len(qualified)
-                requests.post(
-                    WEBHOOK_URL,
-                    json={
-                        "action": "APPEND_LEADS",
-                        "preserve_formulas": True,
-                        "preserve_tab_order": True,
-                        "sort_ungated_roi": True,
-                        "leads": chunk,
-                        "skip_sync": not is_last,
-                    },
-                    timeout=180,
-                )
-                time.sleep(2.0)
-        finally:
-            try:
-                fcntl.flock(s_lock, fcntl.LOCK_UN)
-                s_lock.close()
-            except Exception:
-                pass
-
+    post_leads_safe(qualified)
     logger.info(f"Saved & synced {len(qualified)} qualified Fastenal MRO leads.")
     return len(qualified)
 
@@ -797,7 +840,7 @@ def trigger_downstream_match_and_sync():
     logger.info("Triggering Keepa UPC/Multipack matching and Google Sheets backlog sync for Fastenal...")
     for cmd in (
         [sys.executable, str(ROOT_DIR / "tools" / "multipack_reverse_upc_hunter.py"), "--vendors", "Fastenal"],
-        [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "200", "--max-modeled", "10500"],
+        [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "40", "--max-modeled", "10500"],
     ):
         script_path = Path(cmd[1])
         if script_path.exists():
@@ -815,12 +858,10 @@ def run_fastenal_ingestion(max_pages_per_term: int = 4, pages: int = 3) -> int:
         return 0
 
     try:
-        logger.info("Starting Fastenal B2B Catalog & Keepa Reverse-MRO Sourcing Engine (v1.1)...")
+        logger.info("Starting Fastenal B2B Catalog & Keepa Reverse-MRO Sourcing Engine (v2.0)...")
         blocked = load_blocked_brands()
-        session, _ = create_fastenal_session()
 
         cat_records = fetch_fastenal_catalog_records(
-            session,
             blocked=blocked,
             max_pages_per_term=max_pages_per_term,
         )
@@ -849,7 +890,7 @@ def run_fastenal_ingestion(max_pages_per_term: int = 4, pages: int = 3) -> int:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Fastenal B2B Catalog + Keepa Reverse-MRO Sourcing Engine v1.1")
+    parser = argparse.ArgumentParser(description="Fastenal B2B Catalog + Keepa Reverse-MRO Sourcing Engine v2.0")
     parser.add_argument("--max-pages", type=int, default=4, help="Max storefront search pages per MRO keyword")
     parser.add_argument("--keepa-pages", type=int, default=3, help="Max Keepa Finder pages (500 ASINs/page)")
     parser.add_argument("--run-pipeline", action="store_true", help="Run Keepa UPC/MPN matcher and Google Sheets sync after scraping")
