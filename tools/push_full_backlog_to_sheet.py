@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
-tools/push_full_backlog_to_sheet.py (v20.70 — SQLite Lock Retry + 75-Row Safe Batching + Full 10k+ Sync)
-------------------------------------------------------------------------------------------------------
+tools/push_full_backlog_to_sheet.py (v20.71 — SQLite Lock Retry + 75-Row Safe Batching + --max-leads Compat)
+----------------------------------------------------------------------------------------------------------
 - Coordinates via `/tmp/sheet_webhook.lock` so `push_full_backlog_to_sheet.py` and
   `sp_api_restrictions_daemon.py` never collide on Google Apps Script's `ScriptLock`.
 - Retries SQLite `database is locked` (`OperationalError`) up to 15 times with jittered backoff
   and `BEGIN IMMEDIATE` transactions so background daemons never crash a sheet sync.
-- Defaults to `--batch-size 75` to prevent Google Apps Script payload/execution timeouts.
-- Properly detects Google Apps Script HTML rate-limit/429 responses on HTTP 200 and backs off.
+- Accepts `--max-leads` alongside `--max-modeled` for backwards compatibility with legacy callers.
+- Includes direct search URL builders for all 18 B2B distributors (`Global Industrial`, `Clearbrand`,
+  `LollicupStore`, `Imperial Dade`, `Motion Industries`, `MSC Direct`, `Midland Metal`, etc.).
 """
 
 import os
@@ -74,6 +75,9 @@ PRIORITY_NEW_VENDORS = {
     "PETEDGE",
     "MOTION INDUSTRIES",
     "ATLANTIC SPICE",
+    "GLOBAL INDUSTRIAL",
+    "CLEARBRAND",
+    "LOLLICUPSTORE",
 }
 
 
@@ -194,6 +198,18 @@ def build_direct_vendor_url(vendor: str, mpn: str, upc: str, title: str, existin
         return f"https://www.mscdirect.com/browse/tn?searchterm={q}"
     if "MIDLAND" in v_up:
         return f"https://www.midlandindustries.com/search?q={q}"
+    if "MOTION" in v_up:
+        return f"https://www.motion.com/products/search?q={q}"
+    if "IMPERIAL" in v_up:
+        return f"https://www.imperialdade.com/search?q={q}"
+    if "GLOBAL INDUSTRIAL" in v_up:
+        return f"https://www.globalindustrial.com/searchResult?q={q}"
+    if "CLEARBRAND" in v_up:
+        return f"https://www.clearbrand.com/search?q={q}"
+    if "LOLLICUP" in v_up:
+        return f"https://lollicupstore.com/search?q={q}"
+    if "BCI" in v_up:
+        return f"https://www.bcidist.com/search?q={q}"
     return ""
 
 
@@ -421,24 +437,27 @@ def post_batch_with_retry(leads: List[Dict[str, Any]], is_last: bool, max_retrie
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Push full qualified & modeled backlog to Google Sheets (v20.70)")
+    parser = argparse.ArgumentParser(description="Push full qualified & modeled backlog to Google Sheets (v20.71)")
     parser.add_argument("--batch-size", type=int, default=75, help="Rows per Apps Script webhook batch")
     parser.add_argument("--max-modeled", type=int, default=10500, help="Maximum total leads to collect and push")
+    parser.add_argument("--max-leads", type=int, default=None, help="Alias for --max-modeled from legacy callers")
     parser.add_argument("--skip-first", type=int, default=0, help="Skip first N leads when resuming")
     parser.add_argument("--reset-sync", action="store_true", help="Clear sheet_synced_leads and force full re-sync")
     args = parser.parse_args()
+
+    effective_max = args.max_leads if args.max_leads is not None else args.max_modeled
 
     if not WEBHOOK_URL:
         print("[ERROR] SHEET_WEBHOOK_URL / BUY_LIST_WEBHOOK_URL not configured.", flush=True)
         sys.exit(1)
 
     conn = get_db_connection()
-    leads = collect_backlog_leads(conn, max_modeled=args.max_modeled, reset_sync=args.reset_sync)
+    leads = collect_backlog_leads(conn, max_modeled=effective_max, reset_sync=args.reset_sync)
     if args.skip_first > 0:
         leads = leads[args.skip_first:]
 
     total = len(leads)
-    print(f"[INFO] Collected {total:,} eligible leads (max_modeled={args.max_modeled:,}). Pushing in batches of {args.batch_size}...", flush=True)
+    print(f"[INFO] Collected {total:,} eligible leads (max_modeled={effective_max:,}). Pushing in batches of {args.batch_size}...", flush=True)
     if total == 0:
         conn.close()
         return
