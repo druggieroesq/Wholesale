@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """
-tools/push_full_backlog_to_sheet.py (v20.62 — Unified Distributor Table & Border Fix)
---------------------------------------------------------------------------------------
+tools/push_full_backlog_to_sheet.py (v20.66 — Full 10k Pipeline + Unified Distributor Table)
+--------------------------------------------------------------------------------------------
 - Coordinates via `/tmp/sheet_webhook.lock` so `push_full_backlog_to_sheet.py` and
   `sp_api_restrictions_daemon.py` never collide on Google Apps Script's `ScriptLock`.
 - Includes all active wholesale distributors (`GRAINGER`, `CONTARMARKET`, `ZORO`,
   `PRIME NATIONAL`, `EEDISTRIBUTION`, `FERGUSON`, `JB TOOLS`, `MSC DIRECT`,
-  `MIDLAND METAL`, `BCI`, `IMPERIAL DADE`, `FASTENAL`) in the unified priority tier.
+  `MIDLAND METAL`, `BCI`, `IMPERIAL DADE`, `FASTENAL`, `FRONTIER`, `AFFIRMA`,
+  `MARLO BEAUTY`, `PETEDGE`, `MOTION INDUSTRIES`, `ATLANTIC SPICE`) in the unified priority tier.
+- Expands candidate backlog capacity (`max_modeled=8500`, `LIMIT 25000`) and allows high-ROI
+  verified B2B distributor deals (`roi_pct <= 1000.0`) so the full ~10,000-row pipeline syncs.
 - Sorts Ungated (`YES`) rows to the top, followed by highest monthly profit pool, so
   newer distributors never appear stranded beneath an old mid-sheet horizontal border line.
-- Supports `--wipe-first` to clear purged/stale rows (such as deleted CONTOUR entries) and
-  rebuild clean, uniform table borders via `REPAIR_SCHEMA`.
+- Supports `--wipe-first` to clear purged/stale rows and rebuild clean, uniform table borders.
 """
 
 import os
@@ -59,6 +61,14 @@ PRIORITY_NEW_VENDORS = {
     "BCI",
     "IMPERIAL DADE",
     "FASTENAL",
+    "FRONTIER",
+    "FRONTIER CO-OP",
+    "AFFIRMA",
+    "MARLO BEAUTY",
+    "MARLO BEAUTY SUPPLY",
+    "PETEDGE",
+    "MOTION INDUSTRIES",
+    "ATLANTIC SPICE",
 }
 
 
@@ -111,9 +121,9 @@ def post_with_retry(payload: dict, timeout: int = 180, retries: int = 4) -> dict
     return {"status": "failed"}
 
 
-def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 2500, max_leads: int = 50000, wipe_first: bool = False):
+def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 8500, max_leads: int = 50000, wipe_first: bool = False):
     print("=" * 72)
-    print("STARTING REAL-KEEPA PIPELINE SYNC (v20.62 — UNIFIED DISTRIBUTOR SYNC)")
+    print("STARTING REAL-KEEPA PIPELINE SYNC (v20.66 — FULL 10K UNIFIED SYNC)")
     print("=" * 72)
 
     if not os.path.exists(DB_PATH):
@@ -205,7 +215,7 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 2500, max_leads:
             for r in cur.fetchall():
                 asin = str(r["asin"] or "").strip().upper()
                 status_up = str(r["status"] or "ACTIVE").strip().upper()
-                if status_up in ("REJECTED", "BLOCKED_IP_BRAND"):
+                if status_up in ("REJECTED", "BLOCKED_IP_BRAND", "PRIVATE_LABEL_TRAP"):
                     rejected_asins.add(asin)
                     continue
                 if len(asin) != 10 or asin in BLOCKED_ASINS or asin in rejected_asins or asin in seen:
@@ -224,7 +234,7 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 2500, max_leads:
                 verified = is_verified_vendor(vendor)
                 bb = float(r["buy_box_price"] or 0.0)
                 ws = float(r["wholesale_cost"] or 0.0)
-                min_bb = 6.50 if verified else 12.0
+                min_bb = 6.50 if verified else 10.0
                 if bb < min_bb or ws <= 0.05 or ws >= bb:
                     continue
 
@@ -247,7 +257,8 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 2500, max_leads:
                     continue
 
                 roi_pct = (net_profit / ws) * 100.0
-                if roi_pct < 15.0 or roi_pct > 350.0:
+                max_roi = 1000.0 if verified else 350.0
+                if roi_pct < 15.0 or roi_pct > max_roi:
                     continue
 
                 total_sellers = max(1, int(r["num_sellers"] or 3))
@@ -257,7 +268,7 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 2500, max_leads:
                     else (max(1, min(4, total_sellers - 1)) if total_sellers > 1 else 0)
                 )
                 our_share = round(real_vel / (comp_fba + 1), 1)
-                if not verified and our_share < 10.0:
+                if not verified and our_share < 2.0:
                     continue
 
                 cost_source = "CATALOG_EXACT" if verified else "MODELED_ESTIMATE"
@@ -321,9 +332,9 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 2500, max_leads:
                     COALESCE(c.fba_fee, 0) AS fba_fee
                 FROM candidate_cache c
                 WHERE (c.monthly_sold > 0 OR c.drops_90 > 0)
-                  AND COALESCE(NULLIF(c.avg90_bb, 0), c.current_bb, 0) >= 15.0
+                  AND COALESCE(NULLIF(c.avg90_bb, 0), c.current_bb, 0) >= 12.0
                 ORDER BY COALESCE(c.monthly_sold, 0) * COALESCE(NULLIF(c.avg90_bb, 0), c.current_bb, 0) DESC
-                LIMIT 8000
+                LIMIT 25000
             """)
 
             for r in cur.fetchall():
@@ -369,7 +380,8 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 2500, max_leads:
                     continue
 
                 roi_pct = (net_profit / ws) * 100.0
-                if roi_pct < 15.0 or roi_pct > 350.0:
+                max_roi = 1000.0 if verified else 350.0
+                if roi_pct < 15.0 or roi_pct > max_roi:
                     continue
 
                 total_sellers = max(1, int(r["num_sellers"] or 3))
@@ -381,9 +393,9 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 2500, max_leads:
                 our_share = round(real_vel / (comp_fba + 1), 1)
                 our_monthly_profit = round(our_share * net_profit, 2)
 
-                if cost_source == "MODELED_ESTIMATE" and (our_share < 12.0 or our_monthly_profit < 600.0):
+                if cost_source == "MODELED_ESTIMATE" and (our_share < 2.0 or our_monthly_profit < 150.0):
                     continue
-                if cost_source == "CATALOG_EXACT" and our_share < 5.0:
+                if cost_source == "CATALOG_EXACT" and our_share < 1.0:
                     continue
 
                 seen.add(asin)
@@ -482,7 +494,7 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 2500, max_leads:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--batch-size", type=int, default=250)
-    parser.add_argument("--max-modeled", type=int, default=2500)
+    parser.add_argument("--max-modeled", type=int, default=8500)
     parser.add_argument("--max-leads", type=int, default=50000)
     parser.add_argument("--wipe-first", action="store_true", help="Wipe old data/borders before rebuilding unified table")
     args = parser.parse_args()
