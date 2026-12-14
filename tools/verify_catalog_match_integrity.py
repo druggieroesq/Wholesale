@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 """
-tools/verify_catalog_match_integrity.py (v1.0 — SP-API + Size/Volume/Pack/Weight Mismatch Guard)
-------------------------------------------------------------------------------------------------
+tools/verify_catalog_match_integrity.py (v1.1 — SP-API + Title/Token Fallback + Sub-15% COGS Quarantine)
+---------------------------------------------------------------------------------------------------------
 Automatically audits `verified_deals` in SQLite before Google Sheets sync using:
 1. Normalized volume/weight/count parser (fl oz, oz, ml, gal, qt, lb, ct, pk) comparing
-   Amazon title vs. indexed distributor catalog title.
-2. SP-API Catalog Items (`2022-04-01`, `includedData=summaries,dimensions,attributes`) to verify
+   Amazon title vs. indexed distributor catalog title (via UPC/MPN OR title-token fallback).
+2. SP-API Catalog Items (`2022-04-01`, `includedData=summaries,dimensions`) to verify
    `packageQuantity` and packaged weight (0 Keepa tokens).
-3. Sub-20% COGS-to-Buy-Box ratio & >250% ROI anomaly check:
-   - Confirmed size/pack mismatches -> deleted or quarantined (`SIZE_OR_PACK_MISMATCH`)
-   - Unconfirmed >250% ROI outliers -> tagged `[VERIFY SIZE/PACK]` so they never pollute clean leads.
+3. Sub-15% & Sub-20% COGS-to-Buy-Box ratio & >250% ROI anomaly checks:
+   - Confirmed size/weight mismatches -> deleted (`SIZE_OR_PACK_MISMATCH`)
+   - Unverified sub-15% COGS outliers (>450% ROI without catalog size confirmation) -> quarantined
+     (`status = 'SIZE_MISMATCH_REVIEW'`) so legacy size mismatches never sit at the top of Buy Lists
+   - Unconfirmed >250% ROI / sub-20% COGS outliers -> tagged `[VERIFY SIZE/PACK]`
 """
 
-import json
 import logging
 import os
 import re
@@ -20,7 +21,7 @@ import sqlite3
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 import requests
@@ -57,6 +58,7 @@ PACK_RE = re.compile(
     r"(?:pack\s*of|pk\s*of|box\s*of|case\s*of)\s*:?\s*(\d+)|\b(\d+)[-\s]?(?:pack|pk|ct|count|pcs|tubes|per\s*pack)\b",
     re.IGNORECASE,
 )
+STOPWORDS = {"FOR", "WITH", "AND", "THE", "PACK", "COUNT", "EACH", "DOG", "CAT", "PETS", "PET", "SIZE", "NEW"}
 
 
 def normalize_measurement(text: str) -> Optional[Tuple[str, float]]:
@@ -103,11 +105,20 @@ def extract_pack_qty(text: str) -> int:
     return 1
 
 
-def load_catalog_lookup() -> Dict[str, Dict[str, Any]]:
-    """Map UPC/GTIN14 and MPN -> distributor title, unit_cost, case_qty, weight_lbs."""
+def title_signature(text: str) -> Tuple[str, ...]:
+    tokens = [
+        t for t in re.findall(r"[A-Z0-9]{4,}", str(text or "").upper())
+        if t not in STOPWORDS and not t.isdigit()
+    ]
+    return tuple(tokens[:3])
+
+
+def load_catalog_lookup() -> Tuple[Dict[str, Dict[str, Any]], Dict[Tuple[str, ...], List[Dict[str, Any]]]]:
+    """Map UPC/GTIN14, MPN, and title-prefix signature -> distributor title, unit_cost, weight_lbs."""
     lookup: Dict[str, Dict[str, Any]] = {}
+    sig_lookup: Dict[Tuple[str, ...], List[Dict[str, Any]]] = {}
     if not INDEXED_DIR.exists():
-        return lookup
+        return lookup, sig_lookup
 
     for f in sorted(INDEXED_DIR.glob("*.csv")):
         try:
@@ -118,14 +129,28 @@ def load_catalog_lookup() -> Dict[str, Dict[str, Any]]:
             upc_c = next((c for c in ("gtin14", "upc", "upc_raw") if c in df.columns), None)
             mpn_c = next((c for c in ("mpn", "clean_mpn", "bci_item", "sku") if c in df.columns), None)
             title_c = next((c for c in ("title", "description") if c in df.columns), None)
+            cost_c = next((c for c in ("unit_cost", "wholesale_cost", "price") if c in df.columns), None)
             wt_c = next((c for c in ("weight_lbs", "weight") if c in df.columns), None)
             if not title_c:
                 continue
 
             for _, r in df.iterrows():
+                dist_title = str(r.get(title_c) or "").strip()
+                if not dist_title:
+                    continue
+                try:
+                    unit_cost = float(str(r.get(cost_c) or "0").replace("$", "").strip() or 0.0)
+                except ValueError:
+                    unit_cost = 0.0
+                try:
+                    dist_wt = float(str(r.get(wt_c) or "0").strip() or 0.0)
+                except ValueError:
+                    dist_wt = 0.0
+
                 rec = {
-                    "dist_title": str(r.get(title_c) or "").strip(),
-                    "dist_weight_lbs": float(r[wt_c]) if (wt_c and r.get(wt_c) and str(r[wt_c]).replace(".", "", 1).isdigit()) else 0.0,
+                    "dist_title": dist_title,
+                    "unit_cost": unit_cost,
+                    "dist_weight_lbs": dist_wt,
                 }
                 if upc_c and r.get(upc_c):
                     digits = re.sub(r"\D", "", str(r[upc_c]))
@@ -135,9 +160,31 @@ def load_catalog_lookup() -> Dict[str, Dict[str, Any]]:
                     mpn_clean = re.sub(r"[^A-Z0-9]", "", str(r[mpn_c]).upper())
                     if len(mpn_clean) >= 4:
                         lookup[f"MPN:{mpn_clean}"] = rec
+
+                sig = title_signature(dist_title)
+                if len(sig) >= 2:
+                    sig_lookup.setdefault(sig, []).append(rec)
         except Exception:
             continue
-    return lookup
+    return lookup, sig_lookup
+
+
+def find_fuzzy_catalog_rec(
+    amz_title: str,
+    cogs: float,
+    sig_lookup: Dict[Tuple[str, ...], List[Dict[str, Any]]],
+) -> Optional[Dict[str, Any]]:
+    """Fallback lookup for legacy DB rows missing UPC/MPN by matching title prefix + unit cost."""
+    sig = title_signature(amz_title)
+    if len(sig) < 2:
+        return None
+    candidates = sig_lookup.get(sig, [])
+    if not candidates:
+        return None
+    for c in candidates:
+        if c["unit_cost"] > 0 and abs(c["unit_cost"] - cogs) <= 0.15:
+            return c
+    return candidates[0]
 
 
 def get_spapi_token() -> str:
@@ -210,7 +257,7 @@ def run_integrity_audit() -> None:
         logger.warning("Database not found; skipping integrity audit.")
         return
 
-    cat_lookup = load_catalog_lookup()
+    cat_lookup, sig_lookup = load_catalog_lookup()
     conn = sqlite3.connect(str(DB_PATH), timeout=60.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode = WAL")
@@ -233,6 +280,7 @@ def run_integrity_audit() -> None:
     spapi_specs = fetch_spapi_specs(suspect_asins, token) if suspect_asins else {}
 
     purged = 0
+    quarantined = 0
     flagged = 0
 
     for r in rows:
@@ -246,9 +294,9 @@ def run_integrity_audit() -> None:
         mpn_clean = re.sub(r"[^A-Z0-9]", "", str(r["mpn"] or "").upper())
 
         cat_rec = (
-            cat_lookup.get(f"UPC:{upc_digits.zfill(14)}") if len(upc_digits) >= 8 else None
-        ) or (
-            cat_lookup.get(f"MPN:{mpn_clean}") if len(mpn_clean) >= 4 else None
+            (cat_lookup.get(f"UPC:{upc_digits.zfill(14)}") if len(upc_digits) >= 8 else None)
+            or (cat_lookup.get(f"MPN:{mpn_clean}") if len(mpn_clean) >= 4 else None)
+            or find_fuzzy_catalog_rec(amz_title, cogs, sig_lookup)
         )
 
         # 1) Compare normalized size/volume/count between Amazon title and distributor title
@@ -272,6 +320,15 @@ def run_integrity_audit() -> None:
             logger.info(f"Purged weight mismatch {asin}: Amz {amz_wt}lb vs Dist {dist_wt}lb ({amz_title[:45]})")
             continue
 
+        # 2b) Hard quarantine for extreme sub-15% COGS ratio (>450% ROI) where catalog size/weight wasn't verified
+        if bb > 0 and (cogs / bb) < 0.15 and not cat_rec:
+            cur.execute(
+                "UPDATE verified_deals SET status = 'SIZE_MISMATCH_REVIEW', notes = ? WHERE asin = ?",
+                (f"[QUARANTINED: SUB-15% COGS SIZE CHECK] {notes}".strip(), asin),
+            )
+            quarantined += 1
+            continue
+
         # 3) Flag any unverified >250% ROI or sub-20% COGS ratio outlier so you verify size/pack before ordering
         if roi > 250.0 or (bb > 0 and (cogs / bb) < 0.20):
             if "[VERIFY SIZE/PACK]" not in notes:
@@ -284,7 +341,10 @@ def run_integrity_audit() -> None:
 
     conn.commit()
     conn.close()
-    logger.info(f"Match Integrity Audit complete: purged {purged} confirmed size/weight mismatches, flagged {flagged} >250% ROI outliers for quick size check.")
+    logger.info(
+        f"Match Integrity Audit complete: purged {purged} confirmed size/weight mismatches, "
+        f"quarantined {quarantined} sub-15% COGS outliers, flagged {flagged} >250% ROI outliers."
+    )
 
 
 if __name__ == "__main__":
