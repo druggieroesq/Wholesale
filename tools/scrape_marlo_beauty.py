@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
 """
-tools/scrape_marlo_beauty.py (v2.4)
+tools/scrape_marlo_beauty.py (v2.5)
 -----------------------------------
-Authenticated Product-Page Catalog Scraper for Marlo Beauty Supply (marlobeauty.com)
+Full-Catalog Authenticated Product-Page Scraper for Marlo Beauty Supply (marlobeauty.com)
 - Supports direct browser session injection via MARLO_COOKIE (e.g. "ecosid=...") OR
   form login via POST https://www.marlobeauty.com/login.php?action=process (MARLO_USER / MARLO_PASS)
 - Strict fail-closed authentication guard: verifies logoff.php session presence so
   unauthenticated '$0.00' pages are never scraped
-- Crawls manufacturers.php (/b\d+/ brand pages) and category trees (/c\d+/) to discover
-  all live /p\d+/ product URLs (supports --max-items 0 for full catalog)
+- Discovers all live /p\d+/ product URLs via XML sitemaps + full paginated (/page=N)
+  manufacturers.php (/b\d+/) and recursive category trees (/c\d+/)
 - Normalizes multi-pack/box pricing to true per-unit COGS (+ inbound freight)
-- Enforces 5-Layer 3rd-Party / Amazon / eBay / Salon-Only Restriction Shield + Unicode IP blocklist
+- Enforces 5-Layer 3rd-Party / Amazon / eBay / Salon-Only Restriction Shield + NFD IP blocklist
 - Tags aerosol/flammable/oxidizer beauty hazmat items (hazmat_flag="HAZMAT_APPROVAL_REQ")
   instead of dropping them so SP-API restrictions daemon can verify FBA DG approval per ASIN
 - Incremental crash-safe CSV saves every 25 verified SKUs + finally-block flush (Ctrl+C safe)
-- Writes clean CSV to both incoming/ and indexed/ so all daemons index it immediately
-- Optional --run-pipeline flag chains multipack_reverse_upc_hunter.py -> push_full_backlog_to_sheet.py
+- Writes clean CSV to both incoming/ and indexed/ and runs catalog_normalizer.py immediately
+- Optional --run-pipeline flag chains multipack_reverse_upc_hunter.py --vendors "Marlo Beauty Supply"
+  -> push_full_backlog_to_sheet.py
 """
 
 import os
@@ -28,9 +29,11 @@ import logging
 import argparse
 import subprocess
 import unicodedata
+import xml.etree.ElementTree as ET
+from collections import deque
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse, parse_qs, urlencode, urlunparse
 
 import requests
 import pandas as pd
@@ -68,6 +71,11 @@ BASE_URL = "https://www.marlobeauty.com"
 LOGIN_PAGE_URL = f"{BASE_URL}/login.php"
 LOGIN_POST_URL = f"{BASE_URL}/login.php?action=process"
 MANUFACTURERS_URL = f"{BASE_URL}/manufacturers.php"
+SITEMAP_CANDIDATES = [
+    f"{BASE_URL}/sitemap.xml",
+    f"{BASE_URL}/sitemap_products.xml",
+    f"{BASE_URL}/sitemap_index.xml",
+]
 
 HAZMAT_KEYWORDS = (
     "aerosol", "flammable", "acetone", "peroxide", "developer 20", "developer 30",
@@ -98,21 +106,33 @@ HEADERS = {
 
 
 def norm_brand(b: Any) -> str:
-    s = unicodedata.normalize("NFKD", str(b or "")).encode("ascii", "ignore").decode("ascii")
-    return re.sub(r"\s+", " ", s.upper().strip())
+    s = unicodedata.normalize("NFKD", str(b or ""))
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+    s = s.upper().replace("'", "").replace("’", "").replace(".", "")
+    s = re.sub(r"[^A-Z0-9&+\s-]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
 
 
 def load_blocked_brands() -> Tuple[Set[str], List[str]]:
-    if not BLOCKLIST_PATH.exists():
-        return set(), []
-    try:
-        raw = json.loads(BLOCKLIST_PATH.read_text(encoding="utf-8"))
-        items = raw if isinstance(raw, list) else raw.get("brands", [])
-        blocked = {norm_brand(b) for b in items if b}
-        multi_word = [b for b in sorted(blocked) if len(b) >= 4]
-        return blocked, multi_word
-    except Exception:
-        return set(), []
+    blocked: Set[str] = set()
+    for p in (BLOCKLIST_PATH, ROOT_DIR / "data" / "ip_blocklist.json"):
+        if not p.exists():
+            continue
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                blocked |= {norm_brand(b) for b in raw if isinstance(b, str) and b}
+            elif isinstance(raw, dict):
+                blocked |= {norm_brand(b) for b in raw.get("permanent_blocks", []) if b}
+                for entry in raw.get("brands", []):
+                    if isinstance(entry, str) and entry:
+                        blocked.add(norm_brand(entry))
+                    elif isinstance(entry, dict) and entry.get("status") == "PERMANENT_BLOCK":
+                        blocked.add(norm_brand(entry.get("brand", "")))
+        except Exception:
+            pass
+    multi_word = [b for b in sorted(blocked) if len(b) >= 4]
+    return blocked, multi_word
 
 
 def is_brand_blocked(brand: str, blocked: Set[str], multi_word: List[str]) -> bool:
@@ -127,13 +147,13 @@ def is_brand_blocked(brand: str, blocked: Set[str], multi_word: List[str]) -> bo
     return False
 
 
-def get_with_backoff(session: requests.Session, url: str, timeout: int = 20) -> Optional[requests.Response]:
-    for attempt in range(1, 4):
+def get_with_backoff(session: requests.Session, url: str, timeout: int = 25) -> Optional[requests.Response]:
+    for attempt in range(1, 5):
         try:
             resp = session.get(url, timeout=timeout, allow_redirects=True)
             if resp.status_code == 429:
-                wait_s = 10 * attempt
-                logger.warning(f"Rate limited (HTTP 429) on {url} — sleeping {wait_s}s before retry {attempt}/3...")
+                wait_s = 12 * attempt
+                logger.warning(f"Rate limited (HTTP 429) on {url} — sleeping {wait_s}s before retry {attempt}/4...")
                 time.sleep(wait_s)
                 continue
             return resp
@@ -224,6 +244,15 @@ def check_marketplace_eligibility(soup: BeautifulSoup, raw_html: str) -> Tuple[b
     return True, "ALLOWED_3RD_PARTY"
 
 
+def set_page_param(base_listing_url: str, page_num: int) -> str:
+    if page_num <= 1:
+        return base_listing_url
+    parsed = urlparse(base_listing_url)
+    qs = parse_qs(parsed.query)
+    qs["page"] = [str(page_num)]
+    return urlunparse(parsed._replace(query=urlencode(qs, doseq=True)))
+
+
 def discover_product_urls(
     session: requests.Session,
     blocked: Set[str],
@@ -231,45 +260,127 @@ def discover_product_urls(
     max_urls: int = 0,
 ) -> List[str]:
     product_urls: List[str] = []
-    listing_pages: List[str] = []
+    seen_products: Set[str] = set()
 
-    rm = get_with_backoff(session, MANUFACTURERS_URL, timeout=20)
+    def add_product(u: str) -> bool:
+        clean_u = u.split("#")[0].split("?")[0].rstrip("/")
+        if re.search(r"/p\d+$", clean_u) and clean_u not in seen_products:
+            seen_products.add(clean_u)
+            product_urls.append(clean_u)
+            return True
+        return False
+
+    # 1. Probe XML Sitemaps first for instant full-catalog URL discovery
+    for sm_url in SITEMAP_CANDIDATES:
+        rs = get_with_backoff(session, sm_url, timeout=25)
+        if not rs or rs.status_code != 200 or "<loc>" not in rs.text:
+            continue
+        try:
+            root = ET.fromstring(rs.text)
+            locs = [el.text.strip() for el in root.iter() if el.tag.endswith("loc") and el.text]
+            sub_maps = [u for u in locs if u.endswith(".xml")]
+            if sub_maps:
+                for sub in sub_maps:
+                    r_sub = get_with_backoff(session, sub, timeout=25)
+                    if r_sub and r_sub.status_code == 200 and "<loc>" in r_sub.text:
+                        s_root = ET.fromstring(r_sub.text)
+                        for el in s_root.iter():
+                            if el.tag.endswith("loc") and el.text:
+                                add_product(urljoin(BASE_URL, el.text.strip()))
+            else:
+                for loc in locs:
+                    add_product(urljoin(BASE_URL, loc))
+            if product_urls:
+                logger.info(f"XML Sitemap ({sm_url}) yielded {len(product_urls):,} Marlo Beauty /p\\d+/ URLs.")
+                if max_urls > 0 and len(product_urls) >= max_urls:
+                    return product_urls[:max_urls]
+                break
+        except Exception as exc:
+            logger.debug(f"Sitemap parse skipped ({sm_url}): {exc}")
+
+    # 2. Recursive Breadth-First Crawl of Brand (/b\d+/) & Category (/c\d+/) Trees + Full Pagination (?page=N)
+    listing_queue: deque[str] = deque()
+    seen_listings: Set[str] = set()
+
+    def enqueue_listing(u: str, label: str = ""):
+        clean_u = u.split("#")[0].split("?")[0].rstrip("/")
+        if not clean_u.startswith(BASE_URL):
+            return
+        if not re.search(r"/(?:b\d+|c\d+(?:_\d+)?)(?:/|$)", clean_u):
+            return
+        if label and is_brand_blocked(label, blocked, blocked_multi):
+            return
+        if clean_u not in seen_listings:
+            seen_listings.add(clean_u)
+            listing_queue.append(clean_u)
+
+    rm = get_with_backoff(session, MANUFACTURERS_URL, timeout=25)
     if rm and rm.status_code == 200:
         sm = BeautifulSoup(rm.text, "html.parser")
         for a in sm.select("a[href]"):
-            href = a.get("href", "").strip()
-            full = urljoin(BASE_URL, href.split("?")[0])
-            if re.search(r"/b\d+/", full):
-                brand_label = a.get_text(strip=True)
-                if brand_label and is_brand_blocked(brand_label, blocked, blocked_multi):
-                    continue
-                if full not in listing_pages:
-                    listing_pages.append(full)
+            full = urljoin(BASE_URL, a.get("href", "").strip())
+            enqueue_listing(full, a.get_text(strip=True))
 
-    r0 = get_with_backoff(session, BASE_URL, timeout=20)
+    r0 = get_with_backoff(session, BASE_URL, timeout=25)
     if r0 and r0.status_code == 200:
         s0 = BeautifulSoup(r0.text, "html.parser")
         for a in s0.select("a[href]"):
-            full = urljoin(BASE_URL, a.get("href", "").split("?")[0])
-            if re.search(r"/c\d+(?:_\d+)?/", full) and full not in listing_pages:
-                listing_pages.append(full)
+            full = urljoin(BASE_URL, a.get("href", "").strip())
+            enqueue_listing(full)
 
-    logger.info(f"Scanning {len(listing_pages)} Marlo Beauty brand/category pages for /p\\d+/ product links...")
+    logger.info(f"Seeded {len(listing_queue)} Marlo Beauty brand/category trees; crawling all pages (?page=1..40)...")
 
-    for lp in listing_pages:
-        rl = get_with_backoff(session, lp, timeout=20)
-        if rl is None or rl.status_code != 200:
-            continue
-        sl = BeautifulSoup(rl.text, "html.parser")
-        for a in sl.select("a[href]"):
-            u = urljoin(BASE_URL, a.get("href", "").split("?")[0])
-            if re.search(r"/p\d+/?$", u) and u not in product_urls:
-                product_urls.append(u)
-                if max_urls > 0 and len(product_urls) >= max_urls:
-                    return product_urls
-        time.sleep(0.35)
+    scanned_trees = 0
+    while listing_queue:
+        if max_urls > 0 and len(product_urls) >= max_urls:
+            break
 
-    return product_urls
+        base_listing = listing_queue.popleft()
+        scanned_trees += 1
+        added_in_tree = 0
+
+        for page_num in range(1, 41):
+            if max_urls > 0 and len(product_urls) >= max_urls:
+                break
+
+            paged_url = set_page_param(base_listing, page_num)
+            rl = get_with_backoff(session, paged_url, timeout=25)
+            if rl is None or rl.status_code != 200:
+                break
+
+            sl = BeautifulSoup(rl.text, "html.parser")
+            new_on_page = 0
+
+            for a in sl.select("a[href]"):
+                href = a.get("href", "").strip()
+                if not href:
+                    continue
+                full = urljoin(BASE_URL, href)
+                if add_product(full):
+                    new_on_page += 1
+                    added_in_tree += 1
+                elif page_num == 1:
+                    # Discover nested sub-categories (/c\d+/) on page 1
+                    enqueue_listing(full)
+
+            # Check if a next-page link exists; stop paginating if no new products found
+            has_next = bool(
+                sl.select_one(f'a[href*="page={page_num + 1}"]')
+                or re.search(r"\bNext\b", sl.get_text(" ", strip=True), re.I)
+            )
+            if new_on_page == 0 or not has_next:
+                break
+
+            time.sleep(0.25)
+
+        if scanned_trees % 20 == 0 or added_in_tree >= 50:
+            logger.info(
+                f"  Crawled {scanned_trees} trees (queue remaining={len(listing_queue)}) | "
+                f"Total unique /p\\d+/ URLs={len(product_urls):,}"
+            )
+        time.sleep(0.2)
+
+    return product_urls[:max_urls] if max_urls > 0 else product_urls
 
 
 def parse_product_page(
@@ -316,7 +427,7 @@ def parse_product_page(
                     b_val = it.get("brand", "")
                     brand = str(b_val.get("name") if isinstance(b_val, dict) else b_val or "").strip()
                     mpn = str(it.get("sku") or it.get("mpn") or "").strip()
-                    raw_upc = str(it.get("gtin12") or it.get("gtin13") or it.get("gtin") or it.get("upc") or "")
+                    raw_upc = str(it.get("gtin12") or it.get("gtin13") or it.get("gtin14") or it.get("gtin") or it.get("upc") or "")
                     upc = re.sub(r"\D", "", raw_upc)
                     offers = it.get("offers", {})
                     if isinstance(offers, dict):
@@ -356,9 +467,9 @@ def parse_product_page(
         mpn = m_item.group(1).strip() if m_item else slug_mpn
 
     if not upc:
-        m_upc = re.search(r"\b(?:UPC|GTIN|Barcode)\s*:?\s*\n?\s*([0-9]{12,13})\b", page_text, re.IGNORECASE)
+        m_upc = re.search(r"\b(?:UPC|GTIN|Barcode)\s*:?\s*\n?\s*([0-9]{12,14})\b", page_text, re.IGNORECASE)
         if not m_upc:
-            m_upc = re.search(r"\b(?:UPC|GTIN|barcode)[^0-9]{0,25}([0-9]{12,13})\b", html, re.IGNORECASE | re.DOTALL)
+            m_upc = re.search(r"\b(?:UPC|GTIN|barcode)[^0-9]{0,25}([0-9]{12,14})\b", html, re.IGNORECASE | re.DOTALL)
         if m_upc:
             upc = m_upc.group(1)
 
@@ -378,12 +489,15 @@ def parse_product_page(
 
     unit_cogs = round((price / pack_qty) + freight_per_unit, 2)
     final_mpn = (mpn or slug_mpn).upper()
+    clean_upc = upc if len(upc) in (12, 13, 14) else ""
+    gtin14 = clean_upc.zfill(14) if clean_upc else ""
 
     return {
         "vendor": "MARLO BEAUTY",
         "brand": norm_brand(brand),
         "mpn": final_mpn,
-        "upc": upc if len(upc) in (12, 13) else "",
+        "upc": clean_upc,
+        "gtin14": gtin14,
         "title": title[:180],
         "wholesale_cost": unit_cogs,
         "unit_cost": unit_cogs,
@@ -411,9 +525,9 @@ def flush_outputs(approved_records: List[Dict[str, Any]], rejected_records: List
 def run_marlo_beauty_ingestion(
     max_items: int = 0,
     freight_per_unit: float = 0.65,
-    delay_sec: float = 0.45,
+    delay_sec: float = 0.35,
 ) -> int:
-    logger.info("Starting authenticated Marlo Beauty Supply catalog scrape...")
+    logger.info("Starting authenticated full-catalog Marlo Beauty Supply scrape (v2.5)...")
     session = create_authenticated_marlo_session()
     blocked, blocked_multi = load_blocked_brands()
 
@@ -421,7 +535,7 @@ def run_marlo_beauty_ingestion(
         session, blocked, blocked_multi, max_urls=(max_items * 2 if max_items > 0 else 0)
     )
     target_urls = urls[:max_items] if max_items > 0 else urls
-    logger.info(f"Discovered {len(urls)} Marlo Beauty /p\\d+/ product URLs. Harvesting {len(target_urls)}...")
+    logger.info(f"Discovered {len(urls):,} Marlo Beauty /p\\d+/ product URLs. Harvesting {len(target_urls):,}...")
 
     approved_records: List[Dict[str, Any]] = []
     rejected_records: List[Dict[str, str]] = []
@@ -435,7 +549,10 @@ def run_marlo_beauty_ingestion(
                 approved_records.append(rec)
                 if len(approved_records) % 25 == 0:
                     saved_cnt = flush_outputs(approved_records, rejected_records)
-                    logger.info(f"[{idx}/{len(target_urls)}] Verified {saved_cnt} IP-clean Marlo Beauty SKUs...")
+                    upc_cnt = sum(1 for r in approved_records if r.get("upc"))
+                    logger.info(
+                        f"[{idx:,}/{len(target_urls):,}] Verified {saved_cnt:,} IP-clean Marlo Beauty SKUs (with UPC: {upc_cnt:,})..."
+                    )
             elif rej:
                 rejected_records.append(rej)
                 logger.info(f"[EXCLUDED - MARKETPLACE RESTRICTED] {rej['sku']} -> {rej['reason']}")
@@ -443,18 +560,25 @@ def run_marlo_beauty_ingestion(
     finally:
         final_cnt = flush_outputs(approved_records, rejected_records)
         if rejected_records:
-            logger.info(f"Saved {len(rejected_records)} excluded Marlo Beauty restricted SKUs -> {REJECT_LOG_CSV}")
+            logger.info(f"Saved {len(rejected_records):,} excluded Marlo Beauty restricted SKUs -> {REJECT_LOG_CSV}")
         if final_cnt > 0:
-            logger.info(f"Saved {final_cnt} IP-clean Marlo Beauty SKUs -> {OUT_CSV} & {INDEXED_CSV}")
+            logger.info(f"Saved {final_cnt:,} IP-clean Marlo Beauty SKUs -> {OUT_CSV} & {INDEXED_CSV}")
+
+            norm_script = ROOT_DIR / "tools" / "catalog_normalizer.py"
+            if norm_script.exists():
+                subprocess.run(
+                    [sys.executable, str(norm_script), str(OUT_CSV), str(INDEXED_DIR), "MARLO_BEAUTY"],
+                    check=False,
+                )
 
     return len(approved_records)
 
 
 def trigger_downstream_match_and_sync():
-    logger.info("Triggering Keepa UPC/Multipack matching and Google Sheets backlog sync...")
+    logger.info("Triggering Keepa UPC/Multipack matching and Google Sheets backlog sync for Marlo Beauty...")
     for cmd in (
-        [sys.executable, str(ROOT_DIR / "tools" / "multipack_reverse_upc_hunter.py")],
-        [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--wipe-first"],
+        [sys.executable, str(ROOT_DIR / "tools" / "multipack_reverse_upc_hunter.py"), "--vendors", "Marlo Beauty Supply"],
+        [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "200", "--max-modeled", "10500"],
     ):
         script_path = Path(cmd[1])
         if script_path.exists():
@@ -463,10 +587,10 @@ def trigger_downstream_match_and_sync():
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Authenticated Marlo Beauty Live Product Scraper v2.4")
-    parser.add_argument("--max-items", type=int, default=0, help="Max product pages to crawl (0 = all)")
+    parser = argparse.ArgumentParser(description="Authenticated Marlo Beauty Full-Catalog Scraper v2.5")
+    parser.add_argument("--max-items", type=int, default=0, help="Max product pages to crawl (0 = full catalog)")
     parser.add_argument("--freight-per-unit", type=float, default=0.65, help="Estimated inbound freight per unit")
-    parser.add_argument("--delay", type=float, default=0.45, help="Delay in seconds between requests")
+    parser.add_argument("--delay", type=float, default=0.35, help="Delay in seconds between requests")
     parser.add_argument("--run-pipeline", action="store_true", help="Run Keepa UPC matcher and Google Sheets sync after scraping")
     args = parser.parse_args()
 
