@@ -1,4 +1,3 @@
-cat << 'EOF' > /app/tools/multipack_reverse_upc_hunter.py
 #!/usr/bin/env python3
 """
 tools/multipack_reverse_upc_hunter.py (v2.0)
@@ -611,5 +610,3 @@ if __name__ == "__main__":
         max_per_vendor=args.max_per_vendor,
         include_speculative_brands=args.include_speculative_brands,
     )
-EOF
-chmod +x /app/tools/multipack_reverse_upc_hunter.py
