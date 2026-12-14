@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-tools/scrape_petedge.py (v3.0 — BossPetEdge B2B Auth + Product Sitemap + Playwright Fallback + DB Queue)
+tools/scrape_petedge.py (v3.1 — BossPetEdge B2B Auth + Product Sitemap + Playwright Fallback + DB Queue)
 -----------------------------------------------------------------------------------------------------
 - Auto-resolves active PetEdge B2B domain (`bosspetedge.com` / `petedge.com` after redirects) and
-  authenticates via Magento form_key POST with automatic headless Playwright fallback when JS/WAF blocks.
+  authenticates via Magento form_key POST with automatic headless Playwright `:visible` locator fallback.
 - Filters sitemaps specifically for `.html` product pages (`product_sitemap` / `.html` URLs) so
   category pages never pollute the product queue.
 - Extracts UPC/GTIN/MPN, JSON-LD, Magento tier pricing, and active `/current-promotions` discounts.
@@ -58,8 +58,8 @@ DEFAULT_DOMAINS = [
     "https://www.bosspetedge.com",
     "https://www.petedge.com",
 ]
-PETEDGE_EMAIL = (os.getenv("PETEDGE_EMAIL") or os.getenv("PETEDGE_USER") or "").strip()
-PETEDGE_PASSWORD = (os.getenv("PETEDGE_PASSWORD") or os.getenv("PETEDGE_PASS") or "").strip()
+PETEDGE_EMAIL = (os.getenv("PETEDGE_EMAIL") or os.getenv("PETEDGE_USER") or os.getenv("DISTRIBUTOR_USER") or "").strip()
+PETEDGE_PASSWORD = (os.getenv("PETEDGE_PASSWORD") or os.getenv("PETEDGE_PASS") or os.getenv("DISTRIBUTOR_PASS") or "").strip()
 
 CATEGORY_PATHS = [
     "/grooming/all-grooming.html",
@@ -225,11 +225,19 @@ def login_with_playwright(base_url: str, session: requests.Session) -> bool:
             page.goto(login_url, wait_until="domcontentloaded", timeout=45000)
             page.wait_for_timeout(2000)
 
-            email_sel = 'input[name="login[username]"], input#email, input[type="email"]'
-            pass_sel = 'input[name="login[password]"], input#pass, input[type="password"]'
-            page.fill(email_sel, PETEDGE_EMAIL)
-            page.fill(pass_sel, PETEDGE_PASSWORD)
-            page.click('button#send2, button[type="submit"]')
+            email_loc = page.locator(
+                'input[name="login[username]"]:visible, input#email:visible, input[type="email"]:visible'
+            ).first
+            pass_loc = page.locator(
+                'input[name="login[password]"]:visible, input#pass:visible, input[type="password"]:visible'
+            ).first
+            submit_loc = page.locator(
+                'button#send2:visible, button.action.login.primary:visible, button[type="submit"]:visible'
+            ).first
+
+            email_loc.fill(PETEDGE_EMAIL, timeout=15000)
+            pass_loc.fill(PETEDGE_PASSWORD, timeout=15000)
+            submit_loc.click(timeout=15000)
             page.wait_for_timeout(4500)
 
             current_url = page.url.lower()
@@ -369,7 +377,6 @@ def is_likely_product_url(url: str, base_host: str) -> bool:
     first_seg = path.split("/")[0].lower()
     if first_seg in NON_PRODUCT_SLUGS:
         return False
-    # Exclude obvious top-level category paths
     if path.lower().rstrip(".html") in {c.strip("/").rstrip(".html").lower() for c in CATEGORY_PATHS}:
         return False
     return True
@@ -406,7 +413,6 @@ def discover_product_urls(session: requests.Session, base_url: str, max_items: i
             root = ET.fromstring(resp.text)
             locs = [el.text.strip() for el in root.iter() if el.tag.endswith("loc") and el.text]
             sub_sitemaps = [u for u in locs if u.endswith(".xml")]
-            # Prioritize product sub-sitemaps first
             sub_sitemaps.sort(key=lambda u: 0 if "product" in u.lower() else 1)
 
             if sub_sitemaps:
@@ -706,7 +712,7 @@ def flush_csv(rows: List[Dict[str, Any]]) -> None:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="PetEdge Authenticated & Promo-Aware Catalog Scraper (v3.0)")
+    parser = argparse.ArgumentParser(description="PetEdge Authenticated & Promo-Aware Catalog Scraper (v3.1)")
     parser.add_argument("--max-items", type=int, default=4000, help="Maximum product URLs to harvest")
     parser.add_argument("--delay", type=float, default=0.35, help="Delay in seconds between product page requests")
     parser.add_argument("--run-upc-hunter", action="store_true", help="Chain multipack_reverse_upc_hunter.py after normalizing")
