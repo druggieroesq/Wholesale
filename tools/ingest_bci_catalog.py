@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-tools/ingest_bci_catalog.py (v3.0 — Direct URLs + DB Queue + Full 2026 Blocklist + Weight Guard)
-------------------------------------------------------------------------------------------------
+tools/ingest_bci_catalog.py (v3.1 — bcidist.com Direct URLs + DB Queue + Full 2026 Blocklist + Weight Guard)
+-----------------------------------------------------------------------------------------------------------
 Dedicated BCI Full Inventory Parser & Normalizer ('Inven5Full' schema):
 - Reads BCI Full Inventory with Pricing *.xlsx (sheet 'Inven5Full')
 - Maps exact BCI columns:
@@ -15,9 +15,9 @@ Dedicated BCI Full Inventory Parser & Normalizer ('Inven5Full' schema):
   - Zero-stock items (QTYONHAND < min_qty_on_hand)
   - Heavy/oversize items (> 10.0 lbs standard-size ceiling)
   - NFD-normalized 2026.12.13 IP-blacklisted brands (permanent_blocks + structured entries)
-- Generates direct BCI portal lookup URLs (`direct_url`), writes `bci_normalized_index.csv` and
-  `bci_normalized.csv`, registers SKUs directly in SQLite `catalog_ingest_queue`, and triggers
-  `auto_cross_catalog_matcher_daemon.py --run-once`.
+- Generates direct `https://www.bcidist.com/search?q=...` lookup URLs (`direct_url`), writes
+  `bci_normalized_index.csv` and `bci_normalized.csv`, registers SKUs directly in SQLite
+  `catalog_ingest_queue`, runs `catalog_normalizer.py`, and triggers `auto_cross_catalog_matcher_daemon.py --run-once`.
 """
 
 import argparse
@@ -112,6 +112,8 @@ def clean_upc12(val: Any) -> str:
             s = f"{int(float(s))}"
         except Exception:
             pass
+    if s.endswith(".0"):
+        s = s[:-2]
     digits = re.sub(r"\D", "", s)
     if len(digits) < 8 or len(set(digits)) <= 1:
         return ""
@@ -272,7 +274,7 @@ def ingest_bci_workbook(feed_path: str = "", min_qty_on_hand: int = 1, max_weigh
             case_qty = 1
 
         lookup_q = urllib.parse.quote_plus((bci_item or mfg_num or upc12).strip())
-        direct_url = f"https://www.bci-distributors.com/search?q={lookup_q}"
+        direct_url = f"https://www.bcidist.com/search?q={lookup_q}"
 
         normalized_rows.append({
             "vendor": "BCI",
@@ -303,6 +305,13 @@ def ingest_bci_workbook(feed_path: str = "", min_qty_on_hand: int = 1, max_weigh
         f"{skipped_heavy:,} >{max_weight_lbs}lb, {skipped_ip:,} IP-blocked)."
     )
 
+    norm_script = ROOT_DIR / "tools" / "catalog_normalizer.py"
+    if norm_script.exists() and len(out_df) > 0:
+        subprocess.run(
+            [sys.executable, str(norm_script), str(out_csv), str(INDEXED_DIR), "BCI"],
+            check=False,
+        )
+
     matcher_script = ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"
     if matcher_script.exists() and len(out_df) > 0:
         logger.info("Triggering CrossCatalogMatcher against fresh BCI index...")
@@ -312,7 +321,7 @@ def ingest_bci_workbook(feed_path: str = "", min_qty_on_hand: int = 1, max_weigh
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="BCI Full Inventory ('Inven5Full') Normalizer v3.0")
+    parser = argparse.ArgumentParser(description="BCI Full Inventory ('Inven5Full') Normalizer v3.1")
     parser.add_argument("--feed", type=str, default="", help="Optional path to BCI .xlsx file")
     parser.add_argument("--min-qty", type=int, default=1, help="Minimum QTYONHAND required")
     parser.add_argument("--max-weight", type=float, default=10.0, help="Maximum unit weight in lbs")
