@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
 """
-tools/push_full_backlog_to_sheet.py (v20.69 — Full 10k+ Candidate & Distributor Sync + HTML Rate-Limit Retry)
-----------------------------------------------------------------------------------------------------------
+tools/push_full_backlog_to_sheet.py (v20.70 — SQLite Lock Retry + 75-Row Safe Batching + Full 10k+ Sync)
+------------------------------------------------------------------------------------------------------
 - Coordinates via `/tmp/sheet_webhook.lock` so `push_full_backlog_to_sheet.py` and
   `sp_api_restrictions_daemon.py` never collide on Google Apps Script's `ScriptLock`.
-- Properly detects Google Apps Script HTML rate-limit/429 responses on HTTP 200 and backs off
-  instead of silently treating HTML pages as `{"status": "ok"}`.
-- Aligns Python modeled candidate thresholds (`our_share >= 0.5`, `our_monthly_profit >= 25.0`)
-  with `Code.gs` v20.69 so the full ~10,000-11,250 row candidate & distributor pipeline syncs.
-- Supports `--skip-first` to resume directly from unpushed tail records and `--reset-sync`
-  to force a clean full re-sync of all qualified + modeled leads.
+- Retries SQLite `database is locked` (`OperationalError`) up to 15 times with jittered backoff
+  and `BEGIN IMMEDIATE` transactions so background daemons never crash a sheet sync.
+- Defaults to `--batch-size 75` to prevent Google Apps Script payload/execution timeouts.
+- Properly detects Google Apps Script HTML rate-limit/429 responses on HTTP 200 and backs off.
 """
 
 import os
@@ -19,6 +17,7 @@ import json
 import time
 import math
 import fcntl
+import random
 import argparse
 import sqlite3
 import urllib.parse
@@ -76,6 +75,37 @@ PRIORITY_NEW_VENDORS = {
     "MOTION INDUSTRIES",
     "ATLANTIC SPICE",
 }
+
+
+def get_db_connection() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, timeout=90.0, isolation_level=None)
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
+    conn.execute("PRAGMA busy_timeout = 90000")
+    return conn
+
+
+def execute_write_with_retry(conn: sqlite3.Connection, fn, max_retries: int = 15) -> None:
+    for attempt in range(1, max_retries + 1):
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            fn(conn.cursor())
+            conn.execute("COMMIT")
+            return
+        except sqlite3.OperationalError as exc:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            if attempt >= max_retries:
+                raise
+            time.sleep(min(10.0, 0.5 * attempt + random.uniform(0.1, 0.6)))
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
 
 
 def load_blocked_brands() -> Set[str]:
@@ -173,18 +203,20 @@ def collect_backlog_leads(
     reset_sync: bool = False,
 ) -> List[Dict[str, Any]]:
     blocked_brands = load_blocked_brands()
+
+    def _init_sync_table(c: sqlite3.Cursor) -> None:
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS sheet_synced_leads (
+                asin TEXT PRIMARY KEY,
+                synced_at INTEGER
+            )
+        """)
+        if reset_sync:
+            c.execute("DELETE FROM sheet_synced_leads")
+
+    execute_write_with_retry(conn, _init_sync_table)
+
     cur = conn.cursor()
-
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS sheet_synced_leads (
-            asin TEXT PRIMARY KEY,
-            synced_at INTEGER
-        )
-    """)
-    if reset_sync:
-        cur.execute("DELETE FROM sheet_synced_leads")
-        conn.commit()
-
     already_synced: Set[str] = {
         str(r[0]).strip().upper()
         for r in cur.execute("SELECT asin FROM sheet_synced_leads").fetchall()
@@ -193,8 +225,6 @@ def collect_backlog_leads(
 
     leads_by_asin: Dict[str, Dict[str, Any]] = {}
 
-    # 1. All qualified/active verified_deals
-    vd_cols = {r[1] for r in cur.execute("PRAGMA table_info(verified_deals)").fetchall()}
     vd_rows = cur.execute("SELECT * FROM verified_deals ORDER BY monthly_profit_pool DESC").fetchall()
     vd_col_names = [d[0] for d in cur.description]
 
@@ -255,7 +285,6 @@ def collect_backlog_leads(
             "_priority": 0 if vendor.upper() in PRIORITY_NEW_VENDORS else 1,
         }
 
-    # 2. Modeled high-velocity candidates from candidate_cache up to max_modeled
     if len(leads_by_asin) < max_modeled:
         cc_rows = cur.execute("""
             SELECT asin, title, brand, upc, mpn, sales_rank, drops_90, monthly_sold,
@@ -356,12 +385,10 @@ def collect_backlog_leads(
         item.pop("_priority", None)
 
     if not reset_sync and already_synced:
-        # Always include verified vendor rows + any un-synced rows
-        filtered = [
+        return [
             l for l in all_leads
             if l["asin"] not in already_synced or is_verified_vendor(l["vendor"])
         ]
-        return filtered
 
     return all_leads
 
@@ -394,8 +421,8 @@ def post_batch_with_retry(leads: List[Dict[str, Any]], is_last: bool, max_retrie
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Push full qualified & modeled backlog to Google Sheets (v20.69)")
-    parser.add_argument("--batch-size", type=int, default=200, help="Rows per Apps Script webhook batch")
+    parser = argparse.ArgumentParser(description="Push full qualified & modeled backlog to Google Sheets (v20.70)")
+    parser.add_argument("--batch-size", type=int, default=75, help="Rows per Apps Script webhook batch")
     parser.add_argument("--max-modeled", type=int, default=10500, help="Maximum total leads to collect and push")
     parser.add_argument("--skip-first", type=int, default=0, help="Skip first N leads when resuming")
     parser.add_argument("--reset-sync", action="store_true", help="Clear sheet_synced_leads and force full re-sync")
@@ -405,10 +432,7 @@ def main():
         print("[ERROR] SHEET_WEBHOOK_URL / BUY_LIST_WEBHOOK_URL not configured.", flush=True)
         sys.exit(1)
 
-    conn = sqlite3.connect(DB_PATH, timeout=60.0)
-    conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute("PRAGMA busy_timeout = 60000")
-
+    conn = get_db_connection()
     leads = collect_backlog_leads(conn, max_modeled=args.max_modeled, reset_sync=args.reset_sync)
     if args.skip_first > 0:
         leads = leads[args.skip_first:]
@@ -423,7 +447,6 @@ def main():
     fcntl.flock(lock_fp, fcntl.LOCK_EX)
     pushed = 0
     try:
-        cur = conn.cursor()
         now_ts = int(time.time())
         for i in range(0, total, args.batch_size):
             batch = leads[i : i + args.batch_size]
@@ -433,11 +456,14 @@ def main():
 
             ok = post_batch_with_retry(batch, is_last=is_last)
             if ok:
-                cur.executemany(
-                    "INSERT OR REPLACE INTO sheet_synced_leads (asin, synced_at) VALUES (?, ?)",
-                    [(item["asin"], now_ts) for item in batch],
+                rows_to_mark = [(item["asin"], now_ts) for item in batch]
+                execute_write_with_retry(
+                    conn,
+                    lambda c: c.executemany(
+                        "INSERT OR REPLACE INTO sheet_synced_leads (asin, synced_at) VALUES (?, ?)",
+                        rows_to_mark,
+                    ),
                 )
-                conn.commit()
                 pushed += len(batch)
                 print(f"  [OK] Batch {batch_num}/{total_batches} synced ({pushed:,}/{total:,} leads)", flush=True)
             else:
