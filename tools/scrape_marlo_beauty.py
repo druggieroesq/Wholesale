@@ -1,22 +1,19 @@
 #!/usr/bin/env python3
 """
-tools/scrape_marlo_beauty.py (v2.5)
------------------------------------
-Full-Catalog Authenticated Product-Page Scraper for Marlo Beauty Supply (marlobeauty.com)
-- Supports direct browser session injection via MARLO_COOKIE (e.g. "ecosid=...") OR
-  form login via POST https://www.marlobeauty.com/login.php?action=process (MARLO_USER / MARLO_PASS)
-- Strict fail-closed authentication guard: verifies logoff.php session presence so
-  unauthenticated '$0.00' pages are never scraped
-- Discovers all live /p\d+/ product URLs via XML sitemaps + full paginated (/page=N)
-  manufacturers.php (/b\d+/) and recursive category trees (/c\d+/)
-- Normalizes multi-pack/box pricing to true per-unit COGS (+ inbound freight)
-- Enforces 5-Layer 3rd-Party / Amazon / eBay / Salon-Only Restriction Shield + NFD IP blocklist
-- Tags aerosol/flammable/oxidizer beauty hazmat items (hazmat_flag="HAZMAT_APPROVAL_REQ")
-  instead of dropping them so SP-API restrictions daemon can verify FBA DG approval per ASIN
-- Incremental crash-safe CSV saves every 25 verified SKUs + finally-block flush (Ctrl+C safe)
-- Writes clean CSV to both incoming/ and indexed/ and runs catalog_normalizer.py immediately
-- Optional --run-pipeline flag chains multipack_reverse_upc_hunter.py --vendors "Marlo Beauty Supply"
-  -> push_full_backlog_to_sheet.py
+tools/scrape_marlo_beauty.py (v3.0 — Playwright Login Fallback + Direct DB Queue + Safe 40-Row Sync)
+-----------------------------------------------------------------------------------------------------
+- Authenticates into Marlo Beauty Supply (`marlobeauty.com`) via `MARLO_COOKIE` (`ecosid=...`),
+  form POST `/login.php?action=process` (`MARLO_USER` / `MARLO_PASS`), OR automatic headless
+  Playwright Chromium login fallback if JS/WAF blocks raw HTTP POST.
+- Strict fail-closed authentication guard: verifies `logoff.php` / `Log Off` session presence so
+  unauthenticated `$0.00` retail pages are never scraped.
+- Discovers all live `/p\\d+/` product URLs via XML sitemaps + full paginated (`?page=N`)
+  `/manufacturers.php` (`/b\\d+/`) and recursive category trees (`/c\\d+/`).
+- Normalizes multi-pack/box pricing to true per-unit COGS (+ inbound freight), enforces the 5-Layer
+  Marketplace Restriction Shield + NFD IP blocklist, and flags beauty hazmat items.
+- Exports clean CSVs to `incoming/Marlo_Beauty_Catalog.csv` & `indexed/Marlo_Beauty_Catalog.csv`,
+  registers SKUs directly in SQLite `catalog_ingest_queue`, runs `catalog_normalizer.py`, and
+  chains `multipack_reverse_upc_hunter.py` -> `push_full_backlog_to_sheet.py --batch-size 40`.
 """
 
 import os
@@ -24,13 +21,17 @@ import re
 import sys
 import json
 import time
+import fcntl
 import shutil
+import random
+import sqlite3
 import logging
 import argparse
 import subprocess
 import unicodedata
 import xml.etree.ElementTree as ET
 from collections import deque
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urljoin, urlparse, parse_qs, urlencode, urlunparse
@@ -44,7 +45,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-load_dotenv(ROOT_DIR / ".env", override=False)
+load_dotenv(ROOT_DIR / ".env", override=True)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -52,10 +53,15 @@ logging.basicConfig(
 )
 logger = logging.getLogger("MarloBeautyScraper")
 
-DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data"))
-if not DATA_DIR.exists():
+_env_data_dir = os.getenv("DATA_DIR", "").strip()
+if _env_data_dir and Path(_env_data_dir).exists():
+    DATA_DIR = Path(_env_data_dir)
+elif Path("/app/data").exists():
+    DATA_DIR = Path("/app/data")
+else:
     DATA_DIR = ROOT_DIR / "data"
 
+DB_PATH = os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db"))
 INCOMING_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "incoming"
 INDEXED_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "indexed"
 INCOMING_DIR.mkdir(parents=True, exist_ok=True)
@@ -66,6 +72,7 @@ INDEXED_CSV = INDEXED_DIR / "Marlo_Beauty_Catalog.csv"
 REJECT_LOG_CSV = DATA_DIR / "reports" / "marlo_beauty_restricted_skipped.csv"
 REJECT_LOG_CSV.parent.mkdir(parents=True, exist_ok=True)
 BLOCKLIST_PATH = DATA_DIR / "ip_blocklist.json"
+SCRAPER_LOCK = Path("/tmp/scrape_marlo_beauty.lock")
 
 BASE_URL = "https://www.marlobeauty.com"
 LOGIN_PAGE_URL = f"{BASE_URL}/login.php"
@@ -98,9 +105,9 @@ MARKETPLACE_RESTRICTION_PATTERNS = [
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
 }
 
@@ -111,6 +118,13 @@ def norm_brand(b: Any) -> str:
     s = s.upper().replace("'", "").replace("’", "").replace(".", "")
     s = re.sub(r"[^A-Z0-9&+\s-]", " ", s)
     return re.sub(r"\s+", " ", s).strip()
+
+
+def normalize_upc(val: Any) -> str:
+    digits = re.sub(r"\D", "", str(val or ""))
+    if len(digits) == 11:
+        digits = "0" + digits
+    return digits if len(digits) in (12, 13, 14) and len(set(digits)) > 1 else ""
 
 
 def load_blocked_brands() -> Tuple[Set[str], List[str]]:
@@ -163,6 +177,43 @@ def get_with_backoff(session: requests.Session, url: str, timeout: int = 25) -> 
     return None
 
 
+def _login_marlo_playwright(session: requests.Session, user: str, pwd: str) -> bool:
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return False
+
+    logger.info(f"Attempting headless Playwright B2B login at {LOGIN_PAGE_URL}...")
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"],
+            )
+            ctx = browser.new_context(user_agent=HEADERS["User-Agent"], viewport={"width": 1366, "height": 900})
+            page = ctx.new_page()
+            page.goto(LOGIN_PAGE_URL, wait_until="domcontentloaded", timeout=45000)
+            page.wait_for_timeout(2000)
+
+            page.fill("input[name='email_address'], input[type='email']", user)
+            page.fill("input[name='password'], input[type='password']", pwd)
+            page.click("button[type='submit'], input[type='submit'], input[type='image']")
+            page.wait_for_timeout(4500)
+
+            html_low = page.content().lower()
+            cookies = ctx.cookies()
+            browser.close()
+
+            if "logoff.php" in html_low or "log off" in html_low:
+                for c in cookies:
+                    session.cookies.set(c["name"], c["value"], domain=c.get("domain", "www.marlobeauty.com"), path=c.get("path", "/"))
+                logger.info("Authenticated Marlo Beauty pro wholesale session verified via Playwright.")
+                return True
+    except Exception as exc:
+        logger.warning(f"Playwright Marlo login error: {exc}")
+    return False
+
+
 def create_authenticated_marlo_session() -> requests.Session:
     session = requests.Session()
     session.headers.update(HEADERS)
@@ -173,62 +224,64 @@ def create_authenticated_marlo_session() -> requests.Session:
             if "=" in part:
                 k, v = part.strip().split("=", 1)
                 session.cookies.set(k.strip(), v.strip(), domain="www.marlobeauty.com")
-        check = session.get(BASE_URL, timeout=15).text.lower()
-        if "logoff.php" in check or "log off" in check:
-            logger.info("Authenticated Marlo Beauty pro session verified via MARLO_COOKIE (FAIL-CLOSED guard passed).")
-            return session
+        try:
+            check = session.get(BASE_URL, timeout=15).text.lower()
+            if "logoff.php" in check or "log off" in check:
+                logger.info("Authenticated Marlo Beauty pro session verified via MARLO_COOKIE (FAIL-CLOSED guard passed).")
+                return session
+        except Exception:
+            pass
         logger.warning("MARLO_COOKIE expired or invalid — falling back to MARLO_USER / MARLO_PASS login...")
 
-    user = os.getenv("MARLO_USER", "").strip().strip('"').strip("'")
-    pwd = os.getenv("MARLO_PASS", "").strip().strip('"').strip("'")
+    user = (os.getenv("MARLO_USER") or os.getenv("MARLO_EMAIL") or "").strip().strip('"').strip("'")
+    pwd = (os.getenv("MARLO_PASS") or os.getenv("MARLO_PASSWORD") or "").strip().strip('"').strip("'")
     if not user or not pwd:
         raise RuntimeError(
             "FAIL-CLOSED: Missing valid MARLO_COOKIE or MARLO_USER/MARLO_PASS in Railway environment variables."
         )
 
-    session.get(BASE_URL, timeout=15)
-    r0 = session.get(LOGIN_PAGE_URL, timeout=20)
-    r0.raise_for_status()
-    soup = BeautifulSoup(r0.text, "html.parser")
+    try:
+        session.get(BASE_URL, timeout=15)
+        r0 = session.get(LOGIN_PAGE_URL, timeout=20)
+        if r0.status_code == 200:
+            soup = BeautifulSoup(r0.text, "html.parser")
+            login_form = soup.find("form", {"name": "login"}) or soup.find("form", action=re.compile(r"login\.php", re.I))
+            payload: Dict[str, str] = {}
+            if login_form:
+                for inp in login_form.find_all("input"):
+                    if inp.get("name"):
+                        payload[inp["name"]] = inp.get("value", "")
 
-    login_form = soup.find("form", {"name": "login"}) or soup.find("form", action=re.compile(r"login\.php", re.I))
-    payload: Dict[str, str] = {}
-    if login_form:
-        for inp in login_form.find_all("input"):
-            if inp.get("name"):
-                payload[inp["name"]] = inp.get("value", "")
+            payload["email_address"] = user
+            payload["password"] = pwd
+            payload["remember"] = "1"
 
-    payload["email_address"] = user
-    payload["password"] = pwd
-    payload["remember"] = "1"
+            post_resp = session.post(
+                LOGIN_POST_URL,
+                data=payload,
+                headers={"Referer": LOGIN_PAGE_URL, "Origin": BASE_URL},
+                timeout=20,
+                allow_redirects=True,
+            )
+            body_lower = post_resp.text.lower()
+            is_logged_in = "logoff.php" in body_lower or "log off" in body_lower
+            if not is_logged_in:
+                check = session.get(BASE_URL, timeout=15).text.lower()
+                is_logged_in = "logoff.php" in check or "log off" in check
 
-    post_resp = session.post(
-        LOGIN_POST_URL,
-        data=payload,
-        headers={"Referer": LOGIN_PAGE_URL, "Origin": BASE_URL},
-        timeout=20,
-        allow_redirects=True,
+            if is_logged_in:
+                logger.info("Authenticated Marlo Beauty pro wholesale session verified via /login.php (FAIL-CLOSED guard passed).")
+                return session
+    except Exception as exc:
+        logger.warning(f"HTTP Marlo login notice ({exc}); trying Playwright fallback...")
+
+    if _login_marlo_playwright(session, user, pwd):
+        return session
+
+    raise RuntimeError(
+        "FAIL-CLOSED: Marlo Beauty login did not establish an authenticated session. "
+        "Verify MARLO_USER/MARLO_PASS or set MARLO_COOKIE='ecosid=...' in Railway Variables."
     )
-    s_post = BeautifulSoup(post_resp.text, "html.parser")
-    err_el = s_post.select_one(".messageStackError, .messageStackWarning")
-    if err_el:
-        err_msg = " ".join(err_el.get_text(" ", strip=True).split())
-        raise RuntimeError(f"FAIL-CLOSED: Marlo Beauty rejected login credentials -> {err_msg}")
-
-    body_lower = post_resp.text.lower()
-    is_logged_in = "logoff.php" in body_lower or "log off" in body_lower
-    if not is_logged_in:
-        check = session.get(BASE_URL, timeout=15).text.lower()
-        is_logged_in = "logoff.php" in check or "log off" in check
-
-    if not is_logged_in:
-        raise RuntimeError(
-            "FAIL-CLOSED: Marlo Beauty /login.php?action=process did not establish an authenticated session. "
-            "Verify MARLO_USER/MARLO_PASS or set MARLO_COOKIE='ecosid=...' in Railway Variables."
-        )
-
-    logger.info("Authenticated Marlo Beauty pro wholesale session verified via /login.php (FAIL-CLOSED guard passed).")
-    return session
 
 
 def check_marketplace_eligibility(soup: BeautifulSoup, raw_html: str) -> Tuple[bool, str]:
@@ -270,7 +323,6 @@ def discover_product_urls(
             return True
         return False
 
-    # 1. Probe XML Sitemaps first for instant full-catalog URL discovery
     for sm_url in SITEMAP_CANDIDATES:
         rs = get_with_backoff(session, sm_url, timeout=25)
         if not rs or rs.status_code != 200 or "<loc>" not in rs.text:
@@ -298,7 +350,6 @@ def discover_product_urls(
         except Exception as exc:
             logger.debug(f"Sitemap parse skipped ({sm_url}): {exc}")
 
-    # 2. Recursive Breadth-First Crawl of Brand (/b\d+/) & Category (/c\d+/) Trees + Full Pagination (?page=N)
     listing_queue: deque[str] = deque()
     seen_listings: Set[str] = set()
 
@@ -360,10 +411,8 @@ def discover_product_urls(
                     new_on_page += 1
                     added_in_tree += 1
                 elif page_num == 1:
-                    # Discover nested sub-categories (/c\d+/) on page 1
                     enqueue_listing(full)
 
-            # Check if a next-page link exists; stop paginating if no new products found
             has_next = bool(
                 sl.select_one(f'a[href*="page={page_num + 1}"]')
                 or re.search(r"\bNext\b", sl.get_text(" ", strip=True), re.I)
@@ -467,9 +516,9 @@ def parse_product_page(
         mpn = m_item.group(1).strip() if m_item else slug_mpn
 
     if not upc:
-        m_upc = re.search(r"\b(?:UPC|GTIN|Barcode)\s*:?\s*\n?\s*([0-9]{12,14})\b", page_text, re.IGNORECASE)
+        m_upc = re.search(r"\b(?:UPC|GTIN|Barcode)\s*:?\s*\n?\s*([0-9]{11,14})\b", page_text, re.IGNORECASE)
         if not m_upc:
-            m_upc = re.search(r"\b(?:UPC|GTIN|barcode)[^0-9]{0,25}([0-9]{12,14})\b", html, re.IGNORECASE | re.DOTALL)
+            m_upc = re.search(r"\b(?:UPC|GTIN|barcode)[^0-9]{0,25}([0-9]{11,14})\b", html, re.IGNORECASE | re.DOTALL)
         if m_upc:
             upc = m_upc.group(1)
 
@@ -489,11 +538,11 @@ def parse_product_page(
 
     unit_cogs = round((price / pack_qty) + freight_per_unit, 2)
     final_mpn = (mpn or slug_mpn).upper()
-    clean_upc = upc if len(upc) in (12, 13, 14) else ""
+    clean_upc = normalize_upc(upc)
     gtin14 = clean_upc.zfill(14) if clean_upc else ""
 
     return {
-        "vendor": "MARLO BEAUTY",
+        "vendor": "MARLO BEAUTY SUPPLY",
         "brand": norm_brand(brand),
         "mpn": final_mpn,
         "upc": clean_upc,
@@ -508,6 +557,70 @@ def parse_product_page(
         "marketplace_status": "ALLOWED_3RD_PARTY",
         "direct_url": url,
     }, None
+
+
+def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
+    if not records or not os.path.exists(DB_PATH):
+        return 0
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=60.0)
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA busy_timeout = 60000")
+        cur = conn.cursor()
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS catalog_ingest_queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                vendor TEXT NOT NULL,
+                gtin14 TEXT NOT NULL,
+                raw_upc TEXT,
+                mpn TEXT,
+                title TEXT,
+                wholesale_cost REAL DEFAULT 0,
+                pack_qty INTEGER DEFAULT 1,
+                direct_url TEXT,
+                asin TEXT DEFAULT '',
+                spapi_checked INTEGER DEFAULT 0,
+                keepa_checked INTEGER DEFAULT 0,
+                created_at TEXT,
+                updated_at TEXT,
+                UNIQUE(vendor, gtin14)
+            )
+        """)
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        inserted = 0
+        for r in records:
+            mpn = str(r.get("mpn") or "").strip().upper()
+            raw_upc = normalize_upc(r.get("upc"))
+            gtin14 = raw_upc.zfill(14) if raw_upc else (f"MPN:{mpn}" if mpn else "")
+            if not gtin14:
+                continue
+
+            cur.execute("""
+                INSERT OR IGNORE INTO catalog_ingest_queue
+                (vendor, gtin14, raw_upc, mpn, title, wholesale_cost, pack_qty, direct_url, asin, spapi_checked, keepa_checked, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 0, 0, ?, ?)
+            """, (
+                "MARLO BEAUTY SUPPLY",
+                gtin14,
+                raw_upc,
+                mpn,
+                str(r.get("title") or "").strip()[:180],
+                round(float(r["wholesale_cost"]), 4),
+                max(1, int(r.get("pack_qty") or 1)),
+                str(r.get("direct_url") or "").strip(),
+                now_iso,
+                now_iso,
+            ))
+            inserted += cur.rowcount
+
+        conn.commit()
+        conn.close()
+        return inserted
+    except Exception as exc:
+        logger.warning(f"SQLite catalog_ingest_queue registration skipped: {exc}")
+        return 0
 
 
 def flush_outputs(approved_records: List[Dict[str, Any]], rejected_records: List[Dict[str, str]]) -> int:
@@ -527,58 +640,76 @@ def run_marlo_beauty_ingestion(
     freight_per_unit: float = 0.65,
     delay_sec: float = 0.35,
 ) -> int:
-    logger.info("Starting authenticated full-catalog Marlo Beauty Supply scrape (v2.5)...")
-    session = create_authenticated_marlo_session()
-    blocked, blocked_multi = load_blocked_brands()
-
-    urls = discover_product_urls(
-        session, blocked, blocked_multi, max_urls=(max_items * 2 if max_items > 0 else 0)
-    )
-    target_urls = urls[:max_items] if max_items > 0 else urls
-    logger.info(f"Discovered {len(urls):,} Marlo Beauty /p\\d+/ product URLs. Harvesting {len(target_urls):,}...")
-
-    approved_records: List[Dict[str, Any]] = []
-    rejected_records: List[Dict[str, str]] = []
+    lock_fp = open(SCRAPER_LOCK, "w")
+    try:
+        fcntl.flock(lock_fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        logger.info("Another MarloBeautyScraper instance is already active; skipping.")
+        lock_fp.close()
+        return 0
 
     try:
-        for idx, url in enumerate(target_urls, 1):
-            rec, rej = parse_product_page(
-                url, session, blocked, blocked_multi, freight_per_unit=freight_per_unit
-            )
-            if rec:
-                approved_records.append(rec)
-                if len(approved_records) % 25 == 0:
-                    saved_cnt = flush_outputs(approved_records, rejected_records)
-                    upc_cnt = sum(1 for r in approved_records if r.get("upc"))
-                    logger.info(
-                        f"[{idx:,}/{len(target_urls):,}] Verified {saved_cnt:,} IP-clean Marlo Beauty SKUs (with UPC: {upc_cnt:,})..."
-                    )
-            elif rej:
-                rejected_records.append(rej)
-                logger.info(f"[EXCLUDED - MARKETPLACE RESTRICTED] {rej['sku']} -> {rej['reason']}")
-            time.sleep(delay_sec)
-    finally:
-        final_cnt = flush_outputs(approved_records, rejected_records)
-        if rejected_records:
-            logger.info(f"Saved {len(rejected_records):,} excluded Marlo Beauty restricted SKUs -> {REJECT_LOG_CSV}")
-        if final_cnt > 0:
-            logger.info(f"Saved {final_cnt:,} IP-clean Marlo Beauty SKUs -> {OUT_CSV} & {INDEXED_CSV}")
+        logger.info("Starting authenticated full-catalog Marlo Beauty Supply scrape (v3.0)...")
+        session = create_authenticated_marlo_session()
+        blocked, blocked_multi = load_blocked_brands()
 
-            norm_script = ROOT_DIR / "tools" / "catalog_normalizer.py"
-            if norm_script.exists():
-                subprocess.run(
-                    [sys.executable, str(norm_script), str(OUT_CSV), str(INDEXED_DIR), "MARLO_BEAUTY"],
-                    check=False,
+        urls = discover_product_urls(
+            session, blocked, blocked_multi, max_urls=(max_items * 2 if max_items > 0 else 0)
+        )
+        target_urls = urls[:max_items] if max_items > 0 else urls
+        logger.info(f"Discovered {len(urls):,} Marlo Beauty /p\\d+/ product URLs. Harvesting {len(target_urls):,}...")
+
+        approved_records: List[Dict[str, Any]] = []
+        rejected_records: List[Dict[str, str]] = []
+
+        try:
+            for idx, url in enumerate(target_urls, 1):
+                rec, rej = parse_product_page(
+                    url, session, blocked, blocked_multi, freight_per_unit=freight_per_unit
+                )
+                if rec:
+                    approved_records.append(rec)
+                    if len(approved_records) % 25 == 0:
+                        saved_cnt = flush_outputs(approved_records, rejected_records)
+                        upc_cnt = sum(1 for r in approved_records if r.get("upc"))
+                        logger.info(
+                            f"[{idx:,}/{len(target_urls):,}] Verified {saved_cnt:,} IP-clean Marlo Beauty SKUs (with UPC: {upc_cnt:,})..."
+                        )
+                elif rej:
+                    rejected_records.append(rej)
+                    logger.info(f"[EXCLUDED - MARKETPLACE RESTRICTED] {rej['sku']} -> {rej['reason']}")
+                time.sleep(delay_sec + random.uniform(0.05, 0.15))
+        finally:
+            final_cnt = flush_outputs(approved_records, rejected_records)
+            if rejected_records:
+                logger.info(f"Saved {len(rejected_records):,} excluded Marlo Beauty restricted SKUs -> {REJECT_LOG_CSV}")
+            if final_cnt > 0:
+                enq = enqueue_to_sqlite(approved_records)
+                logger.info(
+                    f"Saved {final_cnt:,} IP-clean Marlo Beauty SKUs -> {OUT_CSV} & {INDEXED_CSV} (enqueued {enq:,} into SQLite queue)"
                 )
 
-    return len(approved_records)
+                norm_script = ROOT_DIR / "tools" / "catalog_normalizer.py"
+                if norm_script.exists():
+                    subprocess.run(
+                        [sys.executable, str(norm_script), str(OUT_CSV), str(INDEXED_DIR), "MARLO_BEAUTY"],
+                        check=False,
+                    )
+
+        return len(approved_records)
+    finally:
+        try:
+            fcntl.flock(lock_fp, fcntl.LOCK_UN)
+            lock_fp.close()
+        except Exception:
+            pass
 
 
 def trigger_downstream_match_and_sync():
     logger.info("Triggering Keepa UPC/Multipack matching and Google Sheets backlog sync for Marlo Beauty...")
     for cmd in (
         [sys.executable, str(ROOT_DIR / "tools" / "multipack_reverse_upc_hunter.py"), "--vendors", "Marlo Beauty Supply"],
-        [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "200", "--max-modeled", "10500"],
+        [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "40", "--max-modeled", "10500"],
     ):
         script_path = Path(cmd[1])
         if script_path.exists():
@@ -587,7 +718,7 @@ def trigger_downstream_match_and_sync():
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Authenticated Marlo Beauty Full-Catalog Scraper v2.5")
+    parser = argparse.ArgumentParser(description="Authenticated Marlo Beauty Full-Catalog Scraper v3.0")
     parser.add_argument("--max-items", type=int, default=0, help="Max product pages to crawl (0 = full catalog)")
     parser.add_argument("--freight-per-unit", type=float, default=0.65, help="Estimated inbound freight per unit")
     parser.add_argument("--delay", type=float, default=0.35, help="Delay in seconds between requests")
