@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """
-tools/reverse_amazon_finder.py (v20.21 — Priority Catalog Gate + 20-Token/Min Limiter + Real Velocity + $500/mo Our-Share Gate)
------------------------------------------------------------------------------------------------------------------------------
+tools/reverse_amazon_finder.py (v20.22 — Full Indexed Catalog Integration + 2026 Fee Math + Token-Bucket Guard)
+-------------------------------------------------------------------------------------------------------------
 Reverse Amazon Hunter & Autonomous Sourcing Daemon (20,000-Lead Scale + 10-lb Standard-Size Edition):
 1. Priority Catalog Gate Integration (_respect_priority_catalog_gate): automatically pauses reverse discovery
-   whenever `priority_catalog_gate_state.json` is active so EE Distribution, Ferguson, and JB Tools receive
-   100% of Keepa token refills without HTTP 429 starvation.
-2. 22 Low-Return Commercial & Consumable Root Categories (< 5.0% FBA Return Rate).
-3. Expanded 8-Slice Keepa Product Finder (BSR 500 to 2,500,000 | 0-4 FBA | 2-15 Total Sellers).
+   whenever `priority_catalog_gate_state.json` is active so EE Distribution, Ferguson, PetEdge, Marlo Beauty,
+   Frontier Co-op, Atlantic Spice, and JB Tools receive 100% of Keepa token refills without HTTP 429 starvation.
+2. Full Indexed Catalog Matching (IndustrialCatalogEngine): loads all normalized .parquet + .csv/.xlsx
+   catalogs (JB Tools, Atlantic Spice, Frontier Co-op, Marlo Beauty, EE Distribution, PetEdge, BCI,
+   Grainger, Zoro, Affirma, MSC Direct, Midland Metal, Ferguson) by both 14-digit GTIN and Brand+MPN.
+3. 22 Low-Return Commercial & Consumable Root Categories (< 5.0% FBA Return Rate) + 8-Slice Keepa Finder.
 4. Token-Bucket Rate Limiter (_wait_for_keepa_tokens): uses 15-ASIN batches and checks tokensLeft & refillIn
-   on every /query and /product call (sleeping when tokensLeft < 20 or HTTP 429 occurs).
-5. Strict 10.0-lb & Large Standard-Size (18" x 14" x 8") Enforcement + CONTOUR purge.
+   on every /query and /product call (sleeping when tokensLeft < 25 or HTTP 429 occurs).
+5. Strict 10.0-lb & Large Standard-Size (18" x 14" x 8") Enforcement + CONTOUR purge + 2026 FBA surcharges.
 """
 
 import os
@@ -65,6 +67,7 @@ if not DATA_DIR.exists():
     DATA_DIR = ROOT_DIR / "data"
 
 CATALOG_BASE_DIR = DATA_DIR / "catalogs"
+INDEXED_CATALOG_DIR = CATALOG_BASE_DIR / "wholesale_catalogs" / "indexed"
 DB_PATH = DATA_DIR / "hunter_engine.db"
 PRIMARY_IP_FILE = DATA_DIR / "ip_blocklist.json"
 
@@ -76,7 +79,7 @@ STRICT_MAX_LONGEST_IN = 18.0
 STRICT_MAX_MEDIAN_IN = 14.0
 STRICT_MAX_SHORTEST_IN = 8.0
 
-STRICT_MIN_WHOLESALE_COST = 0.50
+STRICT_MIN_WHOLESALE_COST = 0.25
 STRICT_MAX_WHOLESALE_COST = 85.00
 MIN_REVIEW_RATING = 3.8
 MAX_SEARCH_PAGE_DEPTH = 100
@@ -129,14 +132,14 @@ SECTOR_DEFINITIONS: Dict[int, Dict[str, Any]] = {
     165793011: {"name": "Toys & Games (EE Distribution — All Sellable Brands)", "is_root": True, "ref_fee": 0.15},
     3760901: {"name": "Health & Household (Frontier / Personal Care)", "is_root": True, "ref_fee": 0.15},
     1064954: {"name": "Office Products (Low-Return B2B Consumables)", "is_root": True, "ref_fee": 0.15},
-    2619533011: {"name": "Pet Supplies (Consumables, Filters & Grooming)", "is_root": True, "ref_fee": 0.15},
+    2619533011: {"name": "Pet Supplies (PetEdge — Consumables, Filters & Grooming)", "is_root": True, "ref_fee": 0.15},
     2617941011: {"name": "Arts, Crafts & Sewing (Adhesives, Blades & Bulk)", "is_root": True, "ref_fee": 0.15},
     2972638011: {"name": "Patio, Lawn & Garden (Irrigation, Pool & Parts)", "is_root": True, "ref_fee": 0.15},
     11091801: {"name": "Musical Instruments (Strings, Reeds & Multipacks)", "is_root": True, "ref_fee": 0.15},
     3375251: {"name": "Sports & Outdoors (Tackle, Golf & Grip Consumables)", "is_root": True, "ref_fee": 0.15},
     16310091: {"name": "Industrial & Scientific (Zoro / Motion / BCI / MSC)", "is_root": True, "ref_fee": 0.12},
     228013: {"name": "Tools & Home Improvement (JB Tools / Zoro / BCI / MSC)", "is_root": True, "ref_fee": 0.15},
-    15684181: {"name": "Automotive & Commercial Fleet (Motion / Zoro / Midland)", "is_root": True, "ref_fee": 0.12},
+    15684181: {"name": "Automotive & Commercial Fleet (JB Tools / Motion / Zoro / Midland)", "is_root": True, "ref_fee": 0.12},
     165796011: {"name": "Baby Products (Wipes, Feeding & Safety Consumables)", "is_root": True, "ref_fee": 0.15},
     1055398: {"name": "Home & Kitchen (Water Filters, Vacuum Bags & Storage)", "is_root": True, "ref_fee": 0.15},
     283155: {"name": "Books (Technical Manuals, Workbooks & Activity Books)", "is_root": True, "ref_fee": 0.15},
@@ -169,7 +172,8 @@ def _respect_priority_catalog_gate() -> None:
 
 
 def norm_unicode_upper(text: Any) -> str:
-    s = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode("ascii")
+    s = unicodedata.normalize("NFKD", str(text or ""))
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
     return s.upper().strip()
 
 
@@ -196,15 +200,18 @@ def normalize_barcode(code: str) -> str:
             s = f"{int(float(s))}"
         except Exception:
             pass
+    if s.endswith(".0"):
+        s = s[:-2]
     clean = re.sub(r"[^0-9]", "", s)
     if len(clean) == 11:
         clean = "0" + clean
-    if len(clean) in (12, 13, 14):
+    if len(clean) in (12, 13, 14) and len(set(clean)) > 1:
         return clean.zfill(14)
     return ""
 
 
 def detect_vendor_from_path(filepath: Path) -> str:
+    name_low = filepath.name.lower()
     fn = str(filepath).lower()
     if "msc" in fn:
         return "MSC Direct"
@@ -230,13 +237,13 @@ def detect_vendor_from_path(filepath: Path) -> str:
         return "Motion Industries"
     if "zoro" in fn:
         return "Zoro"
-    if "jb_tool" in fn or "jbtool" in fn:
+    if name_low.startswith("jb_") or "jb_tool" in fn or "jbtool" in fn:
         return "JB Tools"
     if "grainger" in fn:
         return "Grainger"
-    if "global_industrial" in fn:
+    if "global_industrial" in fn or name_low.startswith("global_"):
         return "Global Industrial"
-    if "petedge" in fn:
+    if "petedge" in fn or "pet_edge" in fn:
         return "PetEdge"
     if "prime_national" in fn or "primenational" in fn:
         return "Prime National"
@@ -498,7 +505,7 @@ class IndustrialCatalogEngine:
         self.catalog_brand_mpns: Dict[str, Dict[str, Any]] = {}
 
     def build_index(self):
-        logger.info("Recursively indexing all distributor catalogs (MSC Direct, Midland Metal, Ferguson, Fastenal, MRO, Beauty, Frontier Co-op, Atlantic Spice, EE Dist, PetEdge, BCI)...")
+        logger.info("Recursively indexing all distributor catalogs (JB Tools, Atlantic Spice, Frontier Co-op, Marlo Beauty, EE Dist, PetEdge, BCI, Grainger, Zoro, Affirma, MSC, Midland, Ferguson)...")
         self.catalog_barcodes.clear()
         self.catalog_brand_mpns.clear()
 
@@ -507,13 +514,15 @@ class IndustrialCatalogEngine:
 
         seen_paths: Set[str] = set()
         files: List[Path] = []
-        for ext in ("*.parquet", "*.csv", "*.xlsx"):
-            for f in sorted(CATALOG_BASE_DIR.rglob(ext)):
-                if "contour" in str(f).lower():
-                    continue
-                if f.name not in seen_paths:
-                    seen_paths.add(f.name)
-                    files.append(f)
+        search_roots = [INDEXED_CATALOG_DIR, CATALOG_BASE_DIR] if INDEXED_CATALOG_DIR.exists() else [CATALOG_BASE_DIR]
+        for root in search_roots:
+            for ext in ("*.parquet", "*.csv", "*.xlsx"):
+                for f in sorted(root.rglob(ext)):
+                    if "contour" in str(f).lower():
+                        continue
+                    if f.name not in seen_paths:
+                        seen_paths.add(f.name)
+                        files.append(f)
 
         for cat_file in files:
             vendor_name = detect_vendor_from_path(cat_file)
@@ -524,7 +533,7 @@ class IndustrialCatalogEngine:
                 if cat_file.suffix.lower() == ".parquet":
                     df = pd.read_parquet(cat_file)
                 elif cat_file.suffix.lower() == ".csv":
-                    df = pd.read_csv(cat_file, low_memory=False, dtype=str)
+                    df = pd.read_csv(cat_file, low_memory=False, dtype=str, on_bad_lines="skip")
                 else:
                     df = pd.read_excel(cat_file, dtype=str)
 
@@ -534,7 +543,7 @@ class IndustrialCatalogEngine:
                 cols = {str(c).lower().strip(): c for c in df.columns}
                 upc_col = next((v for k, v in cols.items() if any(t in k for t in ("gtin", "upc", "ean", "barcode"))), None)
                 sku_col = next((v for k, v in cols.items() if any(t in k for t in ("clean_mpn", "mpn", "part_number", "item_number", "sku", "model"))), None)
-                cost_col = next((v for k, v in cols.items() if any(t in k for t in ("unit_cost", "wholesale_cost", "wholesale", "cost", "price"))), None)
+                cost_col = next((v for k, v in cols.items() if any(t in k for t in ("promo_unit_cost", "unit_cost", "wholesale_cost", "wholesale", "cost", "price"))), None)
                 brand_col = next((v for k, v in cols.items() if any(t in k for t in ("brand", "manufacturer", "mfg"))), None)
                 title_col = next((v for k, v in cols.items() if any(t in k for t in ("title", "product_title", "description", "name"))), None)
 
@@ -571,7 +580,9 @@ class IndustrialCatalogEngine:
                         sku_raw = str(row.get(sku_col, "")).strip().upper()
                         root_val = extract_root_mpn(sku_raw)
                         if root_val and len(root_val) >= 4 and brand_clean:
-                            self.catalog_brand_mpns[f"{brand_clean}:{root_val}"] = entry
+                            m_key = f"{brand_clean}:{root_val}"
+                            if m_key not in self.catalog_brand_mpns or cost < self.catalog_brand_mpns[m_key]["unit_cost"]:
+                                self.catalog_brand_mpns[m_key] = entry
 
             except Exception as e:
                 logger.error(f"Catalog ingest error on {cat_file.name}: {e}")
@@ -607,7 +618,16 @@ class ReverseAmazonHunter:
         if PRIMARY_IP_FILE.exists():
             try:
                 raw = json.loads(PRIMARY_IP_FILE.read_text(encoding="utf-8"))
-                brand_list = raw if isinstance(raw, list) else raw.get("blocked_brands", raw.get("brands", []))
+                brand_list: List[str] = []
+                if isinstance(raw, list):
+                    brand_list = [b for b in raw if isinstance(b, str) and b]
+                elif isinstance(raw, dict):
+                    brand_list.extend([b for b in raw.get("permanent_blocks", []) if b])
+                    for entry in raw.get("blocked_brands", raw.get("brands", [])):
+                        if isinstance(entry, str) and entry:
+                            brand_list.append(entry)
+                        elif isinstance(entry, dict) and entry.get("status") == "PERMANENT_BLOCK":
+                            brand_list.append(entry.get("brand", ""))
                 self.blocked_brands = {norm_unicode_upper(b) for b in brand_list if b} - MEDIA_CATEGORY_GATED_BRANDS
                 self.blocked_multi_word = [b for b in sorted(self.blocked_brands) if len(b) >= 5]
                 logger.info(f"Loaded {len(self.blocked_brands)} restricted brands into hunter pre-filter.")
@@ -630,11 +650,11 @@ class ReverseAmazonHunter:
                 return True
         return False
 
-    def _wait_for_keepa_tokens(self, resp_json: dict, min_tokens: int = 20):
+    def _wait_for_keepa_tokens(self, resp_json: dict, min_tokens: int = 25):
         tokens_left = resp_json.get("tokensLeft")
         refill_in_ms = resp_json.get("refillIn") or 60000
         if tokens_left is not None and int(tokens_left) < min_tokens:
-            sleep_sec = max(5.0, (float(refill_in_ms) / 1000.0) + 2.0)
+            sleep_sec = max(10.0, min(90.0, (float(refill_in_ms) / 1000.0) + 5.0))
             logger.info(f"Keepa tokens low ({tokens_left} < {min_tokens}). Sleeping {sleep_sec:.1f}s for token refill...")
             time.sleep(sleep_sec)
 
@@ -780,7 +800,15 @@ class ReverseAmazonHunter:
 
         s_meta = SECTOR_DEFINITIONS.get(sector_id, {"ref_fee": 0.15, "name": "Commercial Wholesale"})
         referral_fee = round(buy_box_price * s_meta["ref_fee"], 2)
-        fba_fee = round(3.86 + (total_pack_weight_lbs * 0.45), 2)
+
+        # 2026 FBA Pick & Pack + 3.5% Fuel/Logistics Surcharge + $0.38 Sub-$15 Surcharge
+        fba_fees_obj = product.get("fbaFees") or {}
+        base_fba = round(float(fba_fees_obj.get("pickAndPackFee") or 0) / 100.0, 2)
+        if base_fba <= 1.0:
+            base_fba = round(3.86 + (total_pack_weight_lbs * 0.45), 2)
+        surcharge_35 = round(base_fba * 0.035, 2)
+        sub15_fee = 0.38 if buy_box_price < 15.0 else 0.0
+        fba_fee = round(base_fba + surcharge_35 + sub15_fee, 2)
 
         base_meta = {
             "title": title, "brand": brand, "category_id": sector_id,
@@ -991,7 +1019,7 @@ class ReverseAmazonHunter:
             )
             if r.status_code == 200:
                 payload = r.json()
-                self._wait_for_keepa_tokens(payload, min_tokens=20)
+                self._wait_for_keepa_tokens(payload, min_tokens=25)
                 return payload.get("products", [])
             elif r.status_code == 429:
                 logger.warning("Keepa HTTP 429 rate limit hit. Sleeping 65s for token refill...")
@@ -1061,7 +1089,7 @@ class ReverseAmazonHunter:
                         if res.status_code != 200:
                             continue
                         q_json = res.json()
-                        self._wait_for_keepa_tokens(q_json, min_tokens=20)
+                        self._wait_for_keepa_tokens(q_json, min_tokens=25)
                         asins = q_json.get("asinList", [])
 
                         if not asins:
@@ -1089,7 +1117,7 @@ class ReverseAmazonHunter:
                 logger.debug(f"Post-sweep backlog sync notice: {exc}")
 
     def start(self):
-        logger.info("Hunter Engine v20.21 Active — Priority Catalog Gate + 20-Token/Min Limiter + 22 Low-Return Root Categories + Real Velocity Persistence.")
+        logger.info("Hunter Engine v20.22 Active — Full Indexed Catalog Integration + 2026 Fee Math + Token-Bucket Guard.")
         while True:
             try:
                 self.run_sweep()
