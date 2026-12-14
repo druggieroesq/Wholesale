@@ -1,22 +1,27 @@
 #!/usr/bin/env python3
 """
-tools/verify_catalog_match_integrity.py (v2.1 — Full 150%+ ROI Size/Pack/Weight Verifier)
-----------------------------------------------------------------------------------------
-Actively verifies size, volume, weight, and pack count for ALL leads above 150% ROI before human review:
+tools/verify_catalog_match_integrity.py (v2.2 — 150%+ ROI Verifier + Auto-Push Webhook Sync)
+---------------------------------------------------------------------------------------------
+Actively verifies size, volume, weight, and pack count for ALL leads above 150% ROI AND
+automatically pushes both verified proofs and mismatch removals directly to Google Sheets:
 1. Pulls structured SP-API `attributes` (`unit_count`, `net_content_volume`, `net_content_weight`, `size`)
    + `summaries` (`packageQuantity`) + `dimensions` (`package.weight`) for every ASIN with ROI > 150%
    (or COGS / Buy Box < 0.25).
 2. Compares against indexed distributor catalog specs AND fetches the live distributor page (`direct_url`)
    when catalog size text is missing to verify actual size/pack/weight wording on the vendor site.
 3. Stamps verified matches with `[SIZE VERIFIED: Amz ... == Dist ...]` or `[WEIGHT VERIFIED: ...]`,
-   auto-purges confirmed size/weight mismatches, quarantines unverified sub-15% COGS outliers, and tags
-   any remaining unverified >150% ROI lead with `[VERIFY SIZE/PACK]`.
+   purges confirmed size/weight mismatches, quarantines unverified sub-15% COGS outliers, and tags
+   remaining unverified >150% ROI leads with `[VERIFY SIZE/PACK]`.
+4. Automatically pushes updated rows and mismatch removals to Google Sheets via `GOOGLE_SHEETS_WEBHOOK_URL`
+   (and triggers `sync_verified_hits_to_sheets.py` if present) so zero manual pushes are required.
 """
 
+import json
 import logging
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -50,6 +55,7 @@ ROI_AUDIT_THRESHOLD = 150.0
 LWA_CLIENT_ID = (os.getenv("LWA_CLIENT_ID") or os.getenv("SP_API_CLIENT_ID") or "").strip()
 LWA_CLIENT_SECRET = (os.getenv("LWA_CLIENT_SECRET") or os.getenv("SP_API_CLIENT_SECRET") or "").strip()
 LWA_REFRESH_TOKEN = (os.getenv("LWA_REFRESH_TOKEN") or os.getenv("SP_API_REFRESH_TOKEN") or "").strip()
+WEBHOOK_URL = (os.getenv("GOOGLE_SHEETS_WEBHOOK_URL") or os.getenv("SHEETS_WEBHOOK_URL") or "").strip()
 
 SIZE_RE = re.compile(
     r"\b(\d+(?:\.\d+)?)\s*(fl\.?\s*oz|fluid\s*ounces?|ounces?|oz|gallons?|gal|quarts?|qt|pints?|pt|ml|milliliters?|liters?|l|pounds?|lbs?|lb|grams?|g|ct|count|tubes?|sticks?|pads?)\b",
@@ -97,17 +103,6 @@ def normalize_measurement(text: str) -> Optional[Tuple[str, float, str]]:
         return ("wt_oz", round(val, 3), f"{val:g} oz")
 
     return ("count", round(val, 3), f"{val:g} {raw_unit}")
-
-
-def extract_pack_qty(text: str) -> int:
-    if not text:
-        return 1
-    m = PACK_RE.search(text)
-    if m:
-        v = int(m.group(1) or m.group(2) or 1)
-        if 2 <= v <= 100:
-            return v
-    return 1
 
 
 def title_signature(text: str) -> Tuple[str, ...]:
@@ -300,6 +295,47 @@ def fetch_live_distributor_snippet(direct_url: str) -> str:
     return ""
 
 
+def push_integrity_updates_to_sheet(rejected_asins: List[str], updated_asins: List[str]) -> None:
+    """
+    Automatically syncs integrity audit changes to Google Sheets:
+    1) Sends `REJECT_LEADS` for purged/quarantined size-mismatch ASINs so they are removed/declined on the sheet.
+    2) Triggers `sync_verified_hits_to_sheets.py` (or pushes `APPEND_LEADS`) so `[SIZE VERIFIED]` / `[VERIFY SIZE/PACK]`
+       notes appear immediately in Google Sheets without manual intervention.
+    """
+    if not (rejected_asins or updated_asins):
+        return
+
+    if WEBHOOK_URL and rejected_asins:
+        for i in range(0, len(rejected_asins), 40):
+            batch = rejected_asins[i : i + 40]
+            try:
+                requests.post(
+                    WEBHOOK_URL,
+                    json={
+                        "action": "REJECT_LEADS",
+                        "asins": batch,
+                        "reason": "SIZE_OR_PACK_MISMATCH (Auto-Integrity Verifier v2.2)",
+                    },
+                    timeout=30,
+                )
+                time.sleep(1.0)
+            except Exception as exc:
+                logger.warning("REJECT_LEADS webhook notice: %s", exc)
+        logger.info("Auto-pushed %d purged/quarantined mismatch ASINs to Google Sheets.", len(rejected_asins))
+
+    sync_script = ROOT_DIR / "tools" / "sync_verified_hits_to_sheets.py"
+    if sync_script.exists() and updated_asins:
+        try:
+            subprocess.run(
+                [sys.executable, "-u", str(sync_script)],
+                check=False,
+                timeout=300,
+            )
+            logger.info("Auto-synced %d updated verification notes to Google Sheets.", len(updated_asins))
+        except Exception as exc:
+            logger.warning("Auto-sync verified hits notice: %s", exc)
+
+
 def run_integrity_audit() -> None:
     if not DB_PATH.exists():
         logger.warning("Database not found; skipping integrity audit.")
@@ -336,6 +372,8 @@ def run_integrity_audit() -> None:
     quarantined = 0
     verified_ok = 0
     flagged = 0
+    rejected_asins: List[str] = []
+    updated_asins: List[str] = []
 
     for r in rows:
         asin = r["asin"]
@@ -360,7 +398,6 @@ def run_integrity_audit() -> None:
         amz_meas = normalize_measurement(sp.get("attr_size_text") or amz_title) or normalize_measurement(amz_title)
         dist_source_text = cat_rec["dist_title"] if cat_rec else ""
 
-        # If >150% ROI lead lacks catalog size text, inspect live distributor URL text
         if not dist_source_text and is_high_roi and direct_url:
             dist_source_text = fetch_live_distributor_snippet(direct_url)
 
@@ -372,6 +409,7 @@ def run_integrity_audit() -> None:
             if ratio > 1.20 or ratio < 0.80:
                 cur.execute("DELETE FROM verified_deals WHERE asin = ?", (asin,))
                 purged += 1
+                rejected_asins.append(asin)
                 logger.info(f"Purged size mismatch {asin}: Amz={amz_meas[2]} vs Dist={dist_meas[2]} ({amz_title[:45]})")
                 continue
             else:
@@ -383,6 +421,7 @@ def run_integrity_audit() -> None:
                         (f"{proof} {clean_notes}".strip(), asin),
                     )
                     verified_ok += 1
+                    updated_asins.append(asin)
                 continue
 
         # 2) Compare Amazon SP-API package weight vs distributor weight
@@ -392,6 +431,7 @@ def run_integrity_audit() -> None:
             if (amz_wt / dist_wt) > 2.5:
                 cur.execute("DELETE FROM verified_deals WHERE asin = ?", (asin,))
                 purged += 1
+                rejected_asins.append(asin)
                 logger.info(f"Purged weight mismatch {asin}: Amz {amz_wt}lb vs Dist {dist_wt}lb ({amz_title[:45]})")
                 continue
             elif 0.65 <= (amz_wt / dist_wt) <= 1.35:
@@ -403,6 +443,7 @@ def run_integrity_audit() -> None:
                         (f"{proof} {clean_notes}".strip(), asin),
                     )
                     verified_ok += 1
+                    updated_asins.append(asin)
                 continue
 
         # 3) Quarantine unverified extreme sub-15% COGS outliers (>450% ROI) so they never pollute Ready for Purchase
@@ -412,6 +453,7 @@ def run_integrity_audit() -> None:
                 (f"[QUARANTINED: UNVERIFIED SUB-15% COGS] {notes}".strip(), asin),
             )
             quarantined += 1
+            rejected_asins.append(asin)
             continue
 
         # 4) Tag any remaining unverified >150% ROI / sub-25% COGS outlier for quick human check
@@ -422,13 +464,16 @@ def run_integrity_audit() -> None:
                     (f"[VERIFY SIZE/PACK] {notes}".strip(), asin),
                 )
                 flagged += 1
+                updated_asins.append(asin)
 
     conn.commit()
     conn.close()
     logger.info(
-        f"Match Integrity Audit v2.1 (>150% ROI) complete: verified_ok={verified_ok}, purged={purged} mismatches, "
+        f"Match Integrity Audit v2.2 (>150% ROI) complete: verified_ok={verified_ok}, purged={purged} mismatches, "
         f"quarantined={quarantined} unverified sub-15% COGS, flagged={flagged} >150% ROI for human check."
     )
+
+    push_integrity_updates_to_sheet(rejected_asins=rejected_asins, updated_asins=updated_asins)
 
 
 if __name__ == "__main__":
