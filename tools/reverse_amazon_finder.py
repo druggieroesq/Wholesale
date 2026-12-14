@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 """
-tools/reverse_amazon_finder.py (v20.22 — Full Indexed Catalog Integration + 2026 Fee Math + Token-Bucket Guard)
--------------------------------------------------------------------------------------------------------------
-Reverse Amazon Hunter & Autonomous Sourcing Daemon (20,000-Lead Scale + 10-lb Standard-Size Edition):
+tools/reverse_amazon_finder.py (v20.30 — Real Catalog-Verified Only + Direct URL Propagation + Safe 40-Row Sync)
+--------------------------------------------------------------------------------------------------------------
+Reverse Amazon Hunter & Autonomous Sourcing Daemon (10-lb Standard-Size Edition):
 1. Priority Catalog Gate Integration (_respect_priority_catalog_gate): automatically pauses reverse discovery
-   whenever `priority_catalog_gate_state.json` is active so EE Distribution, Ferguson, PetEdge, Marlo Beauty,
-   Frontier Co-op, Atlantic Spice, and JB Tools receive 100% of Keepa token refills without HTTP 429 starvation.
+   whenever `priority_catalog_gate_state.json` is active so priority distributors receive 100% of Keepa
+   token refills without HTTP 429 starvation.
 2. Full Indexed Catalog Matching (IndustrialCatalogEngine): loads all normalized .parquet + .csv/.xlsx
    catalogs (JB Tools, Atlantic Spice, Frontier Co-op, Marlo Beauty, EE Distribution, PetEdge, BCI,
-   Grainger, Zoro, Affirma, MSC Direct, Midland Metal, Ferguson) by both 14-digit GTIN and Brand+MPN.
-3. 22 Low-Return Commercial & Consumable Root Categories (< 5.0% FBA Return Rate) + 8-Slice Keepa Finder.
+   Grainger, Zoro, Affirma, Ferguson, Fastenal, Prime National, Contarmarket) by 14-digit GTIN and
+   Brand+MPN, preserving exact `direct_url` links into SQLite `verified_deals`.
+3. Eliminates speculative `Unmapped (Needs Catalog Match)` webhook pushes—unmatched 0-FBA discoveries stay
+   strictly in `candidate_cache` (`UNMAPPED_CANDIDATE`) until matched against real wholesale COGS.
 4. Token-Bucket Rate Limiter (_wait_for_keepa_tokens): uses 15-ASIN batches and checks tokensLeft & refillIn
    on every /query and /product call (sleeping when tokensLeft < 25 or HTTP 429 occurs).
-5. Strict 10.0-lb & Large Standard-Size (18" x 14" x 8") Enforcement + CONTOUR purge + 2026 FBA surcharges.
+5. Strict 10.0-lb & Large Standard-Size (18" x 14" x 8") Enforcement + 2026 FBA surcharges + safe 40-row
+   `push_full_backlog_to_sheet.py --batch-size 40 --max-modeled 10500` post-sweep sync.
 """
 
 import os
@@ -54,6 +57,7 @@ logging.basicConfig(
 logger = logging.getLogger("HunterEngine")
 
 LOCK_FILE_PATH = "/tmp/reverse_amazon_finder.lock"
+WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
 
 KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "").strip()
 BUY_LIST_WEBHOOK_URL = get_verified_webhook_url()
@@ -83,7 +87,7 @@ STRICT_MIN_WHOLESALE_COST = 0.25
 STRICT_MAX_WHOLESALE_COST = 85.00
 MIN_REVIEW_RATING = 3.8
 MAX_SEARCH_PAGE_DEPTH = 100
-MAX_SHEET_BACKLOG_LEADS = 50000
+MAX_SHEET_BACKLOG_MODELED = 10500
 
 MEDIA_CATEGORY_GATED_BRANDS = {
     "WARNER HOME VIDEO",
@@ -137,9 +141,9 @@ SECTOR_DEFINITIONS: Dict[int, Dict[str, Any]] = {
     2972638011: {"name": "Patio, Lawn & Garden (Irrigation, Pool & Parts)", "is_root": True, "ref_fee": 0.15},
     11091801: {"name": "Musical Instruments (Strings, Reeds & Multipacks)", "is_root": True, "ref_fee": 0.15},
     3375251: {"name": "Sports & Outdoors (Tackle, Golf & Grip Consumables)", "is_root": True, "ref_fee": 0.15},
-    16310091: {"name": "Industrial & Scientific (Zoro / Motion / BCI / MSC)", "is_root": True, "ref_fee": 0.12},
-    228013: {"name": "Tools & Home Improvement (JB Tools / Zoro / BCI / MSC)", "is_root": True, "ref_fee": 0.15},
-    15684181: {"name": "Automotive & Commercial Fleet (JB Tools / Motion / Zoro / Midland)", "is_root": True, "ref_fee": 0.12},
+    16310091: {"name": "Industrial & Scientific (Zoro / Motion / BCI / Fastenal)", "is_root": True, "ref_fee": 0.12},
+    228013: {"name": "Tools & Home Improvement (JB Tools / Zoro / BCI / Ferguson)", "is_root": True, "ref_fee": 0.15},
+    15684181: {"name": "Automotive & Commercial Fleet (JB Tools / Motion / Zoro)", "is_root": True, "ref_fee": 0.12},
     165796011: {"name": "Baby Products (Wipes, Feeding & Safety Consumables)", "is_root": True, "ref_fee": 0.15},
     1055398: {"name": "Home & Kitchen (Water Filters, Vacuum Bags & Storage)", "is_root": True, "ref_fee": 0.15},
     283155: {"name": "Books (Technical Manuals, Workbooks & Activity Books)", "is_root": True, "ref_fee": 0.15},
@@ -395,10 +399,21 @@ class DatabaseManager:
                     max_allowable_buy_cost REAL, net_profit REAL, roi_percent REAL,
                     profit_per_dollar REAL, expected_order_profit REAL,
                     monthly_profit_pool REAL, suggested_order_size INTEGER,
-                    vendor TEXT, is_hazmat INTEGER DEFAULT 0, status TEXT,
+                    vendor TEXT, direct_url TEXT, is_hazmat INTEGER DEFAULT 0, status TEXT,
                     created_at INTEGER, updated_at INTEGER
                 )
             """)
+            for col_name, col_type in (
+                ("direct_url", "TEXT"),
+                ("roi_pct", "REAL"),
+                ("monthly_velocity", "INTEGER"),
+                ("competitive_fba", "INTEGER"),
+                ("notes", "TEXT"),
+            ):
+                try:
+                    conn.execute(f"ALTER TABLE verified_deals ADD COLUMN {col_name} {col_type}")
+                except sqlite3.OperationalError:
+                    pass
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS search_cursors (
                     slice_id TEXT PRIMARY KEY, current_page INTEGER,
@@ -473,27 +488,33 @@ class DatabaseManager:
             conn.execute("""
                 INSERT INTO verified_deals (
                     asin, title, brand, confidence_tier, sales_rank, buy_box_price,
-                    wholesale_cost, max_allowable_buy_cost, net_profit, roi_percent,
+                    wholesale_cost, max_allowable_buy_cost, net_profit, roi_percent, roi_pct,
                     profit_per_dollar, expected_order_profit, monthly_profit_pool,
-                    suggested_order_size, vendor, competitive_fba, is_hazmat, status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    monthly_velocity, suggested_order_size, vendor, direct_url, notes,
+                    competitive_fba, is_hazmat, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(asin) DO UPDATE SET
                     confidence_tier = excluded.confidence_tier,
                     buy_box_price = excluded.buy_box_price,
                     wholesale_cost = excluded.wholesale_cost,
                     net_profit = excluded.net_profit,
                     roi_percent = excluded.roi_percent,
+                    roi_pct = excluded.roi_pct,
                     monthly_profit_pool = excluded.monthly_profit_pool,
+                    monthly_velocity = excluded.monthly_velocity,
                     suggested_order_size = excluded.suggested_order_size,
                     vendor = excluded.vendor,
+                    direct_url = COALESCE(NULLIF(excluded.direct_url, ''), verified_deals.direct_url),
+                    notes = excluded.notes,
                     updated_at = excluded.updated_at
             """, (
                 deal["asin"], deal["title"], deal["brand"], deal["confidence_tier"],
                 deal["sales_rank"], deal["buy_box_price"], deal["wholesale_cost"],
-                deal["max_allowable_buy_cost"], deal["net_profit"], deal["roi_percent"],
+                deal["max_allowable_buy_cost"], deal["net_profit"], deal["roi_percent"], deal["roi_percent"],
                 deal["profit_per_dollar"], deal["expected_order_profit"],
-                deal["monthly_profit_pool"], deal["suggested_order_size"],
-                deal["vendor"], deal.get("competitive_fba", 0), 1 if deal.get("is_hazmat") else 0, "QUALIFIED", now, now
+                deal["monthly_profit_pool"], deal["monthly_units"], deal["suggested_order_size"],
+                deal["vendor"], deal.get("direct_url", ""), deal.get("notes", ""),
+                deal.get("competitive_fba", 0), 1 if deal.get("is_hazmat") else 0, "ACTIVE", now, now
             ))
             conn.commit()
 
@@ -505,7 +526,7 @@ class IndustrialCatalogEngine:
         self.catalog_brand_mpns: Dict[str, Dict[str, Any]] = {}
 
     def build_index(self):
-        logger.info("Recursively indexing all distributor catalogs (JB Tools, Atlantic Spice, Frontier Co-op, Marlo Beauty, EE Dist, PetEdge, BCI, Grainger, Zoro, Affirma, MSC, Midland, Ferguson)...")
+        logger.info("Recursively indexing all active distributor catalogs (JB Tools, Atlantic Spice, Frontier, Marlo Beauty, EE Dist, PetEdge, BCI, Grainger, Zoro, Affirma, Ferguson, Fastenal, Prime National, Contarmarket)...")
         self.catalog_barcodes.clear()
         self.catalog_brand_mpns.clear()
 
@@ -518,7 +539,8 @@ class IndustrialCatalogEngine:
         for root in search_roots:
             for ext in ("*.parquet", "*.csv", "*.xlsx"):
                 for f in sorted(root.rglob(ext)):
-                    if "contour" in str(f).lower():
+                    fn_low = str(f).lower()
+                    if any(skip in fn_low for skip in ("contour", "msc", "midland", "restricted_skipped")):
                         continue
                     if f.name not in seen_paths:
                         seen_paths.add(f.name)
@@ -526,7 +548,7 @@ class IndustrialCatalogEngine:
 
         for cat_file in files:
             vendor_name = detect_vendor_from_path(cat_file)
-            if "CONTOUR" in vendor_name.upper():
+            if any(skip in vendor_name.upper() for skip in ("CONTOUR", "MSC", "MIDLAND")):
                 continue
             tier = "MANUFACTURER" if "manufacturer" in str(cat_file).lower() else "WHOLESALE"
             try:
@@ -546,6 +568,7 @@ class IndustrialCatalogEngine:
                 cost_col = next((v for k, v in cols.items() if any(t in k for t in ("promo_unit_cost", "unit_cost", "wholesale_cost", "wholesale", "cost", "price"))), None)
                 brand_col = next((v for k, v in cols.items() if any(t in k for t in ("brand", "manufacturer", "mfg"))), None)
                 title_col = next((v for k, v in cols.items() if any(t in k for t in ("title", "product_title", "description", "name"))), None)
+                url_col = next((v for k, v in cols.items() if k in ("direct_url", "source_url", "product_url", "url")), None)
 
                 if not cost_col:
                     continue
@@ -563,12 +586,14 @@ class IndustrialCatalogEngine:
 
                     brand_clean = clean_brand_name(str(row.get(brand_col, vendor_name))) if brand_col else clean_brand_name(vendor_name)
                     dist_title = str(row.get(title_col, "")).strip() if title_col else ""
+                    direct_url = str(row.get(url_col, "")).strip() if (url_col and pd.notna(row.get(url_col))) else ""
                     entry = {
                         "vendor": vendor_name,
                         "tier": tier,
                         "unit_cost": cost,
                         "brand": brand_clean,
                         "dist_title": dist_title,
+                        "direct_url": direct_url,
                     }
 
                     if upc_col and pd.notna(row.get(upc_col)):
@@ -801,7 +826,6 @@ class ReverseAmazonHunter:
         s_meta = SECTOR_DEFINITIONS.get(sector_id, {"ref_fee": 0.15, "name": "Commercial Wholesale"})
         referral_fee = round(buy_box_price * s_meta["ref_fee"], 2)
 
-        # 2026 FBA Pick & Pack + 3.5% Fuel/Logistics Surcharge + $0.38 Sub-$15 Surcharge
         fba_fees_obj = product.get("fbaFees") or {}
         base_fba = round(float(fba_fees_obj.get("pickAndPackFee") or 0) / 100.0, 2)
         if base_fba <= 1.0:
@@ -822,39 +846,12 @@ class ReverseAmazonHunter:
 
         if not cat_match:
             self.db.cache_candidate(asin, base_meta, "UNMAPPED_CANDIDATE", "Awaiting catalog UPC/MPN match")
-            if competitive_fba == 0 and total_sellers >= 2:
-                est_cogs = round(buy_box_price * 0.42, 2)
-                est_net = round(buy_box_price - referral_fee - fba_fee - est_cogs, 2)
-                est_share = max(1, round(monthly_units / 1.0))
-                est_pool = round(est_share * est_net, 2)
-                if est_net >= 3.00 and est_pool >= 500.0:
-                    return {
-                        "asin": asin, "title": title, "brand": brand,
-                        "vendor": "Unmapped (Needs Catalog Match)", "prep_hub": "Local Hub",
-                        "confidence_tier": "[UNMAPPED 0-FBA STEAL]", "sales_rank": current_bsr,
-                        "buy_box_price": buy_box_price, "current_bb": current_bb, "avg90_bb": avg90_bb,
-                        "lowest_fbm_price": lowest_fbm, "wholesale_cost": est_cogs,
-                        "max_allowable_buy_cost": round(buy_box_price - referral_fee - fba_fee - 3.00, 2),
-                        "net_profit": est_net, "roi_percent": round((est_net / max(0.01, est_cogs)) * 100.0, 1),
-                        "profit_floor": 3.00, "req_roi": 18.0,
-                        "profit_per_dollar": round(est_net / max(0.01, est_cogs), 2),
-                        "suggested_order_size": max(12, int(est_share * 0.5)),
-                        "expected_order_profit": round(est_net * max(12, int(est_share * 0.5)), 2),
-                        "monthly_profit_pool": est_pool, "monthly_units": monthly_units,
-                        "our_share_velocity": int(est_share), "competitive_fba": 0,
-                        "total_sellers": total_sellers, "drops_90": drops_90,
-                        "pack_count": amazon_pack_qty, "days_to_fba": days_to_fba,
-                        "is_hazmat": is_hazmat, "weight_lbs": total_pack_weight_lbs,
-                        "order_url": f"https://www.amazon.com/dp/{asin}",
-                        "seller_check_url": f"https://sellercentral.amazon.com/product-search/search?q={asin}",
-                        "seller_approval_url": f"https://sellercentral.amazon.com/hz/approvalrequest/restrictions/approve?asin={asin}",
-                        "status": "Candidate Cache Target"
-                    }
             return None
 
         wholesale_cost = round(cat_match["unit_cost"] * amazon_pack_qty, 2)
         vendor = cat_match["vendor"]
         dist_title = cat_match.get("dist_title", "")
+        direct_url = cat_match.get("direct_url", "")
         base_meta["wholesale_cost"] = wholesale_cost
         base_meta["matched_vendor"] = vendor
 
@@ -907,6 +904,9 @@ class ReverseAmazonHunter:
             )
         )
         suggested_order = max(12, int(effective_share_velocity * 0.5))
+        notes = f"Pool: ${monthly_profit_pool:.2f}/mo | Pack: {amazon_pack_qty}x | FBA: {competitive_fba} / Total: {total_sellers}"
+        if direct_url:
+            notes += f" | {direct_url}"
 
         return {
             "asin": asin, "title": title, "brand": brand,
@@ -923,10 +923,12 @@ class ReverseAmazonHunter:
             "competitive_fba": competitive_fba, "total_sellers": total_sellers,
             "drops_90": drops_90, "pack_count": amazon_pack_qty,
             "days_to_fba": days_to_fba, "is_hazmat": is_hazmat, "weight_lbs": total_pack_weight_lbs,
+            "direct_url": direct_url,
             "order_url": f"https://www.amazon.com/dp/{asin}",
             "seller_check_url": f"https://sellercentral.amazon.com/product-search/search?q={asin}",
             "seller_approval_url": f"https://sellercentral.amazon.com/hz/approvalrequest/restrictions/approve?asin={asin}",
-            "status": "Ready for Order"
+            "notes": notes,
+            "status": "ACTIVE"
         }
 
     def push_deal(self, deal: Dict[str, Any]):
@@ -969,39 +971,48 @@ class ReverseAmazonHunter:
         webhook_url = get_verified_webhook_url()
         if webhook_url:
             try:
-                payload = {
-                    "action": "ADD_BUY_LEAD",
-                    "asin": deal["asin"],
-                    "title": deal["title"],
-                    "brand": deal["brand"],
-                    "confidence_tier": deal["confidence_tier"],
-                    "vendor": deal["vendor"],
-                    "prep_center": deal["prep_hub"],
-                    "sales_rank": deal["sales_rank"],
-                    "monthly_velocity": deal["monthly_units"],
-                    "competitive_fba": deal["competitive_fba"],
-                    "total_sellers": deal["total_sellers"],
-                    "our_share_velocity": deal["our_share_velocity"],
-                    "pack_count": deal["pack_count"],
-                    "days_to_fba": deal["days_to_fba"],
-                    "buy_box_price": deal["buy_box_price"],
-                    "current_bb": deal["current_bb"],
-                    "avg90_bb": deal["avg90_bb"],
-                    "lowest_fbm_price": deal["lowest_fbm_price"],
-                    "wholesale_cost": deal["wholesale_cost"],
-                    "landed_bundle_cogs": deal["wholesale_cost"],
-                    "net_profit": deal["net_profit"],
-                    "roi_percent": deal["roi_percent"],
-                    "suggested_order_size": deal["suggested_order_size"],
-                    "monthly_profit_pool": deal["monthly_profit_pool"],
-                    "is_hazmat": "YES" if deal.get("is_hazmat") else "NO",
-                    "order_url": deal["order_url"],
-                    "seller_check_url": deal["seller_check_url"],
-                    "seller_approval_url": deal["seller_approval_url"],
-                    "notes": f"Pool: ${deal['monthly_profit_pool']:.2f}/mo | Pack: {deal['pack_count']}x | FBA: {deal['competitive_fba']} / Total: {deal['total_sellers']}",
-                    "status": "Ready for Order"
-                }
-                requests.post(webhook_url, json=payload, timeout=15, allow_redirects=True)
+                s_lock = open(WEBHOOK_LOCK, "w")
+                fcntl.flock(s_lock, fcntl.LOCK_EX)
+                try:
+                    payload = {
+                        "action": "ADD_BUY_LEAD",
+                        "preserve_formulas": True,
+                        "preserve_tab_order": True,
+                        "asin": deal["asin"],
+                        "title": deal["title"],
+                        "brand": deal["brand"],
+                        "confidence_tier": deal["confidence_tier"],
+                        "vendor": deal["vendor"],
+                        "prep_center": deal["prep_hub"],
+                        "sales_rank": deal["sales_rank"],
+                        "monthly_velocity": deal["monthly_units"],
+                        "competitive_fba": deal["competitive_fba"],
+                        "total_sellers": deal["total_sellers"],
+                        "our_share_velocity": deal["our_share_velocity"],
+                        "pack_count": deal["pack_count"],
+                        "days_to_fba": deal["days_to_fba"],
+                        "buy_box_price": deal["buy_box_price"],
+                        "current_bb": deal["current_bb"],
+                        "avg90_bb": deal["avg90_bb"],
+                        "lowest_fbm_price": deal["lowest_fbm_price"],
+                        "wholesale_cost": deal["wholesale_cost"],
+                        "landed_bundle_cogs": deal["wholesale_cost"],
+                        "net_profit": deal["net_profit"],
+                        "roi_percent": deal["roi_percent"],
+                        "suggested_order_size": deal["suggested_order_size"],
+                        "monthly_profit_pool": deal["monthly_profit_pool"],
+                        "is_hazmat": "YES" if deal.get("is_hazmat") else "NO",
+                        "direct_url": deal.get("direct_url", ""),
+                        "order_url": deal["order_url"],
+                        "seller_check_url": deal["seller_check_url"],
+                        "seller_approval_url": deal["seller_approval_url"],
+                        "notes": deal.get("notes", ""),
+                        "status": "ACTIVE"
+                    }
+                    requests.post(webhook_url, json=payload, timeout=20, allow_redirects=True)
+                finally:
+                    fcntl.flock(s_lock, fcntl.LOCK_UN)
+                    s_lock.close()
             except Exception as e:
                 logger.debug(f"Sheet dispatch error: {e}")
 
@@ -1036,10 +1047,10 @@ class ReverseAmazonHunter:
         if now_ts - last_run >= 86400:
             finder_stamp.write_text(str(now_ts))
             cmd = (
-                "python3 -u /app/tools/scrape_zoro_deals.py --include-seen >> /tmp/zoro.log 2>&1; "
-                "sleep 15; python3 -u /app/tools/scrape_ferguson_deals.py --include-seen >> /tmp/ferguson.log 2>&1; "
-                "sleep 15; python3 -u /app/tools/scrape_prime_national.py --include-seen >> /tmp/prime_national.log 2>&1; "
-                "sleep 15; python3 -u /app/tools/scrape_contarmarket_deals.py --refresh-cache >> /tmp/contarmarket.log 2>&1"
+                "python3 -u /app/tools/scrape_zoro_deals.py --pages 2 >> /tmp/zoro.log 2>&1; "
+                "sleep 15; python3 -u /app/tools/scrape_ferguson_deals.py --pages 2 >> /tmp/ferguson.log 2>&1; "
+                "sleep 15; python3 -u /app/tools/scrape_prime_national.py --pages 2 >> /tmp/prime_national.log 2>&1; "
+                "sleep 15; python3 -u /app/tools/import_contarmarket_catalog.py >> /tmp/contarmarket.log 2>&1"
             )
             subprocess.Popen(["bash", "-c", cmd])
         logger.info("Executing 8-slice expanded sweep across 22 low-return categories (BSR 500–2.5M | 0–4 FBA | <= 10.0 lbs standard-size)...")
@@ -1112,12 +1123,12 @@ class ReverseAmazonHunter:
         backlog_script = ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"
         if backlog_script.exists():
             try:
-                subprocess.Popen([sys.executable, "-u", str(backlog_script), "--batch-size", "250", "--max-leads", str(MAX_SHEET_BACKLOG_LEADS)])
+                subprocess.Popen([sys.executable, "-u", str(backlog_script), "--batch-size", "40", "--max-modeled", str(MAX_SHEET_BACKLOG_MODELED)])
             except Exception as exc:
                 logger.debug(f"Post-sweep backlog sync notice: {exc}")
 
     def start(self):
-        logger.info("Hunter Engine v20.22 Active — Full Indexed Catalog Integration + 2026 Fee Math + Token-Bucket Guard.")
+        logger.info("Hunter Engine v20.30 Active — Real Catalog-Verified Only + Direct URL Propagation + Safe 40-Row Sync.")
         while True:
             try:
                 self.run_sweep()
