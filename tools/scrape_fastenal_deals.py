@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
-tools/scrape_fastenal_deals.py (v2.0 — Playwright In-Browser B2B Auth + XHR/DOM Harvester + Safe Sheet Sync)
+tools/scrape_fastenal_deals.py (v2.1 — Playwright In-Browser B2B Auth + XHR/DOM Harvester + Safe Sheet Sync)
 ------------------------------------------------------------------------------------------------------------
-- Authenticates into Fastenal (FASTENAL_USER / FASTENAL_PASS) inside a persistent headless Chromium
-  session so Akamai bot-manager tokens and branch contract pricing stay valid across every request.
+- Authenticates into Fastenal (FASTENAL_USER / DISTRIBUTOR_USER + FASTENAL_PASS / DISTRIBUTOR_PASS) inside a
+  persistent headless Chromium session so Akamai bot-manager tokens and branch contract pricing stay valid.
 - Executes `/catalog/api/product-search` directly inside the authenticated browser context (`page.evaluate`)
   with automatic `/product/all` XHR-interception + DOM card fallback if Fastenal rotates API routes.
 - Exports clean CSV to `incoming/Fastenal_Catalog.csv` & `indexed/Fastenal_Catalog.csv`, runs
   `catalog_normalizer.py`, and enqueues into SQLite `catalog_ingest_queue`.
-- Runs Keepa Product Finder with proactive token-bucket pacing, saves qualified leads to SQLite
-  `verified_deals`, and syncs to Google Sheets in safe 40-row batches (`sort_ungated_roi: is_last`).
+- Only runs Keepa Product Finder and promotes leads when verified catalog pricing exists—never inserts
+  unverified modeled/target rows into `verified_deals` when storefront harvest is 0.
 """
 
 import os
@@ -316,7 +316,7 @@ def harvest_via_playwright(
 ) -> List[Dict[str, Any]]:
     """
     Runs inside a persistent headless Chromium session so Akamai bot-manager tokens and
-    FASTENAL_USER / FASTENAL_PASS contract pricing remain active across all API & DOM calls.
+    FASTENAL_USER / DISTRIBUTOR_USER contract pricing remain active across all API & DOM calls.
     """
     try:
         from playwright.sync_api import sync_playwright
@@ -324,8 +324,18 @@ def harvest_via_playwright(
         logger.warning("Playwright not installed; falling back to HTTP session.")
         return []
 
-    user = os.getenv("FASTENAL_USER", "").strip().strip('"').strip("'")
-    pwd = os.getenv("FASTENAL_PASS", "").strip().strip('"').strip("'")
+    user = (
+        os.getenv("FASTENAL_USER")
+        or os.getenv("FASTENAL_EMAIL")
+        or os.getenv("DISTRIBUTOR_USER")
+        or ""
+    ).strip().strip('"').strip("'")
+    pwd = (
+        os.getenv("FASTENAL_PASS")
+        or os.getenv("FASTENAL_PASSWORD")
+        or os.getenv("DISTRIBUTOR_PASS")
+        or ""
+    ).strip().strip('"').strip("'")
     records: List[Dict[str, Any]] = []
     seen_skus: Set[str] = set()
 
@@ -341,7 +351,6 @@ def harvest_via_playwright(
         )
         page = ctx.new_page()
 
-        # Intercept XHR product JSON responses automatically
         captured_products: List[Dict[str, Any]] = []
 
         def on_response(resp):
@@ -374,19 +383,19 @@ def harvest_via_playwright(
                 page.goto(SIGN_IN_URL, wait_until="domcontentloaded", timeout=45000)
                 page.wait_for_timeout(2000)
                 user_input = page.locator(
-                    "input[type='email'], input[name*='user' i], input[name*='email' i], input[id*='user' i], input[id*='email' i]"
+                    "input[type='email']:visible, input[name*='user' i]:visible, input[name*='email' i]:visible, input[id*='user' i]:visible, input[id*='email' i]:visible"
                 ).first
                 if user_input.count() > 0:
                     user_input.fill(user, timeout=10000)
-                    next_btn = page.locator("button:has-text('Next'), button:has-text('Continue'), button[type='submit']").first
+                    next_btn = page.locator("button:has-text('Next'):visible, button:has-text('Continue'):visible, button[type='submit']:visible").first
                     if next_btn.count() > 0:
                         next_btn.click()
                         page.wait_for_timeout(1500)
 
-                    pwd_input = page.locator("input[type='password']").first
+                    pwd_input = page.locator("input[type='password']:visible").first
                     if pwd_input.count() > 0:
                         pwd_input.fill(pwd, timeout=10000)
-                        submit_btn = page.locator("button:has-text('Sign In'), button:has-text('Log In'), button[type='submit']").first
+                        submit_btn = page.locator("button:has-text('Sign In'):visible, button:has-text('Log In'):visible, button[type='submit']:visible").first
                         submit_btn.click()
                         page.wait_for_timeout(4500)
 
@@ -396,7 +405,6 @@ def harvest_via_playwright(
                 else:
                     logger.warning("Fastenal login page did not confirm sign-out token; continuing with Akamai-valid session.")
 
-            # Query Fastenal search API directly inside the authenticated browser context
             for term in FASTENAL_SEARCH_TERMS:
                 term_hits = 0
                 for page_num in range(1, max_pages_per_term + 1):
@@ -436,7 +444,6 @@ def harvest_via_playwright(
                             or []
                         )
 
-                    # Fallback to UI search navigation + XHR/DOM capture if direct POST returned empty
                     if not products and page_num == 1:
                         captured_products.clear()
                         search_url = f"{BASE_URL}/product/all?term={urllib.parse.quote_plus(term)}"
@@ -445,7 +452,6 @@ def harvest_via_playwright(
                         if captured_products:
                             products = list(captured_products)
                         else:
-                            # Parse rendered DOM cards as final fallback
                             soup = BeautifulSoup(page.content(), "html.parser")
                             for card in soup.select("[data-sku], .product-card, .product-item, app-product-card"):
                                 sku_val = card.get("data-sku") or ""
@@ -639,9 +645,17 @@ def post_leads_safe(leads: List[Dict[str, Any]]) -> None:
             pass
 
 
-def run_fastenal_keepa_finder(blocked: Set[str], per_page: int = 500, pages: int = 3) -> int:
-    if not KEEPA_API_KEY:
-        logger.warning("KEEPA_API_KEY not set; skipping Fastenal Keepa Finder.")
+def run_fastenal_keepa_finder(
+    blocked: Set[str],
+    catalog_lookup: Dict[str, float],
+    per_page: int = 500,
+    pages: int = 3,
+) -> int:
+    """
+    Only runs when real Fastenal storefront pricing exists (`catalog_lookup` non-empty).
+    Promotes only items whose UPC or MPN matches a real harvested Fastenal catalog price.
+    """
+    if not KEEPA_API_KEY or not catalog_lookup:
         return 0
 
     clean_brands = [b for b in FASTENAL_MRO_BRANDS if not is_blocked(b, blocked)]
@@ -705,6 +719,22 @@ def run_fastenal_keepa_finder(blocked: Set[str], per_page: int = 500, pages: int
             if len(asin) != 10 or not title or not brand or is_blocked(brand, blocked):
                 continue
 
+            seen.add(asin)
+            mpn = str(prod.get("partNumber") or prod.get("model") or "").strip()
+            upc = ""
+            for fld in ("upcList", "eanList"):
+                for c in prod.get(fld) or []:
+                    upc = normalize_upc(c)
+                    if upc:
+                        break
+                if upc:
+                    break
+
+            mpn_clean = re.sub(r"[^A-Z0-9]", "", mpn.upper())
+            real_cost = catalog_lookup.get(upc) or catalog_lookup.get(mpn_clean) or 0.0
+            if real_cost <= 0.25:
+                continue
+
             pkg_weight_g = prod.get("packageWeight") or prod.get("itemWeight") or 0
             weight_lbs = round(pkg_weight_g / 453.592, 2)
             if weight_lbs > 10.0:
@@ -736,6 +766,9 @@ def run_fastenal_keepa_finder(blocked: Set[str], per_page: int = 500, pages: int
             if our_share < 6.0:
                 continue
 
+            pack_count = extract_pack_count(title)
+            landed_cogs = round(real_cost * pack_count, 2)
+
             ref_fee = round(bb * 0.12, 2)
             fba_fee_cents = (prod.get("fbaFees") or {}).get("pickAndPackFee") or 0
             base_fba = round(fba_fee_cents / 100.0, 2) if fba_fee_cents > 0 else round(min(6.75, max(3.68, bb * 0.15)), 2)
@@ -743,34 +776,22 @@ def run_fastenal_keepa_finder(blocked: Set[str], per_page: int = 500, pages: int
             sub15_fee = 0.38 if bb < 15.0 else 0.0
             fba_fee = round(base_fba + surcharge_35 + sub15_fee, 2)
 
-            net_payout = round(bb - ref_fee - fba_fee, 2)
-            max_cogs = round(net_payout / 1.18, 2)
-            if max_cogs <= 2.0:
+            net_profit = round(bb - ref_fee - fba_fee - landed_cogs, 2)
+            roi_pct = round((net_profit / max(0.01, landed_cogs)) * 100.0, 1)
+            if net_profit < 2.25 or roi_pct < 18.0:
                 continue
 
-            min_profit = round(net_payout - max_cogs, 2)
-            monthly_pool = round(vel * min_profit, 2)
-            if (our_share * min_profit) < 180.0:
+            monthly_pool = round(vel * net_profit, 2)
+            if (our_share * net_profit) < 180.0:
                 continue
-
-            mpn = str(prod.get("partNumber") or prod.get("model") or "").strip()
-            upc = ""
-            for fld in ("upcList", "eanList"):
-                for c in prod.get(fld) or []:
-                    upc = normalize_upc(c)
-                    if upc:
-                        break
-                if upc:
-                    break
 
             lookup = mpn or upc or title[:45]
             fastenal_url = f"{BASE_URL}/product/all?term={urllib.parse.quote_plus(lookup)}"
-            seen.add(asin)
             qualified.append({
                 "asin": asin,
                 "title": title,
                 "brand": norm_brand(brand),
-                "pack_count": extract_pack_count(title),
+                "pack_count": pack_count,
                 "monthly_velocity": vel,
                 "drops_90": drops_90,
                 "competitive_fba": fba,
@@ -778,15 +799,15 @@ def run_fastenal_keepa_finder(blocked: Set[str], per_page: int = 500, pages: int
                 "sales_rank": int(current[3]) if len(current) > 3 and current[3] and current[3] > 0 else 0,
                 "buy_box_price": bb,
                 "avg90_bb": round(avg90_cents / 100.0, 2),
-                "wholesale_cost": max_cogs,
-                "net_profit": min_profit,
-                "roi_pct": 18.0,
+                "wholesale_cost": landed_cogs,
+                "net_profit": net_profit,
+                "roi_pct": roi_pct,
                 "monthly_profit_pool": monthly_pool,
                 "vendor": "FASTENAL",
                 "mpn": mpn,
                 "upc": upc,
                 "direct_url": fastenal_url,
-                "notes": f"TARGET FASTENAL BUY <= ${max_cogs:.2f} (18%+ ROI) | UPC: {upc or 'N/A'} | MPN: {mpn or 'N/A'} | {fastenal_url}",
+                "notes": f"Verified Fastenal Catalog COGS ${landed_cogs:.2f} ({roi_pct:.1f}% ROI) | UPC: {upc or 'N/A'} | MPN: {mpn or 'N/A'} | {fastenal_url}",
             })
         time.sleep(2.0)
 
@@ -807,6 +828,7 @@ def run_fastenal_keepa_finder(blocked: Set[str], per_page: int = 500, pages: int
                 "title": item["title"],
                 "brand": item["brand"],
                 "vendor": "FASTENAL",
+                "confidence_tier": "[VERIFIED WHOLESALE]",
                 "mpn": item["mpn"],
                 "upc": item["upc"],
                 "wholesale_cost": item["wholesale_cost"],
@@ -832,7 +854,7 @@ def run_fastenal_keepa_finder(blocked: Set[str], per_page: int = 500, pages: int
         conn.close()
 
     post_leads_safe(qualified)
-    logger.info(f"Saved & synced {len(qualified)} qualified Fastenal MRO leads.")
+    logger.info(f"Saved & synced {len(qualified)} catalog-verified Fastenal MRO leads.")
     return len(qualified)
 
 
@@ -858,28 +880,39 @@ def run_fastenal_ingestion(max_pages_per_term: int = 4, pages: int = 3) -> int:
         return 0
 
     try:
-        logger.info("Starting Fastenal B2B Catalog & Keepa Reverse-MRO Sourcing Engine (v2.0)...")
+        logger.info("Starting Fastenal B2B Catalog & Keepa Reverse-MRO Sourcing Engine (v2.1)...")
         blocked = load_blocked_brands()
 
         cat_records = fetch_fastenal_catalog_records(
             blocked=blocked,
             max_pages_per_term=max_pages_per_term,
         )
-        if cat_records:
-            df = pd.DataFrame(cat_records).drop_duplicates(subset=["fastenal_sku"], keep="last")
-            df.to_csv(OUT_CSV, index=False)
-            shutil.copy2(OUT_CSV, INDEXED_CSV)
-            enq = enqueue_to_sqlite(df.to_dict(orient="records"))
-            logger.info(f"Exported {len(df):,} Fastenal SKUs -> {OUT_CSV} & {INDEXED_CSV} (enqueued {enq:,} into queue).")
+        if not cat_records:
+            logger.warning("Skipping Keepa-Finder fallback because Fastenal storefront harvested 0 SKUs.")
+            return 0
 
-            norm_script = ROOT_DIR / "tools" / "catalog_normalizer.py"
-            if norm_script.exists():
-                subprocess.run(
-                    [sys.executable, str(norm_script), str(OUT_CSV), str(INDEXED_DIR), "FASTENAL"],
-                    check=False,
-                )
+        df = pd.DataFrame(cat_records).drop_duplicates(subset=["fastenal_sku"], keep="last")
+        df.to_csv(OUT_CSV, index=False)
+        shutil.copy2(OUT_CSV, INDEXED_CSV)
+        enq = enqueue_to_sqlite(df.to_dict(orient="records"))
+        logger.info(f"Exported {len(df):,} Fastenal SKUs -> {OUT_CSV} & {INDEXED_CSV} (enqueued {enq:,} into queue).")
 
-        keepa_leads = run_fastenal_keepa_finder(blocked, per_page=500, pages=pages)
+        norm_script = ROOT_DIR / "tools" / "catalog_normalizer.py"
+        if norm_script.exists():
+            subprocess.run(
+                [sys.executable, str(norm_script), str(OUT_CSV), str(INDEXED_DIR), "FASTENAL"],
+                check=False,
+            )
+
+        catalog_lookup: Dict[str, float] = {}
+        for r in cat_records:
+            if r.get("upc"):
+                catalog_lookup[r["upc"]] = float(r["unit_cost"])
+            mpn_clean = re.sub(r"[^A-Z0-9]", "", str(r.get("mpn") or "").upper())
+            if mpn_clean:
+                catalog_lookup[mpn_clean] = float(r["unit_cost"])
+
+        keepa_leads = run_fastenal_keepa_finder(blocked, catalog_lookup, per_page=500, pages=pages)
         return len(cat_records) + keepa_leads
     finally:
         try:
@@ -890,7 +923,7 @@ def run_fastenal_ingestion(max_pages_per_term: int = 4, pages: int = 3) -> int:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Fastenal B2B Catalog + Keepa Reverse-MRO Sourcing Engine v2.0")
+    parser = argparse.ArgumentParser(description="Fastenal B2B Catalog + Keepa Reverse-MRO Sourcing Engine v2.1")
     parser.add_argument("--max-pages", type=int, default=4, help="Max storefront search pages per MRO keyword")
     parser.add_argument("--keepa-pages", type=int, default=3, help="Max Keepa Finder pages (500 ASINs/page)")
     parser.add_argument("--run-pipeline", action="store_true", help="Run Keepa UPC/MPN matcher and Google Sheets sync after scraping")
