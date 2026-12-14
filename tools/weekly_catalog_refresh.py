@@ -1,15 +1,25 @@
 #!/usr/bin/env python3
 """
-tools/weekly_catalog_refresh.py (v3.0 — Fleet Scheduler + Safe Blocklist Merge + V3 Scraper Orchestration)
-----------------------------------------------------------------------------------------------------------
+tools/weekly_catalog_refresh.py (v3.1 — Auto-Boot Hygiene + Integrity Verifier + Immediate 40-Row Sync)
+-------------------------------------------------------------------------------------------------------
 Weekly Catalog Refresh Scheduler & Overnight Automation Bootstrapper.
 Runs alongside master_orchestrator.py via:
   python3 -u tools/weekly_catalog_refresh.py & python -u master_orchestrator.py
+
+Upgrades in v3.1:
+- Automatic startup database hygiene (`run_startup_db_hygiene`): purges legacy pre-v3.0 speculative rows
+  (`UNMAPPED`, `Est. MRO`, `Est. Tier COGS`, `Target Brand:`) while preserving `MSC Direct`, `Midland Metal`,
+  and `BCI`, and backfills their `bcidist.com`, `mscdirect.com`, and `midlandindustries.com` direct URLs.
+- Automatic size/pack/weight integrity check (`verify_catalog_match_integrity.py`) prior to every Google
+  Sheets sync and at the end of weekly sweeps.
+- Immediate boot sync in `_sheet_sync_worker` (before entering the 30-minute loop) so every Railway deploy
+  automatically flushes clean 40-row batches without requiring manual terminal pushes.
 """
 import fcntl
 import json
 import logging
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -62,6 +72,97 @@ def norm_brand(text: str) -> str:
     s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
     s = s.upper().replace("'", "").replace("’", "").replace(".", "")
     return " ".join(s.split()).strip()
+
+
+def run_startup_db_hygiene() -> None:
+    """
+    One-time startup cleanup:
+    - Purges pre-v3.0 speculative/modeled rows while preserving MSC Direct, Midland Metal, and BCI.
+    - Backfills direct_url links for BCI (bcidist.com), MSC Direct, and Midland Metal.
+    """
+    db_file = Path(os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db")))
+    if not db_file.exists():
+        return
+    try:
+        conn = sqlite3.connect(str(db_file), timeout=60.0)
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA busy_timeout = 60000")
+        cur = conn.cursor()
+
+        tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "verified_deals" not in tables:
+            conn.close()
+            return
+
+        cols = {r[1] for r in cur.execute("PRAGMA table_info(verified_deals)").fetchall()}
+        for col_name, col_type in (("direct_url", "TEXT"), ("mpn", "TEXT"), ("upc", "TEXT")):
+            if col_name not in cols:
+                cur.execute(f"ALTER TABLE verified_deals ADD COLUMN {col_name} {col_type}")
+
+        cur.execute("""
+            DELETE FROM verified_deals
+            WHERE UPPER(COALESCE(vendor, '')) IN ('UNMAPPED (NEEDS CATALOG MATCH)', 'SPECULATIVE_NO_VENDOR')
+               OR COALESCE(notes, '') LIKE '%Est. MRO%'
+               OR COALESCE(notes, '') LIKE '%Est. Tier COGS%'
+               OR COALESCE(notes, '') LIKE '%Target Brand:%'
+               OR COALESCE(notes, '') LIKE '%TARGET PRIME NATL BUY%'
+               OR COALESCE(notes, '') LIKE '%TARGET ZORO BUY%'
+               OR COALESCE(notes, '') LIKE '%Candidate Cache Target%'
+        """)
+        purged = cur.rowcount
+
+        cur.execute("""
+            UPDATE verified_deals
+            SET direct_url = 'https://www.bcidist.com/search?q=' || COALESCE(NULLIF(mpn, ''), NULLIF(upc, ''), asin)
+            WHERE UPPER(COALESCE(vendor, '')) = 'BCI'
+              AND (COALESCE(direct_url, '') = '' OR direct_url LIKE '%bci-distributors.com%')
+        """)
+        bci_updated = cur.rowcount
+
+        cur.execute("""
+            UPDATE verified_deals
+            SET direct_url = 'https://www.mscdirect.com/browse/tn?searchterm=' || COALESCE(NULLIF(mpn, ''), asin)
+            WHERE UPPER(COALESCE(vendor, '')) = 'MSC DIRECT'
+              AND COALESCE(direct_url, '') = ''
+        """)
+        msc_updated = cur.rowcount
+
+        cur.execute("""
+            UPDATE verified_deals
+            SET direct_url = 'https://www.midlandindustries.com/search?q=' || COALESCE(NULLIF(mpn, ''), asin)
+            WHERE UPPER(COALESCE(vendor, '')) = 'MIDLAND METAL'
+              AND COALESCE(direct_url, '') = ''
+        """)
+        mid_updated = cur.rowcount
+
+        conn.commit()
+        conn.close()
+        logger.info(
+            "Startup DB hygiene complete: purged %d speculative rows | backfilled URLs (BCI=%d, MSC=%d, Midland=%d).",
+            purged,
+            bci_updated,
+            msc_updated,
+            mid_updated,
+        )
+    except Exception as exc:
+        logger.warning("Startup DB hygiene notice: %s", exc)
+
+
+def run_match_integrity_verifier(log_fh=None) -> None:
+    """Run SP-API + volume/weight/pack mismatch verifier before pushing leads to Google Sheets."""
+    integrity_script = TOOLS_DIR / "verify_catalog_match_integrity.py"
+    if not integrity_script.exists():
+        return
+    try:
+        subprocess.run(
+            [sys.executable, "-u", str(integrity_script)],
+            stdout=log_fh,
+            stderr=subprocess.STDOUT if log_fh else None,
+            check=False,
+            timeout=900,
+        )
+    except Exception as exc:
+        logger.warning("verify_catalog_match_integrity.py notice: %s", exc)
 
 
 def sync_ip_blocklist() -> int:
@@ -146,10 +247,11 @@ def apply_defensive_guards() -> None:
 
 
 def start_background_daemons() -> None:
-    """Launch cross-catalog matcher, SP-API restrictions, and safe 40-row Google Sheets sync loops."""
+    """Launch cross-catalog matcher, SP-API restrictions, and immediate + periodic 40-row Google Sheets sync loops."""
     for d in (REPORTS_DIR, INCOMING_DIR, INDEXED_DIR):
         d.mkdir(parents=True, exist_ok=True)
 
+    run_startup_db_hygiene()
     sync_ip_blocklist()
     sync_incoming_catalogs()
     apply_defensive_guards()
@@ -177,10 +279,10 @@ def start_background_daemons() -> None:
     def _sheet_sync_worker() -> None:
         cycle = 0
         while True:
-            time.sleep(1800)
-            cycle += 1
             sync_ip_blocklist()
             with open(REPORTS_DIR / "sheet_sync.log", "a", encoding="utf-8") as sync_log:
+                run_match_integrity_verifier(log_fh=sync_log)
+
                 verified_script = TOOLS_DIR / "sync_verified_hits_to_sheets.py"
                 if verified_script.exists():
                     subprocess.run(
@@ -189,6 +291,8 @@ def start_background_daemons() -> None:
                         stderr=subprocess.STDOUT,
                         check=False,
                     )
+
+                # Run full 40-row backlog sync immediately on boot (cycle == 0) and every 2 hours thereafter
                 if cycle % 4 == 0:
                     backlog_script = TOOLS_DIR / "push_full_backlog_to_sheet.py"
                     if backlog_script.exists():
@@ -206,9 +310,11 @@ def start_background_daemons() -> None:
                             stderr=subprocess.STDOUT,
                             check=False,
                         )
+            cycle += 1
+            time.sleep(1800)
 
     threading.Thread(target=_sheet_sync_worker, daemon=True).start()
-    logger.info("Started background Google Sheets sync worker (30m verified / 2h safe 40-row backlog)")
+    logger.info("Started background Google Sheets sync worker (immediate boot sync + 30m verified / 2h 40-row backlog)")
 
 
 def run_weekly_catalog_scripts() -> None:
@@ -237,7 +343,6 @@ def run_weekly_catalog_scripts() -> None:
 
     sync_incoming_catalogs()
 
-    # Run Multipack Reverse UPC Hunter across newly harvested catalogs, then sync backlog in 40-row batches
     upc_hunter = TOOLS_DIR / "multipack_reverse_upc_hunter.py"
     if upc_hunter.exists():
         logger.info("Running multipack_reverse_upc_hunter.py across newly refreshed catalogs...")
@@ -248,13 +353,15 @@ def run_weekly_catalog_scripts() -> None:
                     "-u",
                     str(upc_hunter),
                     "--vendors",
-                    "PetEdge,Fastenal,Ferguson,Marlo Beauty Supply,Atlantic Spice,JB Tools,Prime National,Zoro,Contarmarket",
+                    "PetEdge,Fastenal,Ferguson,Marlo Beauty Supply,Atlantic Spice,JB Tools,Prime National,Zoro,Contarmarket,BCI,Affirma",
                 ],
                 check=False,
                 timeout=5400,
             )
         except Exception as exc:
             logger.error("multipack_reverse_upc_hunter.py error: %s", exc)
+
+    run_match_integrity_verifier()
 
     backlog_script = TOOLS_DIR / "push_full_backlog_to_sheet.py"
     if backlog_script.exists():
@@ -291,7 +398,7 @@ def main() -> None:
 
     try:
         logger.info(
-            "Weekly Catalog Refresh Scheduler v3.0 active (auto-discovers scrape_*.py & ingest/import_*_catalog.py every 7 days)."
+            "Weekly Catalog Refresh Scheduler v3.1 active (auto-boot hygiene + integrity verifier + 7-day fleet refresh)."
         )
         start_background_daemons()
 
