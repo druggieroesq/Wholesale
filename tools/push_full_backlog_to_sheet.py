@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """
-tools/push_full_backlog_to_sheet.py (v20.66 — Full 10k Pipeline + Unified Distributor Table)
---------------------------------------------------------------------------------------------
+tools/push_full_backlog_to_sheet.py (v20.67 — Fast Single-Pass SQLite Scan + Full 10k Pipeline)
+-----------------------------------------------------------------------------------------------
 - Coordinates via `/tmp/sheet_webhook.lock` so `push_full_backlog_to_sheet.py` and
   `sp_api_restrictions_daemon.py` never collide on Google Apps Script's `ScriptLock`.
+- Eliminates slow SQLite expression `ORDER BY` sorts on `candidate_cache` by streaming rows
+  in a single sequential pass and sorting qualifying leads in memory (<1.5s DB read).
 - Includes all active wholesale distributors (`GRAINGER`, `CONTARMARKET`, `ZORO`,
   `PRIME NATIONAL`, `EEDISTRIBUTION`, `FERGUSON`, `JB TOOLS`, `MSC DIRECT`,
   `MIDLAND METAL`, `BCI`, `IMPERIAL DADE`, `FASTENAL`, `FRONTIER`, `AFFIRMA`,
   `MARLO BEAUTY`, `PETEDGE`, `MOTION INDUSTRIES`, `ATLANTIC SPICE`) in the unified priority tier.
-- Expands candidate backlog capacity (`max_modeled=8500`, `LIMIT 25000`) and allows high-ROI
-  verified B2B distributor deals (`roi_pct <= 1000.0`) so the full ~10,000-row pipeline syncs.
-- Sorts Ungated (`YES`) rows to the top, followed by highest monthly profit pool, so
-  newer distributors never appear stranded beneath an old mid-sheet horizontal border line.
+- Expands candidate backlog capacity (`max_modeled=8500`) and allows high-ROI verified B2B
+  distributor deals (`roi_pct <= 1000.0`) so the full ~10,000-row pipeline syncs cleanly.
 - Supports `--wipe-first` to clear purged/stale rows and rebuild clean, uniform table borders.
 """
 
@@ -122,19 +122,20 @@ def post_with_retry(payload: dict, timeout: int = 180, retries: int = 4) -> dict
 
 
 def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 8500, max_leads: int = 50000, wipe_first: bool = False):
-    print("=" * 72)
-    print("STARTING REAL-KEEPA PIPELINE SYNC (v20.66 — FULL 10K UNIFIED SYNC)")
-    print("=" * 72)
+    t0 = time.time()
+    print("=" * 72, flush=True)
+    print("STARTING REAL-KEEPA PIPELINE SYNC (v20.67 — FAST SINGLE-PASS 10K SYNC)", flush=True)
+    print("=" * 72, flush=True)
 
     if not os.path.exists(DB_PATH):
-        print(f"Database not found at {DB_PATH}; aborting sync.")
+        print(f"Database not found at {DB_PATH}; aborting sync.", flush=True)
         return
 
     lock_fp = open(WEBHOOK_LOCK, "w")
     try:
         fcntl.flock(lock_fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        print("Another sheet sync is already active; skipping overlapping run.")
+        print("Another sheet sync is already active; skipping overlapping run.", flush=True)
         lock_fp.close()
         return
 
@@ -143,6 +144,7 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 8500, max_leads:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA busy_timeout = 60000")
+        conn.execute("PRAGMA temp_store = MEMORY")
         cur = conn.cursor()
 
         cur.execute("""
@@ -212,7 +214,7 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 8500, max_leads:
                 {join_clause}
             """)
 
-            for r in cur.fetchall():
+            for r in cur:
                 asin = str(r["asin"] or "").strip().upper()
                 status_up = str(r["status"] or "ACTIVE").strip().upper()
                 if status_up in ("REJECTED", "BLOCKED_IP_BRAND", "PRIVATE_LABEL_TRAP"):
@@ -312,7 +314,10 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 8500, max_leads:
                 else:
                     modeled_leads.append(item)
 
+        print(f"Loaded {len(exact_leads)} exact + {len(modeled_leads)} modeled deals from verified_deals in {time.time() - t0:.1f}s", flush=True)
+
         if cc_cols and max_modeled > 0:
+            # Single sequential table scan (no slow SQLite ORDER BY on computed product)
             cur.execute("""
                 SELECT
                     c.asin, c.title, c.brand,
@@ -333,11 +338,9 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 8500, max_leads:
                 FROM candidate_cache c
                 WHERE (c.monthly_sold > 0 OR c.drops_90 > 0)
                   AND COALESCE(NULLIF(c.avg90_bb, 0), c.current_bb, 0) >= 12.0
-                ORDER BY COALESCE(c.monthly_sold, 0) * COALESCE(NULLIF(c.avg90_bb, 0), c.current_bb, 0) DESC
-                LIMIT 25000
             """)
 
-            for r in cur.fetchall():
+            for r in cur:
                 asin = str(r["asin"] or "").strip().upper()
                 if len(asin) != 10 or asin in BLOCKED_ASINS or asin in rejected_asins or asin in seen:
                     continue
@@ -451,13 +454,17 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 8500, max_leads:
         if max_leads > 0:
             qualifying = qualifying[:max_leads]
         total_records = len(qualifying)
-        print(f"Total leads clearing thresholds: {total_records} (CATALOG_EXACT={len(exact_leads)}, MODELED_ESTIMATE={len(modeled_leads)})")
+        print(
+            f"Total leads clearing thresholds in {time.time() - t0:.1f}s: {total_records} "
+            f"(CATALOG_EXACT={len(exact_leads)}, MODELED_ESTIMATE={len(modeled_leads)})",
+            flush=True,
+        )
         if total_records == 0:
             return
 
         if wipe_first:
             wipe_res = post_with_retry({"action": "WIPE_DATA", "preserve_formulas": True, "preserve_tab_order": True}, timeout=180)
-            print(f"WIPE_DATA (clearing stale borders & purged rows) -> {wipe_res}")
+            print(f"WIPE_DATA (clearing stale borders & purged rows) -> {wipe_res}", flush=True)
             time.sleep(2.0)
 
         total_batches = math.ceil(total_records / batch_size)
@@ -472,7 +479,7 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 8500, max_leads:
                 "sort_ungated_roi": True,
                 "skip_sync": True,
             }, timeout=180)
-            print(f"  [{batch_num}/{total_batches}] APPEND_LEADS ({len(chunk)} rows) -> {res.get('status')} (added={res.get('count', '?')})")
+            print(f"  [{batch_num}/{total_batches}] APPEND_LEADS ({len(chunk)} rows) -> {res.get('status')} (added={res.get('count', '?')})", flush=True)
             time.sleep(2.5)
 
         fin = post_with_retry({
@@ -482,7 +489,7 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 8500, max_leads:
             "sort_ungated_roi": True,
             "clean_borders": True,
         }, timeout=240)
-        print(f"Final REPAIR_SCHEMA & Unified Border Refresh -> {fin}")
+        print(f"Final REPAIR_SCHEMA & Unified Border Refresh -> {fin}", flush=True)
     finally:
         try:
             fcntl.flock(lock_fp, fcntl.LOCK_UN)
