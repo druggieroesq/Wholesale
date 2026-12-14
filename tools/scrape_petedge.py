@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """
-tools/scrape_petedge.py
------------------------
+tools/scrape_petedge.py (v2.0)
+------------------------------
 Authenticates into PetEdge (petedge.com / bosspetedge.com), harvests active sitewide/brand
-promotions from /current-promotions, parses product pages for regular price, active special
-price, and Magento quantity tier breaks (.prices-tier), filters restricted IP brands via
-data/ip_blocklist.json, and writes:
-  data/catalogs/wholesale_catalogs/incoming/PetEdge_Catalog.csv
+promotions from /current-promotions, crawls sitemap + full paginated B2B categories,
+extracts UPC/GTIN/MPN + Magento tier pricing, filters IP-blocked brands, writes
+incoming/PetEdge_Catalog.csv + indexed/PetEdge_Catalog.csv, and runs catalog_normalizer.py.
 """
 
 import os
@@ -15,8 +14,10 @@ import sys
 import csv
 import json
 import time
+import shutil
 import logging
 import argparse
+import subprocess
 import unicodedata
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -38,8 +39,12 @@ if not DATA_DIR.exists():
     DATA_DIR = ROOT_DIR / "data"
 
 INCOMING_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "incoming"
+INDEXED_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "indexed"
 INCOMING_DIR.mkdir(parents=True, exist_ok=True)
+INDEXED_DIR.mkdir(parents=True, exist_ok=True)
+
 OUTPUT_CSV = INCOMING_DIR / "PetEdge_Catalog.csv"
+INDEXED_CSV = INDEXED_DIR / "PetEdge_Catalog.csv"
 PRIMARY_IP_FILE = DATA_DIR / "ip_blocklist.json"
 
 BASE_URL = os.getenv("PETEDGE_BASE_URL", "https://www.petedge.com").rstrip("/")
@@ -51,13 +56,24 @@ SITEMAP_CANDIDATES = [
     f"{BASE_URL}/pub/sitemap/sitemap.xml",
     f"{BASE_URL}/media/sitemap/sitemap.xml",
 ]
+
 FALLBACK_CATEGORY_URLS = [
     f"{BASE_URL}/grooming/all-grooming",
     f"{BASE_URL}/grooming-tools",
+    f"{BASE_URL}/grooming/shampoos-conditioners",
+    f"{BASE_URL}/grooming/clippers-blades",
+    f"{BASE_URL}/grooming/shears",
+    f"{BASE_URL}/grooming/grooming-tables-tubs",
+    f"{BASE_URL}/grooming/dryers",
     f"{BASE_URL}/dog-toys",
     f"{BASE_URL}/dog-treats-chews",
     f"{BASE_URL}/dog-collars-leashes",
+    f"{BASE_URL}/dog-crates-kennels",
+    f"{BASE_URL}/dog-beds",
     f"{BASE_URL}/cat-supplies",
+    f"{BASE_URL}/health-wellness",
+    f"{BASE_URL}/flea-tick",
+    f"{BASE_URL}/sale-clearance",
 ]
 
 KNOWN_PETEDGE_BRANDS = [
@@ -66,14 +82,23 @@ KNOWN_PETEDGE_BRANDS = [
     "Artero", "Geib", "TropiClean", "Millers Forge", "Petlift",
     "Groomer's Best", "Groomers Edge", "Davis", "Earthbath", "Nootie",
     "Warren London", "Kenchii", "Miracle Care", "Resco", "Dubl Duck",
+    "Oster", "Andis", "Wahl", "Chris Christensen", "Espree", "Nature's Specialties",
+    "Kelco", "SynergyLabs", "Veterinary Formula", "Sentry", "Adams",
 ]
 
 NON_PRODUCT_SLUGS = {
     "blog", "catalogsearch", "customer", "checkout", "wishlist", "compare",
     "privacy-policy", "terms-and-conditions", "contact", "about-us",
     "petedge-catalogs", "become-a-pet-supplies-retailer", "shipping-policies",
-    "current-promotions",
+    "current-promotions", "brands", "quick-order",
 }
+
+FIELDNAMES = [
+    "vendor", "brand", "clean_mpn", "root_mpn", "gtin14", "upc_raw",
+    "title", "unit_cost", "promo_unit_cost", "raw_cost", "regular_price",
+    "is_on_sale", "sale_discount_pct", "tier_min_qty", "promo_note",
+    "uom", "pack_qty", "source_url"
+]
 
 HEADERS = {
     "User-Agent": (
@@ -92,8 +117,10 @@ logger = logging.getLogger("PetEdgeScraper")
 
 
 def norm_upper(text: Any) -> str:
-    s = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode("ascii")
-    return re.sub(r"\s+", " ", s).upper().strip()
+    s = unicodedata.normalize("NFKD", str(text or ""))
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+    s = s.upper().replace("'", "").replace("’", "").replace(".", "")
+    return re.sub(r"\s+", " ", s).strip()
 
 
 def clean_alnum(text: Any) -> str:
@@ -101,15 +128,24 @@ def clean_alnum(text: Any) -> str:
 
 
 def load_blocked_brands() -> Set[str]:
-    if not PRIMARY_IP_FILE.exists():
-        return set()
-    try:
-        raw = json.loads(PRIMARY_IP_FILE.read_text(encoding="utf-8"))
-        items = raw if isinstance(raw, list) else raw.get("blocked_brands", raw.get("brands", []))
-        return {norm_upper(b) for b in items if b}
-    except Exception as exc:
-        logger.warning(f"Failed loading IP blocklist: {exc}")
-        return set()
+    blocked: Set[str] = set()
+    for p in (PRIMARY_IP_FILE, ROOT_DIR / "data" / "ip_blocklist.json"):
+        if not p.exists():
+            continue
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                blocked |= {norm_upper(b) for b in raw if isinstance(b, str) and b}
+            elif isinstance(raw, dict):
+                blocked |= {norm_upper(b) for b in raw.get("permanent_blocks", []) if b}
+                for entry in raw.get("brands", []):
+                    if isinstance(entry, str) and entry:
+                        blocked.add(norm_upper(entry))
+                    elif isinstance(entry, dict) and entry.get("status") == "PERMANENT_BLOCK":
+                        blocked.add(norm_upper(entry.get("brand", "")))
+        except Exception as exc:
+            logger.warning(f"Failed loading IP blocklist: {exc}")
+    return blocked
 
 
 def is_brand_restricted(brand: str, blocked_brands: Set[str]) -> bool:
@@ -125,7 +161,7 @@ def is_brand_restricted(brand: str, blocked_brands: Set[str]) -> bool:
 
 
 def infer_brand(title: str, explicit_brand: str = "") -> str:
-    if explicit_brand and norm_upper(explicit_brand) not in {"PETEDGE", "BOSS PETEDGE", "UNKNOWN", "GENERIC"}:
+    if explicit_brand and norm_upper(explicit_brand) not in {"PETEDGE", "BOSS PETEDGE", "UNKNOWN", "GENERIC", "NEW", "ALL"}:
         return explicit_brand.strip()
     t_low = title.lower()
     for candidate in KNOWN_PETEDGE_BRANDS:
@@ -188,10 +224,6 @@ def login_magento_b2b(session: requests.Session) -> bool:
 
 
 def fetch_active_promotions(session: requests.Session) -> List[Dict[str, Any]]:
-    """
-    Scrapes /current-promotions and homepage promo banners for active discount codes,
-    percentage discounts, minimum spend thresholds, and target brands.
-    """
     promos: List[Dict[str, Any]] = []
     for promo_url in (f"{BASE_URL}/current-promotions", BASE_URL):
         try:
@@ -201,7 +233,6 @@ def fetch_active_promotions(session: requests.Session) -> List[Dict[str, Any]]:
             soup = BeautifulSoup(resp.text, "html.parser")
             text = soup.get_text(" ", strip=True)
 
-            # Match patterns like "15% Off ... Promo Code: BIG15" or "20% Off orders $750+ ... Code: GIFT20"
             blocks = re.finditer(
                 r"(\d{1,2})%\s*off([^.]{0,160}?)(?:promo\s*code|code)\s*[:\-]?\s*([A-Z0-9]{4,15})",
                 text,
@@ -233,7 +264,6 @@ def fetch_active_promotions(session: requests.Session) -> List[Dict[str, Any]]:
         except Exception as exc:
             logger.debug(f"Promo fetch skipped for {promo_url}: {exc}")
 
-    # Deduplicate by promo code + pct
     unique: Dict[Tuple[str, float], Dict[str, Any]] = {}
     for p in promos:
         unique[(p["code"], p["pct"])] = p
@@ -247,7 +277,6 @@ def best_applicable_promo(
     is_on_sale: bool,
     promos: List[Dict[str, Any]],
 ) -> Tuple[float, str]:
-    """Returns (best_discount_rate, promo_summary) applicable to this SKU."""
     best_rate = 0.0
     best_note = ""
     b_norm = norm_upper(brand)
@@ -269,16 +298,18 @@ def discover_product_urls(session: requests.Session, max_items: int) -> List[str
     urls: List[str] = []
     seen: Set[str] = set()
 
-    def add_url(u: str):
+    def add_url(u: str) -> bool:
         u_clean = u.split("#")[0].split("?")[0].rstrip("/")
         if not u_clean.startswith(BASE_URL):
-            return
+            return False
         path = u_clean[len(BASE_URL):].strip("/")
         if not path or ("/" in path and path.split("/")[0] in NON_PRODUCT_SLUGS) or path in NON_PRODUCT_SLUGS:
-            return
+            return False
         if u_clean not in seen:
             seen.add(u_clean)
             urls.append(u_clean)
+            return True
+        return False
 
     for sm_url in SITEMAP_CANDIDATES:
         try:
@@ -291,7 +322,7 @@ def discover_product_urls(session: requests.Session, max_items: int) -> List[str
             sub_sitemaps = [u for u in locs if u.endswith(".xml")]
             if sub_sitemaps:
                 for sub in sub_sitemaps:
-                    if len(urls) >= max_items * 3:
+                    if len(urls) >= max_items * 2:
                         break
                     try:
                         s_resp = session.get(sub, timeout=25)
@@ -306,16 +337,18 @@ def discover_product_urls(session: requests.Session, max_items: int) -> List[str
                 for u in locs:
                     add_url(u)
             if urls:
+                logger.info(f"Sitemap yielded {len(urls)} candidate URLs.")
                 break
         except Exception:
             continue
 
     if len(urls) < max_items:
-        logger.info("Supplementing product URLs via category pagination...")
+        logger.info("Crawling paginated PetEdge B2B categories to expand product URL list...")
         for cat_url in FALLBACK_CATEGORY_URLS:
             if len(urls) >= max_items * 2:
                 break
-            for page in range(1, 8):
+            added_in_cat = 0
+            for page in range(1, 26):
                 if len(urls) >= max_items * 2:
                     break
                 paged_url = f"{cat_url}?p={page}" if page > 1 else cat_url
@@ -327,13 +360,19 @@ def discover_product_urls(session: requests.Session, max_items: int) -> List[str
                     links = soup.select("a.product-item-link, .product-item-info a[href]")
                     if not links:
                         break
+                    new_on_page = 0
                     for a in links:
                         href = a.get("href", "").strip()
-                        if href:
-                            add_url(urljoin(BASE_URL, href))
-                    time.sleep(0.4)
+                        if href and add_url(urljoin(BASE_URL, href)):
+                            new_on_page += 1
+                            added_in_cat += 1
+                    if new_on_page == 0:
+                        break
+                    time.sleep(0.35)
                 except Exception:
                     break
+            if added_in_cat > 0:
+                logger.info(f"  {cat_url} -> +{added_in_cat} product URLs (total={len(urls)})")
 
     logger.info(f"Discovered {len(urls)} candidate product URLs. Harvesting up to {max_items} SKUs...")
     return urls[:max_items]
@@ -355,6 +394,28 @@ def extract_json_ld_product(soup: BeautifulSoup) -> Dict[str, Any]:
     return {}
 
 
+def extract_upc_from_page(soup: BeautifulSoup, ld: Dict[str, Any], raw_html: str) -> str:
+    for g_key in ("gtin12", "gtin13", "gtin14", "gtin", "upc", "ean"):
+        val = str(ld.get(g_key) or "").strip()
+        digits = re.sub(r"\D", "", val)
+        if 11 <= len(digits) <= 14 and len(set(digits)) > 1:
+            return digits
+
+    for row in soup.select("#product-attribute-specs-table tr, .additional-attributes tr"):
+        th = row.find("th")
+        td = row.find("td")
+        if th and td and any(k in th.get_text(" ", strip=True).lower() for k in ("upc", "gtin", "ean", "barcode")):
+            digits = re.sub(r"\D", "", td.get_text(strip=True))
+            if 11 <= len(digits) <= 14 and len(set(digits)) > 1:
+                return digits
+
+    m = re.search(r'"(?:upc|gtin|gtin12|gtin13|gtin14|barcode)"\s*:\s*"(\d{11,14})"', raw_html, re.I)
+    if m and len(set(m.group(1))) > 1:
+        return m.group(1)
+
+    return ""
+
+
 def parse_price_selector(soup: BeautifulSoup, selector: str) -> float:
     el = soup.select_one(selector)
     if not el:
@@ -369,7 +430,6 @@ def parse_price_selector(soup: BeautifulSoup, selector: str) -> float:
 
 
 def extract_best_tier_price(soup: BeautifulSoup) -> Tuple[float, int]:
-    """Parses Magento .prices-tier list items (e.g. 'Buy 6 for $5.95 each')."""
     best_price = 0.0
     best_qty = 1
     for li in soup.select(".prices-tier li, ul.tier-prices li"):
@@ -398,7 +458,8 @@ def parse_product_page(
     except Exception:
         return None
 
-    soup = BeautifulSoup(resp.text, "html.parser")
+    raw_html = resp.text
+    soup = BeautifulSoup(raw_html, "html.parser")
     ld = extract_json_ld_product(soup)
 
     title = str(ld.get("name") or "").strip()
@@ -410,6 +471,14 @@ def parse_product_page(
 
     ld_brand = ld.get("brand")
     explicit_brand = ld_brand.get("name", "") if isinstance(ld_brand, dict) else str(ld_brand or "")
+    if not explicit_brand:
+        for row in soup.select("#product-attribute-specs-table tr, .additional-attributes tr"):
+            th = row.find("th")
+            td = row.find("td")
+            if th and td and "brand" in th.get_text(" ", strip=True).lower():
+                explicit_brand = td.get_text(strip=True)
+                break
+
     brand = infer_brand(title, explicit_brand)
     if is_brand_restricted(brand, blocked_brands):
         return None
@@ -421,13 +490,7 @@ def parse_product_page(
     clean_mpn = clean_alnum(mpn)
     root_mpn = re.sub(r"(?:PK|CS|EA|BX)\d*$", "", clean_mpn) if len(clean_mpn) >= 5 else clean_mpn
 
-    upc_raw = ""
-    for g_key in ("gtin12", "gtin13", "gtin14", "gtin", "upc"):
-        val = str(ld.get(g_key) or "").strip()
-        digits = re.sub(r"\D", "", val)
-        if 8 <= len(digits) <= 14:
-            upc_raw = digits
-            break
+    upc_raw = extract_upc_from_page(soup, ld, raw_html)
 
     final_price = parse_price_selector(soup, '[data-price-type="finalPrice"]')
     if final_price <= 0.05:
@@ -452,7 +515,6 @@ def parse_product_page(
     pack_qty = parse_pack_qty(title)
     base_unit_cost = round(final_price / pack_qty, 4) if pack_qty > 1 else round(final_price, 4)
 
-    # Check quantity tier breaks & active sitewide/brand promo codes
     tier_raw_price, tier_qty = extract_best_tier_price(soup)
     tier_unit_cost = round(tier_raw_price / pack_qty, 4) if tier_raw_price > 0.05 else base_unit_cost
 
@@ -484,10 +546,21 @@ def parse_product_page(
     }
 
 
+def flush_csv(rows: List[Dict[str, Any]]) -> None:
+    if not rows:
+        return
+    with open(OUTPUT_CSV, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=FIELDNAMES)
+        writer.writeheader()
+        writer.writerows(rows)
+    shutil.copy2(OUTPUT_CSV, INDEXED_CSV)
+
+
 def main():
     parser = argparse.ArgumentParser(description="PetEdge Authenticated & Promo-Aware Catalog Scraper")
-    parser.add_argument("--max-items", type=int, default=500, help="Maximum product URLs to harvest")
+    parser.add_argument("--max-items", type=int, default=4000, help="Maximum product URLs to harvest")
     parser.add_argument("--delay", type=float, default=0.35, help="Delay in seconds between product page requests")
+    parser.add_argument("--run-upc-hunter", action="store_true", help="Chain multipack_reverse_upc_hunter.py after normalizing")
     args = parser.parse_args()
 
     blocked_brands = load_blocked_brands()
@@ -506,34 +579,46 @@ def main():
     rows: List[Dict[str, Any]] = []
     seen_keys: Set[str] = set()
 
-    for idx, url in enumerate(product_urls, start=1):
-        rec = parse_product_page(session, url, blocked_brands, promos)
-        if rec:
-            dedup_key = rec["clean_mpn"] or rec["upc_raw"] or rec["title"].lower()
-            if dedup_key not in seen_keys:
-                seen_keys.add(dedup_key)
-                rows.append(rec)
+    try:
+        for idx, url in enumerate(product_urls, start=1):
+            rec = parse_product_page(session, url, blocked_brands, promos)
+            if rec:
+                dedup_key = rec["clean_mpn"] or rec["upc_raw"] or rec["title"].lower()
+                if dedup_key not in seen_keys:
+                    seen_keys.add(dedup_key)
+                    rows.append(rec)
 
-        if idx % 50 == 0:
-            logger.info(f"Processed {idx}/{len(product_urls)} pages | Valid open-brand SKUs: {len(rows)}")
-        time.sleep(args.delay)
+            if idx % 25 == 0:
+                flush_csv(rows)
+            if idx % 50 == 0:
+                upc_hits = sum(1 for r in rows if r["upc_raw"])
+                logger.info(
+                    f"Processed {idx}/{len(product_urls)} pages | Valid open-brand SKUs: {len(rows)} (with UPC: {upc_hits})"
+                )
+            time.sleep(args.delay)
+    finally:
+        flush_csv(rows)
 
     if not rows:
         logger.warning("0 valid PetEdge SKUs extracted—check PETEDGE_EMAIL/PETEDGE_PASSWORD or page selectors.")
         return
 
-    fieldnames = [
-        "vendor", "brand", "clean_mpn", "root_mpn", "gtin14", "upc_raw",
-        "title", "unit_cost", "promo_unit_cost", "raw_cost", "regular_price",
-        "is_on_sale", "sale_discount_pct", "tier_min_qty", "promo_note",
-        "uom", "pack_qty", "source_url"
-    ]
-    with open(OUTPUT_CSV, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
+    logger.info(f"Saved {len(rows)} authenticated PetEdge SKUs to {OUTPUT_CSV} & {INDEXED_CSV}")
 
-    logger.info(f"Saved {len(rows)} authenticated PetEdge SKUs (with promo & tier pricing) to {OUTPUT_CSV}")
+    norm_script = ROOT_DIR / "tools" / "catalog_normalizer.py"
+    if norm_script.exists():
+        subprocess.run(
+            [sys.executable, str(norm_script), str(OUTPUT_CSV), str(INDEXED_DIR), "PETEDGE"],
+            check=False,
+        )
+
+    if args.run_upc_hunter:
+        hunter_script = ROOT_DIR / "tools" / "multipack_reverse_upc_hunter.py"
+        if hunter_script.exists():
+            subprocess.run(
+                [sys.executable, str(hunter_script), "--vendors", "PetEdge"],
+                check=False,
+            )
 
 
 if __name__ == "__main__":
