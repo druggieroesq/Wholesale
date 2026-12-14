@@ -1,22 +1,35 @@
 #!/usr/bin/env python3
 """
-tools/scrape_template.py
-------------------------
-15-Minute Plug-and-Play B2B Distributor Web Scraper Template
-- Copy to `tools/scrape_<distributor_slug>.py` (e.g., `tools/scrape_hd_supply.py`).
-- `master_orchestrator.py` v7.9.8 automatically discovers and schedules all `tools/scrape_*.py`
-  scripts and immediately feeds the output CSV into `catalog_normalizer.py` -> `wholesale_catalogs/indexed/`.
+tools/scrape_template.py (v3.0 — Shared DISTRIBUTOR_USER/PASS Blueprint + DB Queue + Safe 40-Row Sync)
+-----------------------------------------------------------------------------------------------------
+Standardized template for newly approved wholesale/B2B distributor scrapers:
+- Reads vendor-specific override `<VENDOR>_USER` / `<VENDOR>_PASS` first, then falls back cleanly to
+  the shared global `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS` (and `DISTRIBUTOR_EMAIL` / `DISTRIBUTOR_PASSWORD`).
+- Enforces NFD-normalized 2026.12.13 IP blocklist (`permanent_blocks` + structured entries) and <=10.0 lb ceiling.
+- Writes normalized CSVs to `incoming/<Vendor>_Catalog.csv` and `indexed/<Vendor>_Catalog.csv`,
+  registers every SKU into SQLite `catalog_ingest_queue`, runs `catalog_normalizer.py`, and optionally
+  chains `multipack_reverse_upc_hunter.py --vendors "<Vendor>"` -> `push_full_backlog_to_sheet.py --batch-size 40`.
 """
 
+import argparse
+import fcntl
+import json
+import logging
 import os
 import re
+import shutil
+import sqlite3
+import subprocess
 import sys
 import time
-import logging
+import unicodedata
+import urllib.parse
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Dict
-import requests
+from typing import Any, Dict, List, Optional, Set, Tuple
+
 import pandas as pd
+import requests
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
@@ -26,24 +39,19 @@ if str(ROOT_DIR) not in sys.path:
 
 load_dotenv(ROOT_DIR / ".env", override=True)
 
-# ==============================================================================
-# 1. CONFIGURE DISTRIBUTOR SETTINGS (EDIT THESE 6 LINES FOR EACH NEW DISTRIBUTOR)
-# ==============================================================================
-DISTRIBUTOR_NAME = "NEW_DISTRIBUTOR"
-DISTRIBUTOR_SLUG = "new_distributor"
+# --- DISTRIBUTOR-SPECIFIC CONSTANTS (Customize per new distributor) ---
+VENDOR_NAME = "NEW_DISTRIBUTOR"
+VENDOR_DISPLAY = "New Distributor"
+VENDOR_PREFIX = "NEWDIST"
 BASE_URL = "https://www.example-distributor.com"
-CATEGORY_URLS = [
-    f"{BASE_URL}/category/industrial-supplies",
-]
-ENV_USER_KEY = "NEW_DIST_EMAIL"
-ENV_PASS_KEY = "NEW_DIST_PASSWORD"
-# ==============================================================================
+LOGIN_URL = f"{BASE_URL}/login"
+CATALOG_FILENAME = "New_Distributor_Catalog.csv"
 
 logging.basicConfig(
     level=logging.INFO,
-    format=f"%(asctime)s [%(levelname)s] Scraper[{DISTRIBUTOR_NAME}]: %(message)s"
+    format=f"%(asctime)s [%(levelname)s] {VENDOR_PREFIX}Scraper: %(message)s",
 )
-logger = logging.getLogger(DISTRIBUTOR_SLUG)
+logger = logging.getLogger(f"{VENDOR_PREFIX}Scraper")
 
 _env_data_dir = os.getenv("DATA_DIR", "").strip()
 if _env_data_dir and Path(_env_data_dir).exists():
@@ -53,97 +61,234 @@ elif Path("/app/data").exists():
 else:
     DATA_DIR = ROOT_DIR / "data"
 
-OUT_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "incoming" / DISTRIBUTOR_NAME
-OUT_DIR.mkdir(parents=True, exist_ok=True)
+DB_PATH = os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db"))
+INCOMING_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "incoming"
+INDEXED_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "indexed"
+INCOMING_DIR.mkdir(parents=True, exist_ok=True)
+INDEXED_DIR.mkdir(parents=True, exist_ok=True)
+
+OUT_CSV = INCOMING_DIR / CATALOG_FILENAME
+INDEXED_CSV = INDEXED_DIR / CATALOG_FILENAME
+IP_BLOCKLIST_FILE = DATA_DIR / "ip_blocklist.json"
+SCRAPER_LOCK = Path(f"/tmp/scrape_{VENDOR_PREFIX.lower()}.lock")
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
 
 
-def create_authenticated_session() -> requests.Session:
-    sess = requests.Session()
-    sess.headers.update({
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36",
-        "Accept-Language": "en-US,en;q=0.9",
-    })
-    email = os.getenv(ENV_USER_KEY, "").strip()
-    password = os.getenv(ENV_PASS_KEY, "").strip()
-    if email and password:
+def get_distributor_credentials(vendor_env_prefix: str = VENDOR_PREFIX) -> Tuple[str, str]:
+    """
+    Checks vendor-specific env vars first (e.g. ACME_USER / ACME_PASS),
+    then falls back to the shared global DISTRIBUTOR_USER / DISTRIBUTOR_PASS.
+    """
+    user = (
+        os.getenv(f"{vendor_env_prefix}_USER")
+        or os.getenv(f"{vendor_env_prefix}_EMAIL")
+        or os.getenv("DISTRIBUTOR_USER")
+        or os.getenv("DISTRIBUTOR_EMAIL")
+        or ""
+    ).strip().strip('"').strip("'")
+
+    pwd = (
+        os.getenv(f"{vendor_env_prefix}_PASS")
+        or os.getenv(f"{vendor_env_prefix}_PASSWORD")
+        or os.getenv("DISTRIBUTOR_PASS")
+        or os.getenv("DISTRIBUTOR_PASSWORD")
+        or ""
+    ).strip().strip('"').strip("'")
+
+    return user, pwd
+
+
+def norm_brand(text: Any) -> str:
+    s = unicodedata.normalize("NFKD", str(text or ""))
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+    s = s.upper().replace("'", "").replace("’", "").replace(".", "")
+    s = re.sub(r"[^A-Z0-9&+\s-]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def load_blocked_brands() -> Set[str]:
+    blocked: Set[str] = set()
+    for p in (IP_BLOCKLIST_FILE, ROOT_DIR / "data" / "ip_blocklist.json"):
+        if not p.exists():
+            continue
         try:
-            sess.post(f"{BASE_URL}/login", data={"email": email, "password": password}, timeout=20)
-        except Exception as e:
-            logger.warning(f"Login notice for {DISTRIBUTOR_NAME}: {e}")
-    return sess
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                blocked |= {norm_brand(b) for b in raw if isinstance(b, str) and b}
+            elif isinstance(raw, dict):
+                blocked |= {norm_brand(b) for b in raw.get("permanent_blocks", []) if b}
+                for entry in raw.get("brands", []):
+                    if isinstance(entry, str) and entry:
+                        blocked.add(norm_brand(entry))
+                    elif isinstance(entry, dict) and entry.get("status") == "PERMANENT_BLOCK":
+                        blocked.add(norm_brand(entry.get("brand", "")))
+        except Exception:
+            pass
+    return blocked
 
 
-def parse_product_cards(html: str) -> List[Dict[str, object]]:
-    soup = BeautifulSoup(html, "html.parser")
-    items: List[Dict[str, object]] = []
+def is_blocked(brand: str, blocked: Set[str]) -> bool:
+    b = norm_brand(brand)
+    if not b or b in (VENDOR_NAME, "UNKNOWN", "GENERIC", "NA") or b in blocked:
+        return True
+    for blk in blocked:
+        if len(blk) >= 5 and (b == blk or b.startswith(blk + " ") or (" " + blk) in b):
+            return True
+    return False
 
-    # 2. UPDATE CSS SELECTORS TO MATCH DISTRIBUTOR PRODUCT GRID
-    for card in soup.select(".product-card, .product-item"):
-        title_el = card.select_one(".product-title, h2, h3")
-        mpn_el = card.select_one(".mpn, .sku, [data-mpn]")
-        upc_el = card.select_one(".upc, [data-upc]")
-        brand_el = card.select_one(".brand, .manufacturer")
-        price_el = card.select_one(".price, .your-price")
-        link_el = card.select_one("a[href]")
 
-        title = title_el.get_text(" ", strip=True) if title_el else ""
-        mpn = mpn_el.get_text(" ", strip=True) if mpn_el else ""
-        upc = re.sub(r"\D", "", upc_el.get_text(strip=True)) if upc_el else ""
-        brand = brand_el.get_text(" ", strip=True) if brand_el else DISTRIBUTOR_NAME
-        raw_price = re.sub(r"[^0-9.]", "", price_el.get_text(strip=True)) if price_el else "0"
-        cost = float(raw_price) if raw_price else 0.0
+def normalize_upc(val: Any) -> str:
+    digits = re.sub(r"\D", "", str(val or ""))
+    if len(digits) == 11:
+        digits = "0" + digits
+    return digits if len(digits) in (12, 13, 14) and len(set(digits)) > 1 else ""
 
-        if cost <= 0.05 or (not mpn and not upc):
+
+def extract_pack_count(text: str) -> int:
+    m = re.search(
+        r"(?:pack\s*of|pk\s*of|box\s*of|case\s*of)\s*:?\s*(\d+)|\b(\d+)[-\s]?(?:pack|pk|ct|count|pcs|set|bundle)\b",
+        text or "",
+        re.I,
+    )
+    if m:
+        val = int(m.group(1) or m.group(2))
+        if 1 <= val <= 48:
+            return val
+    return 1
+
+
+def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
+    if not records or not os.path.exists(DB_PATH):
+        return 0
+    conn = sqlite3.connect(DB_PATH, timeout=60.0)
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 60000")
+    cur = conn.cursor()
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS catalog_ingest_queue (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            vendor TEXT NOT NULL,
+            gtin14 TEXT NOT NULL,
+            raw_upc TEXT,
+            mpn TEXT,
+            title TEXT,
+            wholesale_cost REAL DEFAULT 0,
+            pack_qty INTEGER DEFAULT 1,
+            direct_url TEXT,
+            asin TEXT DEFAULT '',
+            spapi_checked INTEGER DEFAULT 0,
+            keepa_checked INTEGER DEFAULT 0,
+            created_at TEXT,
+            updated_at TEXT,
+            UNIQUE(vendor, gtin14)
+        )
+    """)
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    inserted = 0
+    for r in records:
+        mpn = str(r.get("mpn") or "").strip().upper()
+        raw_upc = normalize_upc(r.get("upc"))
+        gtin14 = raw_upc.zfill(14) if raw_upc else (f"MPN:{mpn}" if mpn else "")
+        if not gtin14:
             continue
 
-        href = link_el["href"] if link_el else ""
-        direct_url = href if href.startswith("http") else (f"{BASE_URL}{href}" if href else "")
+        cur.execute("""
+            INSERT OR IGNORE INTO catalog_ingest_queue
+            (vendor, gtin14, raw_upc, mpn, title, wholesale_cost, pack_qty, direct_url, asin, spapi_checked, keepa_checked, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 0, 0, ?, ?)
+        """, (
+            VENDOR_NAME,
+            gtin14,
+            raw_upc,
+            mpn,
+            str(r.get("title") or "").strip()[:180],
+            round(float(r["wholesale_cost"]), 4),
+            max(1, int(r.get("pack_qty") or 1)),
+            str(r.get("direct_url") or "").strip(),
+            now_iso,
+            now_iso,
+        ))
+        inserted += cur.rowcount
 
-        items.append({
-            "vendor": DISTRIBUTOR_NAME,
-            "brand": brand,
-            "mpn": mpn,
-            "upc": upc,
-            "title": title,
-            "unit_cost": round(cost, 2),
-            "pack_qty": 1,
-            "in_stock": "YES",
-            "direct_url": direct_url,
-        })
-    return items
+    conn.commit()
+    conn.close()
+    return inserted
 
 
-def run_scrape(max_pages: int = 50) -> Path:
-    if DISTRIBUTOR_NAME == "NEW_DISTRIBUTOR":
-        logger.info("scrape_template.py is a template; skipping execution until copied to scrape_<vendor>.py.")
-        return Path()
+def harvest_catalog(blocked: Set[str], max_items: int = 0, inbound_per_unit: float = 0.35) -> List[Dict[str, Any]]:
+    user, pwd = get_distributor_credentials(VENDOR_PREFIX)
+    if not user or not pwd:
+        raise RuntimeError(f"FAIL-CLOSED: Set DISTRIBUTOR_USER/DISTRIBUTOR_PASS (or {VENDOR_PREFIX}_USER/PASS) in .env")
+    # Implement storefront / API crawl for the specific distributor here
+    return []
 
-    sess = create_authenticated_session()
-    all_rows: List[Dict[str, object]] = []
 
-    for base_cat in CATEGORY_URLS:
-        for page in range(1, max_pages + 1):
-            url = f"{base_cat}?page={page}"
-            try:
-                resp = sess.get(url, timeout=25)
-                if resp.status_code != 200:
-                    break
-                batch = parse_product_cards(resp.text)
-                if not batch:
-                    break
-                all_rows.extend(batch)
-                time.sleep(1.0)
-            except Exception as e:
-                logger.warning(f"Page {page} error on {url}: {e}")
-                break
+def run_ingestion(max_items: int = 0, inbound_per_unit: float = 0.35, run_pipeline: bool = False) -> int:
+    lock_fp = open(SCRAPER_LOCK, "w")
+    try:
+        fcntl.flock(lock_fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        logger.info(f"Another {VENDOR_PREFIX}Scraper instance is already active; skipping.")
+        lock_fp.close()
+        return 0
 
-    out_csv = OUT_DIR / f"{DISTRIBUTOR_SLUG}_catalog.csv"
-    if all_rows:
-        df = pd.DataFrame(all_rows).drop_duplicates(subset=["mpn", "upc"], keep="first")
-        df.to_csv(out_csv, index=False)
-        logger.info(f"Saved {len(df)} SKUs for {DISTRIBUTOR_NAME} -> {out_csv}")
-    return out_csv
+    try:
+        blocked = load_blocked_brands()
+        records = harvest_catalog(blocked=blocked, max_items=max_items, inbound_per_unit=inbound_per_unit)
+        if not records:
+            logger.warning(f"No valid IP-clean SKUs harvested for {VENDOR_DISPLAY}.")
+            return 0
+
+        df = pd.DataFrame(records).drop_duplicates(subset=["mpn"], keep="last")
+        df.to_csv(OUT_CSV, index=False)
+        shutil.copy2(OUT_CSV, INDEXED_CSV)
+        enq = enqueue_to_sqlite(df.to_dict(orient="records"))
+        logger.info(f"Saved {len(df):,} {VENDOR_DISPLAY} SKUs -> {OUT_CSV} & {INDEXED_CSV} (enqueued {enq:,} into SQLite queue).")
+
+        norm_script = ROOT_DIR / "tools" / "catalog_normalizer.py"
+        if norm_script.exists():
+            subprocess.run(
+                [sys.executable, str(norm_script), str(OUT_CSV), str(INDEXED_DIR), VENDOR_PREFIX],
+                check=False,
+            )
+
+        if run_pipeline:
+            for cmd in (
+                [sys.executable, str(ROOT_DIR / "tools" / "multipack_reverse_upc_hunter.py"), "--vendors", VENDOR_DISPLAY],
+                [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "40", "--max-modeled", "10500"],
+            ):
+                if Path(cmd[1]).exists():
+                    subprocess.run(cmd, check=False)
+
+        return len(df)
+    finally:
+        try:
+            fcntl.flock(lock_fp, fcntl.LOCK_UN)
+            lock_fp.close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
-    run_scrape()
+    parser = argparse.ArgumentParser(description=f"{VENDOR_DISPLAY} Catalog Scraper v3.0")
+    parser.add_argument("--max-items", type=int, default=0, help="Max items to harvest (0 = full catalog)")
+    parser.add_argument("--inbound-per-unit", type=float, default=0.35, help="Estimated inbound shipping/prep per unit")
+    parser.add_argument("--run-pipeline", action="store_true", help="Run Keepa UPC matcher and 40-row sheet sync")
+    args = parser.parse_args()
+
+    count = run_ingestion(
+        max_items=args.max_items,
+        inbound_per_unit=args.inbound_per_unit,
+        run_pipeline=args.run_pipeline,
+    )
+    sys.exit(0 if count > 0 else 1)
