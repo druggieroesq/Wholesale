@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 """
-tools/weekly_catalog_refresh.py (v3.1 — Auto-Boot Hygiene + Integrity Verifier + Immediate 40-Row Sync)
--------------------------------------------------------------------------------------------------------
+tools/weekly_catalog_refresh.py (v3.2 — Preserves Unmapped Leads + Auto-Runs Unexecuted Scrapers on Boot)
+----------------------------------------------------------------------------------------------------------
 Weekly Catalog Refresh Scheduler & Overnight Automation Bootstrapper.
 Runs alongside master_orchestrator.py via:
   python3 -u tools/weekly_catalog_refresh.py & python -u master_orchestrator.py
 
-Upgrades in v3.1:
-- Automatic startup database hygiene (`run_startup_db_hygiene`): purges legacy pre-v3.0 speculative rows
-  (`UNMAPPED`, `Est. MRO`, `Est. Tier COGS`, `Target Brand:`) while preserving `MSC Direct`, `Midland Metal`,
-  and `BCI`, and backfills their `bcidist.com`, `mscdirect.com`, and `midlandindustries.com` direct URLs.
-- Automatic size/pack/weight integrity check (`verify_catalog_match_integrity.py`) prior to every Google
-  Sheets sync and at the end of weekly sweeps.
-- Immediate boot sync in `_sheet_sync_worker` (before entering the 30-minute loop) so every Railway deploy
-  automatically flushes clean 40-row batches without requiring manual terminal pushes.
+Upgrades in v3.2:
+- Preserves `UNMAPPED (NEEDS CATALOG MATCH)` rows in SQLite so `Brand Opportunity Matrix` continues
+  tracking unmapped brand demand while purging only legacy speculative vendor estimates (`Est. MRO`,
+  `Est. Tier COGS`, `Target Brand:`, `Candidate Cache Target`).
+- Tracks per-script execution timestamps in `weekly_catalog_refresh_state.json` (`script_last_runs`)
+  so any newly added or never-run scraper (`PetEdge`, `Ferguson`, `Fastenal`, `Atlantic Spice`, etc.)
+  runs automatically on boot instead of waiting up to 7 days.
+- Chains `multipack_reverse_upc_hunter.py`, `verify_catalog_match_integrity.py`, and safe 40-row
+  batched Google Sheets syncing automatically.
 """
 import fcntl
 import json
@@ -54,7 +55,7 @@ SKIP_SCRIPTS = {
     "scrape_contarmarket_deals.py",  # superseded by import_contarmarket_catalog.py unless explicitly run
 }
 
-# Custom CLI arguments for v3.0 scrapers so each run chains UPC/MPN hydration cleanly
+# Custom CLI arguments for v3.0+ scrapers so each run chains UPC/MPN hydration cleanly
 SCRIPT_ARGS_MAP: Dict[str, List[str]] = {
     "scrape_petedge.py": ["--max-items", "4000", "--run-upc-hunter"],
     "scrape_fastenal_deals.py": ["--max-pages", "4", "--keepa-pages", "2"],
@@ -74,10 +75,34 @@ def norm_brand(text: str) -> str:
     return " ".join(s.split()).strip()
 
 
+def load_scheduler_state() -> Dict:
+    if not STATE_FILE.exists():
+        return {"last_run_ts": 0.0, "script_last_runs": {}}
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {"last_run_ts": 0.0, "script_last_runs": {}}
+        data.setdefault("last_run_ts", 0.0)
+        data.setdefault("script_last_runs", {})
+        return data
+    except Exception:
+        return {"last_run_ts": 0.0, "script_last_runs": {}}
+
+
+def save_scheduler_state(state: Dict) -> None:
+    try:
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    except Exception as exc:
+        logger.warning("Could not save scheduler state: %s", exc)
+
+
 def run_startup_db_hygiene() -> None:
     """
     One-time startup cleanup:
-    - Purges pre-v3.0 speculative/modeled rows while preserving MSC Direct, Midland Metal, and BCI.
+    - Preserves `UNMAPPED (NEEDS CATALOG MATCH)` leads so `Brand Opportunity Matrix` retains full
+      demand visibility, as well as `MSC Direct`, `Midland Metal`, and `BCI`.
+    - Purges only legacy speculative/modeled vendor estimates (`Est. MRO`, `Est. Tier COGS`, etc.).
     - Backfills direct_url links for BCI (bcidist.com), MSC Direct, and Midland Metal.
     """
     db_file = Path(os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db")))
@@ -101,7 +126,7 @@ def run_startup_db_hygiene() -> None:
 
         cur.execute("""
             DELETE FROM verified_deals
-            WHERE UPPER(COALESCE(vendor, '')) IN ('UNMAPPED (NEEDS CATALOG MATCH)', 'SPECULATIVE_NO_VENDOR')
+            WHERE UPPER(COALESCE(vendor, '')) = 'SPECULATIVE_NO_VENDOR'
                OR COALESCE(notes, '') LIKE '%Est. MRO%'
                OR COALESCE(notes, '') LIKE '%Est. Tier COGS%'
                OR COALESCE(notes, '') LIKE '%Target Brand:%'
@@ -138,7 +163,7 @@ def run_startup_db_hygiene() -> None:
         conn.commit()
         conn.close()
         logger.info(
-            "Startup DB hygiene complete: purged %d speculative rows | backfilled URLs (BCI=%d, MSC=%d, Midland=%d).",
+            "Startup DB hygiene complete (Unmapped leads preserved): purged %d speculative rows | backfilled URLs (BCI=%d, MSC=%d, Midland=%d).",
             purged,
             bci_updated,
             msc_updated,
@@ -246,6 +271,15 @@ def apply_defensive_guards() -> None:
             restrictions.write_text(txt.replace(old, new), encoding="utf-8")
 
 
+def discover_catalog_scripts() -> List[Path]:
+    discovered = sorted(
+        list(TOOLS_DIR.glob("scrape_*.py"))
+        + list(TOOLS_DIR.glob("ingest_*_catalog.py"))
+        + list(TOOLS_DIR.glob("import_*_catalog.py"))
+    )
+    return [s for s in discovered if s.name not in SKIP_SCRIPTS]
+
+
 def start_background_daemons() -> None:
     """Launch cross-catalog matcher, SP-API restrictions, and immediate + periodic 40-row Google Sheets sync loops."""
     for d in (REPORTS_DIR, INCOMING_DIR, INDEXED_DIR):
@@ -292,7 +326,6 @@ def start_background_daemons() -> None:
                         check=False,
                     )
 
-                # Run full 40-row backlog sync immediately on boot (cycle == 0) and every 2 hours thereafter
                 if cycle % 4 == 0:
                     backlog_script = TOOLS_DIR / "push_full_backlog_to_sheet.py"
                     if backlog_script.exists():
@@ -317,31 +350,53 @@ def start_background_daemons() -> None:
     logger.info("Started background Google Sheets sync worker (immediate boot sync + 30m verified / 2h 40-row backlog)")
 
 
-def run_weekly_catalog_scripts() -> None:
-    """Auto-discover and run all active scrape_*.py, ingest_*_catalog.py, and import_*_catalog.py scripts."""
-    discovered = sorted(
-        list(TOOLS_DIR.glob("scrape_*.py"))
-        + list(TOOLS_DIR.glob("ingest_*_catalog.py"))
-        + list(TOOLS_DIR.glob("import_*_catalog.py"))
-    )
-    scripts = [s for s in discovered if s.name not in SKIP_SCRIPTS]
+def run_due_catalog_scripts() -> None:
+    """
+    Runs any scraper/ingestor script that has never run yet OR whose last run was >= 7 days ago.
+    Chains cross-catalog matching, UPC hydration, integrity check, and 40-row sheet push.
+    """
+    scripts = discover_catalog_scripts()
     if not scripts:
-        logger.info("No catalog scraper/ingestor scripts found for weekly refresh.")
+        logger.info("No catalog scraper/ingestor scripts found.")
         return
 
-    for script in scripts:
+    state = load_scheduler_state()
+    script_runs: Dict[str, float] = state.get("script_last_runs", {})
+    now_ts = time.time()
+
+    due_scripts = [
+        s for s in scripts
+        if (now_ts - float(script_runs.get(s.name, 0.0))) >= WEEKLY_INTERVAL_SECONDS
+    ]
+    if not due_scripts:
+        return
+
+    logger.info("Executing %d due catalog scripts: %s", len(due_scripts), [s.name for s in due_scripts])
+    for script in due_scripts:
         extra_args = SCRIPT_ARGS_MAP.get(script.name, [])
-        logger.info("Running weekly catalog script: %s %s", script.name, " ".join(extra_args))
+        logger.info("Running catalog script: %s %s", script.name, " ".join(extra_args))
         try:
             subprocess.run(
                 [sys.executable, "-u", str(script), *extra_args],
                 check=False,
                 timeout=3600,
             )
+            script_runs[script.name] = time.time()
+            state["script_last_runs"] = script_runs
+            save_scheduler_state(state)
         except Exception as exc:
-            logger.error("Weekly script %s failed: %s", script.name, exc)
+            logger.error("Catalog script %s failed: %s", script.name, exc)
 
     sync_incoming_catalogs()
+
+    # Run cross-catalog matcher immediately against all newly harvested catalogs
+    matcher = TOOLS_DIR / "auto_cross_catalog_matcher_daemon.py"
+    if matcher.exists():
+        logger.info("Running auto_cross_catalog_matcher_daemon.py --run-once after scraper sweep...")
+        try:
+            subprocess.run([sys.executable, "-u", str(matcher), "--run-once"], check=False, timeout=1800)
+        except Exception as exc:
+            logger.error("auto_cross_catalog_matcher_daemon.py error: %s", exc)
 
     upc_hunter = TOOLS_DIR / "multipack_reverse_upc_hunter.py"
     if upc_hunter.exists():
@@ -375,16 +430,8 @@ def run_weekly_catalog_scripts() -> None:
         except Exception as exc:
             logger.error("push_full_backlog_to_sheet.py error: %s", exc)
 
-
-def should_run_weekly() -> bool:
-    if not STATE_FILE.exists():
-        return True
-    try:
-        state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-        last_run = float(state.get("last_run_ts", 0))
-        return (time.time() - last_run) >= WEEKLY_INTERVAL_SECONDS
-    except Exception:
-        return True
+    state["last_run_ts"] = time.time()
+    save_scheduler_state(state)
 
 
 def main() -> None:
@@ -398,18 +445,13 @@ def main() -> None:
 
     try:
         logger.info(
-            "Weekly Catalog Refresh Scheduler v3.1 active (auto-boot hygiene + integrity verifier + 7-day fleet refresh)."
+            "Weekly Catalog Refresh Scheduler v3.2 active (preserves unmapped leads + auto-runs unexecuted scrapers on boot)."
         )
         start_background_daemons()
 
         while True:
-            if should_run_weekly():
-                run_weekly_catalog_scripts()
-                STATE_FILE.write_text(
-                    json.dumps({"last_run_ts": time.time()}, indent=2),
-                    encoding="utf-8",
-                )
-            time.sleep(3600)
+            run_due_catalog_scripts()
+            time.sleep(1800)
     finally:
         try:
             fcntl.flock(lock_fp, fcntl.LOCK_UN)
