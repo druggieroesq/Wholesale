@@ -1,34 +1,130 @@
 #!/usr/bin/env python3
 """
-Contarmarket Catalog Spreadsheet Ingestor (CSV / XLSX)
-- Named ingest_contarmarket_catalog.py so weekly_catalog_refresh.py auto-discovers it every 7 days.
+tools/ingest_contarmarket_catalog.py (v3.0 — DB Queue + Verified Deals + IP Blocklist + Safe 40-Row Sync)
+---------------------------------------------------------------------------------------------------------
+Contarmarket Catalog Spreadsheet Ingestor (CSV / XLSX):
+- Auto-discovered every 7 days by tools/weekly_catalog_refresh.py.
 - Accepts an explicit filepath OR automatically scans /app/data/catalogs/wholesale_catalogs/incoming/*contar*.
-- Auto-maps Contarmarket catalog export columns (UPC, SKU, Brand, Title, Pack Qty, Regular/ContarPlus Price).
-- Enforces the $500/mo Our-Share viability gate and pushes 40-col rows to Code.gs v20.51.
+- Auto-maps Contarmarket catalog export columns (UPC, SKU, Brand, Title, Pack Qty, Regular/ContarPlus Price),
+  enforces NFD-normalized 2026.12.13 IP blocklist, exports clean CSVs to incoming/ & indexed/, and registers
+  all SKUs into SQLite `catalog_ingest_queue`.
+- Queries Keepa `GET /product` with `history=0` and proactive token-bucket pacing (HTTP 429 backoff +
+  `tokensLeft <= 35` pause), enforces <=10 lb standard-size and >=2 total seller guards, saves qualified
+  deals to SQLite `verified_deals` (`ACTIVE`), and pushes to Google Sheets in safe 40-row batches.
 """
 
 import argparse
+import fcntl
+import json
+import logging
 import os
-from pathlib import Path
 import re
+import shutil
+import sqlite3
+import subprocess
+import sys
 import time
-from typing import Any, Dict, List, Optional
+import unicodedata
+import urllib.parse
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set
+
 import pandas as pd
 import requests
+from dotenv import load_dotenv
 
-WEBHOOK_URL = os.getenv(
-    "WEBHOOK_URL",
-    "https://script.google.com/macros/s/AKfycbwwRsM3DWfYtE0D_Tr6cmayvo-twV8gXMLo0MzT8bvqbqsIRFbWIJpoQRW7TzDcxR9Y/exec",
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+load_dotenv(ROOT_DIR / ".env", override=True)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] ContarmarketIngestor: %(message)s"
 )
-KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "")
-INCOMING_DIR = Path("/app/data/catalogs/wholesale_catalogs/incoming")
+logger = logging.getLogger("ContarmarketIngestor")
+
+_env_data_dir = os.getenv("DATA_DIR", "").strip()
+if _env_data_dir and Path(_env_data_dir).exists():
+    DATA_DIR = Path(_env_data_dir)
+elif Path("/app/data").exists():
+    DATA_DIR = Path("/app/data")
+else:
+    DATA_DIR = ROOT_DIR / "data"
+
+DB_PATH = os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db"))
+INCOMING_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "incoming"
+INDEXED_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "indexed"
+INCOMING_DIR.mkdir(parents=True, exist_ok=True)
+INDEXED_DIR.mkdir(parents=True, exist_ok=True)
+
+OUT_CSV = INCOMING_DIR / "Contarmarket_Catalog.csv"
+INDEXED_CSV = INDEXED_DIR / "Contarmarket_Catalog.csv"
+IP_BLOCKLIST_FILE = DATA_DIR / "ip_blocklist.json"
+WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
+INGEST_LOCK = Path("/tmp/ingest_contarmarket.lock")
+
+KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "").strip()
+WEBHOOK_URL = os.getenv(
+    "SHEET_WEBHOOK_URL",
+    os.getenv(
+        "BUY_LIST_WEBHOOK_URL",
+        os.getenv(
+            "WEBHOOK_URL",
+            "https://script.google.com/macros/s/AKfycbwwRsM3DWfYtE0D_Tr6cmayvo-twV8gXMLo0MzT8bvqbqsIRFbWIJpoQRW7TzDcxR9Y/exec",
+        ),
+    ),
+).strip()
+
+
+def norm_brand(text: Any) -> str:
+    s = unicodedata.normalize("NFKD", str(text or ""))
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+    s = s.upper().replace("'", "").replace("’", "").replace(".", "")
+    s = re.sub(r"[^A-Z0-9&+\s-]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def load_blocked_brands() -> Set[str]:
+    blocked: Set[str] = set()
+    for p in (IP_BLOCKLIST_FILE, ROOT_DIR / "data" / "ip_blocklist.json"):
+        if not p.exists():
+            continue
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                blocked |= {norm_brand(b) for b in raw if isinstance(b, str) and b}
+            elif isinstance(raw, dict):
+                blocked |= {norm_brand(b) for b in raw.get("permanent_blocks", []) if b}
+                for entry in raw.get("brands", []):
+                    if isinstance(entry, str) and entry:
+                        blocked.add(norm_brand(entry))
+                    elif isinstance(entry, dict) and entry.get("status") == "PERMANENT_BLOCK":
+                        blocked.add(norm_brand(entry.get("brand", "")))
+        except Exception:
+            pass
+    return blocked
+
+
+def is_blocked(brand: str, blocked: Set[str]) -> bool:
+    b = norm_brand(brand)
+    if not b or b in ("CONTARMARKET", "UNKNOWN", "GENERIC", "NA"):
+        return False
+    if b in blocked:
+        return True
+    for blk in blocked:
+        if len(blk) >= 5 and (b == blk or b.startswith(blk + " ") or (" " + blk) in b):
+            return True
+    return False
 
 
 def normalize_upc(val: Any) -> str:
     digits = re.sub(r"\D", "", str(val or ""))
     if len(digits) == 11:
         digits = "0" + digits
-    return digits if len(digits) in (12, 13, 14) else ""
+    return digits if len(digits) in (12, 13, 14) and len(set(digits)) > 1 else ""
 
 
 def parse_float(val: Any) -> float:
@@ -70,53 +166,101 @@ def pick_column(df: pd.DataFrame, candidates: List[str]) -> Optional[str]:
     return None
 
 
-def fetch_keepa_by_upcs(upcs: List[str]) -> Dict[str, Dict[str, Any]]:
+def keepa_get_with_retry(url: str, params: Dict[str, Any], max_retries: int = 20) -> Dict[str, Any]:
+    for attempt in range(1, max_retries + 1):
+        try:
+            resp = requests.get(url, params=params, timeout=40)
+        except Exception as exc:
+            logger.warning(f"Keepa network error ({exc}); retrying in 8s...")
+            time.sleep(8)
+            continue
+
+        if resp.status_code == 429:
+            wait_sec = 65
+            try:
+                refill_ms = int(resp.json().get("refillIn") or 0)
+                if refill_ms > 0:
+                    wait_sec = max(20, int(refill_ms / 1000) + 6)
+            except Exception:
+                pass
+            logger.info(f"[KEEPA-429] Token bucket empty ({attempt}/{max_retries}). Waiting {wait_sec}s...")
+            time.sleep(wait_sec)
+            continue
+
+        resp.raise_for_status()
+        data = resp.json()
+        tokens_left = data.get("tokensLeft")
+        if isinstance(tokens_left, (int, float)) and tokens_left <= 35:
+            refill_ms = int(data.get("refillIn") or 45000)
+            wait_sec = max(30, min(90, int(refill_ms / 1000) + 8))
+            logger.info(f"[KEEPA-THROTTLE] tokensLeft={tokens_left}; pausing {wait_sec}s for refill...")
+            time.sleep(wait_sec)
+        return data
+
+    raise RuntimeError("Keepa API rate limit persisted after max retries.")
+
+
+def fetch_keepa_by_upcs(upcs: List[str], blocked: Set[str]) -> Dict[str, Dict[str, Any]]:
     if not KEEPA_API_KEY or not upcs:
         return {}
     out: Dict[str, Dict[str, Any]] = {}
-    for i in range(0, len(upcs), 50):
-        batch = upcs[i : i + 50]
+    unique_upcs = list(dict.fromkeys(upcs))
+
+    for i in range(0, len(unique_upcs), 50):
+        batch = unique_upcs[i : i + 50]
         params = {
             "key": KEEPA_API_KEY,
             "domain": 1,
             "code": ",".join(batch),
             "stats": 90,
-            "buybox": 1,
+            "history": 0,
         }
         try:
-            resp = requests.get("https://api.keepa.com/product", params=params, timeout=30)
-            resp.raise_for_status()
-            payload = resp.json()
+            payload = keepa_get_with_retry("https://api.keepa.com/product", params=params)
             for prod in payload.get("products") or []:
                 asin = str(prod.get("asin") or "").strip().upper()
                 if not asin:
                     continue
+                brand = str(prod.get("brand") or "").strip()
+                if brand and is_blocked(brand, blocked):
+                    continue
+
+                pkg_weight_g = prod.get("packageWeight") or prod.get("itemWeight") or 0
+                if pkg_weight_g and (pkg_weight_g / 453.592) > 10.0:
+                    continue
+
                 stats = prod.get("stats") or {}
                 current = stats.get("current") or []
                 avg90 = stats.get("avg90") or []
-                bb_cents = (
-                    current[18]
-                    if len(current) > 18 and current[18] and current[18] > 0
-                    else (current[1] if len(current) > 1 and current[1] and current[1] > 0 else 0)
+                bb_cents = next(
+                    (current[idx] for idx in (18, 10, 1, 0) if len(current) > idx and current[idx] and current[idx] > 0),
+                    0,
                 )
-                avg90_cents = avg90[18] if len(avg90) > 18 and avg90[18] and avg90[18] > 0 else bb_cents
+                avg90_cents = next(
+                    (avg90[idx] for idx in (18, 10, 1, 0) if len(avg90) > idx and avg90[idx] and avg90[idx] > 0),
+                    bb_cents,
+                )
                 bsr = current[3] if len(current) > 3 and current[3] and current[3] > 0 else 0
                 fba_sellers = max(0, int(stats.get("offerCountFBA") or 0))
                 fbm_sellers = max(0, int(stats.get("offerCountFBM") or 0))
+                total_sellers = max(
+                    fba_sellers + fbm_sellers,
+                    int(current[11] if len(current) > 11 and current[11] and current[11] > 0 else 0),
+                )
                 monthly_sold = prod.get("monthlySold") or 0
                 drops_90 = stats.get("salesRankDrops90") or 0
                 fba_fees = (prod.get("fbaFees") or {}).get("pickAndPackFee") or 0
                 record = {
                     "asin": asin,
                     "title": prod.get("title") or "",
-                    "brand": prod.get("brand") or "",
+                    "brand": brand,
                     "category": (prod.get("categoryTree") or [{}])[0].get("name", ""),
                     "buy_box_price": round(bb_cents / 100.0, 2),
                     "avg90_bb": round(avg90_cents / 100.0, 2),
                     "sales_rank": int(bsr),
                     "competitive_fba": fba_sellers,
                     "fbm_sellers": fbm_sellers,
-                    "total_sellers": fba_sellers + fbm_sellers,
+                    "total_sellers": total_sellers,
                     "monthly_velocity": int(monthly_sold),
                     "drops_90": int(drops_90),
                     "fba_fee": round(fba_fees / 100.0, 2) if fba_fees > 0 else 0.0,
@@ -127,9 +271,156 @@ def fetch_keepa_by_upcs(upcs: List[str]) -> Dict[str, Dict[str, Any]]:
                         if nc:
                             out[nc] = record
         except Exception as exc:
-            print(f"[WARN] Keepa batch failed: {exc}")
-        time.sleep(0.5)
+            logger.warning(f"Keepa batch failed: {exc}")
+        time.sleep(1.0)
     return out
+
+
+def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
+    if not records or not os.path.exists(DB_PATH):
+        return 0
+    conn = sqlite3.connect(DB_PATH, timeout=60.0)
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 60000")
+    cur = conn.cursor()
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS catalog_ingest_queue (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            vendor TEXT NOT NULL,
+            gtin14 TEXT NOT NULL,
+            raw_upc TEXT,
+            mpn TEXT,
+            title TEXT,
+            wholesale_cost REAL DEFAULT 0,
+            pack_qty INTEGER DEFAULT 1,
+            direct_url TEXT,
+            asin TEXT DEFAULT '',
+            spapi_checked INTEGER DEFAULT 0,
+            keepa_checked INTEGER DEFAULT 0,
+            created_at TEXT,
+            updated_at TEXT,
+            UNIQUE(vendor, gtin14)
+        )
+    """)
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    inserted = 0
+    for r in records:
+        raw_upc = normalize_upc(r.get("upc"))
+        mpn = str(r.get("sku") or "").strip().upper()
+        gtin14 = raw_upc.zfill(14) if raw_upc else (f"MPN:{mpn}" if mpn else "")
+        if not gtin14:
+            continue
+
+        cur.execute("""
+            INSERT OR IGNORE INTO catalog_ingest_queue
+            (vendor, gtin14, raw_upc, mpn, title, wholesale_cost, pack_qty, direct_url, asin, spapi_checked, keepa_checked, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 0, 0, ?, ?)
+        """, (
+            "CONTARMARKET",
+            gtin14,
+            raw_upc,
+            mpn,
+            str(r.get("title") or "").strip()[:180],
+            round(float(r["single_unit_cost"]), 4),
+            max(1, int(r.get("pack_qty") or 1)),
+            str(r.get("direct_url") or "").strip(),
+            now_iso,
+            now_iso,
+        ))
+        inserted += cur.rowcount
+
+    conn.commit()
+    conn.close()
+    return inserted
+
+
+def save_verified_deals_to_sqlite(leads: List[Dict[str, Any]]) -> int:
+    if not leads or not os.path.exists(DB_PATH):
+        return 0
+    conn = sqlite3.connect(DB_PATH, timeout=60.0)
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 60000")
+    cur = conn.cursor()
+    cols = {r[1] for r in cur.execute("PRAGMA table_info(verified_deals)").fetchall()}
+    if not cols:
+        conn.close()
+        return 0
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    saved = 0
+    for item in leads:
+        row_map = {
+            "asin": item["asin"],
+            "title": item["title"][:180],
+            "brand": norm_brand(item["brand"]),
+            "vendor": "CONTARMARKET",
+            "confidence_tier": "[VERIFIED WHOLESALE]",
+            "mpn": item.get("mpn", ""),
+            "upc": item.get("upc", ""),
+            "wholesale_cost": item["wholesale_cost"],
+            "buy_box_price": item["buy_box_price"],
+            "net_profit": item["net_profit"],
+            "roi_pct": item["roi_pct"],
+            "roi_percent": item["roi_pct"],
+            "monthly_velocity": item["monthly_velocity"],
+            "monthly_profit_pool": item["monthly_profit_pool"],
+            "sales_rank": item["sales_rank"],
+            "notes": item["notes"],
+            "direct_url": item["direct_url"],
+            "status": "ACTIVE",
+            "created_at": now_iso,
+            "updated_at": now_iso,
+        }
+        use_cols = [c for c in cols if c in row_map]
+        cur.execute(
+            f"INSERT OR REPLACE INTO verified_deals ({','.join(use_cols)}) VALUES ({','.join('?' for _ in use_cols)})",
+            [row_map[c] for c in use_cols],
+        )
+        saved += 1
+
+    conn.commit()
+    conn.close()
+    return saved
+
+
+def push_to_sheets_safe(leads: List[Dict[str, Any]]) -> None:
+    if not leads or not WEBHOOK_URL:
+        return
+    sheet_lock = open(WEBHOOK_LOCK, "w")
+    try:
+        fcntl.flock(sheet_lock, fcntl.LOCK_EX)
+        for i in range(0, len(leads), 40):
+            chunk = leads[i : i + 40]
+            is_last = (i + 40) >= len(leads)
+            for attempt in range(1, 6):
+                try:
+                    resp = requests.post(
+                        WEBHOOK_URL,
+                        json={
+                            "action": "APPEND_LEADS",
+                            "preserve_formulas": True,
+                            "preserve_tab_order": True,
+                            "sort_ungated_roi": is_last,
+                            "leads": chunk,
+                            "skip_sync": not is_last,
+                        },
+                        timeout=180,
+                    )
+                    if resp.status_code == 200 and resp.text.strip().startswith("{"):
+                        logger.info(f"[POST] Batch {i // 40 + 1}: {resp.text[:160]}")
+                        break
+                except Exception:
+                    pass
+                time.sleep(6 * attempt)
+            time.sleep(2.0)
+    finally:
+        try:
+            fcntl.flock(sheet_lock, fcntl.LOCK_UN)
+            sheet_lock.close()
+        except Exception:
+            pass
 
 
 def load_catalog(filepath: str) -> pd.DataFrame:
@@ -155,8 +446,8 @@ def resolve_catalog_files(explicit_path: Optional[str]) -> List[str]:
     )
 
 
-def process_catalog_file(filepath: str, args: argparse.Namespace) -> None:
-    print(f"[INFO] Processing Contarmarket catalog: {filepath}")
+def process_catalog_file(filepath: str, blocked: Set[str], args: argparse.Namespace) -> None:
+    logger.info(f"Processing Contarmarket catalog: {filepath}")
     df = load_catalog(filepath)
     upc_col = pick_column(df, ["upc", "barcode", "ean", "gtin"])
     sku_col = pick_column(df, ["sku", "item_code", "code", "model"])
@@ -167,7 +458,7 @@ def process_catalog_file(filepath: str, args: argparse.Namespace) -> None:
     stock_col = pick_column(df, ["stock", "available", "qty_available", "inventory", "status"])
 
     if not upc_col or not reg_price_col:
-        print(f"[WARN] Skipping {filepath}: missing UPC or Price column. Found: {list(df.columns)}")
+        logger.warning(f"Skipping {filepath}: missing UPC or Price column. Found: {list(df.columns)}")
         return
 
     catalog_rows: List[Dict[str, Any]] = []
@@ -182,6 +473,8 @@ def process_catalog_file(filepath: str, args: argparse.Namespace) -> None:
 
         title = str(row.get(title_col) or "").strip() if title_col else ""
         brand = str(row.get(brand_col) or "").strip() if brand_col else ""
+        if brand and is_blocked(brand, blocked):
+            continue
         sku = str(row.get(sku_col) or "").strip() if sku_col else ""
         pack_qty = parse_pack_qty(row, title)
 
@@ -193,25 +486,51 @@ def process_catalog_file(filepath: str, args: argparse.Namespace) -> None:
 
         net_pack_cost = base_pack_price * (1.0 - args.contarpay_credit)
         single_unit_cost = (net_pack_cost / pack_qty) + args.inbound_per_unit
+        lookup = sku or upc
+        direct_url = f"https://contarmarket.com/search?q={urllib.parse.quote_plus(lookup)}"
 
         catalog_rows.append({
+            "vendor": "CONTARMARKET",
             "upc": upc,
+            "gtin14": upc.zfill(14),
             "sku": sku,
+            "mpn": sku or upc,
             "title": title,
-            "brand": brand,
+            "brand": norm_brand(brand) if brand else "CONTARMARKET",
             "pack_qty": pack_qty,
             "base_pack_price": base_pack_price,
             "single_unit_cost": round(single_unit_cost, 4),
+            "unit_cost": round(single_unit_cost, 4),
+            "wholesale_cost": round(single_unit_cost, 4),
+            "direct_url": direct_url,
         })
 
-    print(f"[INFO] Loaded {len(catalog_rows)} valid Contarmarket UPC rows. Querying Keepa...")
-    keepa_map = fetch_keepa_by_upcs([r["upc"] for r in catalog_rows])
-    print(f"[INFO] Matched {len(keepa_map)} UPCs to Amazon ASINs.")
+    if not catalog_rows:
+        logger.warning(f"No valid IP-clean UPC rows found in {filepath}.")
+        return
+
+    norm_df = pd.DataFrame(catalog_rows).drop_duplicates(subset=["upc"], keep="last")
+    if not args.dry_run:
+        norm_df.to_csv(OUT_CSV, index=False)
+        shutil.copy2(OUT_CSV, INDEXED_CSV)
+        enq = enqueue_to_sqlite(catalog_rows)
+        logger.info(f"Exported {len(norm_df):,} Contarmarket SKUs -> {INDEXED_CSV} (enqueued {enq:,} into SQLite queue).")
+
+        norm_script = ROOT_DIR / "tools" / "catalog_normalizer.py"
+        if norm_script.exists():
+            subprocess.run(
+                [sys.executable, str(norm_script), str(OUT_CSV), str(INDEXED_DIR), "CONTARMARKET"],
+                check=False,
+            )
+
+    logger.info(f"Loaded {len(catalog_rows)} valid Contarmarket UPC rows. Querying Keepa...")
+    keepa_map = fetch_keepa_by_upcs([r["upc"] for r in catalog_rows], blocked=blocked)
+    logger.info(f"Matched {len(keepa_map)} UPCs to Amazon ASINs.")
 
     qualified_leads: List[Dict[str, Any]] = []
     for item in catalog_rows:
         kp = keepa_map.get(item["upc"])
-        if not kp or kp["buy_box_price"] < 12.0:
+        if not kp or kp["buy_box_price"] < 12.0 or kp["total_sellers"] < 2:
             continue
 
         amz_title = kp["title"] or item["title"]
@@ -223,20 +542,21 @@ def process_catalog_file(filepath: str, args: argparse.Namespace) -> None:
         if landed_bundle_cogs >= bb:
             continue
 
-        ref_fee = bb * 0.15
-        fba_fee = kp["fba_fee"] if kp["fba_fee"] > 0 else max(3.50, bb * 0.18)
+        ref_fee = round(bb * 0.15, 2)
+        base_fba = kp["fba_fee"] if kp["fba_fee"] > 0 else round(min(6.75, max(3.68, bb * 0.15)), 2)
+        fba_fee = round(base_fba + (base_fba * 0.035) + (0.38 if bb < 15.0 else 0.0), 2)
         net_profit = round(bb - ref_fee - fba_fee - landed_bundle_cogs, 2)
-        if net_profit <= 0:
+        if net_profit < 2.25:
             continue
 
-        roi_pct = (net_profit / landed_bundle_cogs) * 100.0
-        if roi_pct < 15.0 or roi_pct > 350.0:
+        roi_pct = round((net_profit / landed_bundle_cogs) * 100.0, 1)
+        if roi_pct < 18.0 or roi_pct > 350.0:
             continue
 
         vel = kp["monthly_velocity"] if kp["monthly_velocity"] > 0 else max(1, round((kp["drops_90"] / 3.0) * 1.15))
         our_share = round(vel / (kp["competitive_fba"] + 1), 1)
         our_monthly_profit = round(our_share * net_profit, 2)
-        if our_share < 10.0 or our_monthly_profit < 500.0:
+        if our_share < 6.0 or our_monthly_profit < 180.0:
             continue
 
         qualified_leads.append({
@@ -255,31 +575,30 @@ def process_catalog_file(filepath: str, args: argparse.Namespace) -> None:
             "avg90_bb": kp["avg90_bb"],
             "wholesale_cost": landed_bundle_cogs,
             "vendor_unit_cost": round(item["single_unit_cost"], 2),
-            "vendor": "Contarmarket",
+            "net_profit": net_profit,
+            "roi_pct": roi_pct,
+            "monthly_profit_pool": round(vel * net_profit, 2),
+            "vendor": "CONTARMARKET",
+            "mpn": item["mpn"],
+            "upc": item["upc"],
+            "direct_url": item["direct_url"],
             "notes": (
                 f"CONTARMARKET SKU {item['sku']} (UPC {item['upc']}) | "
                 f"${item['single_unit_cost']:.2f}/unit x {amz_pack}-pk = ${landed_bundle_cogs:.2f} COGS | "
-                f"{roi_pct:.1f}% ROI | ${our_monthly_profit:,.0f}/mo Our Share (Commercial Invoice — Verify Gating)"
+                f"{roi_pct:.1f}% ROI | ${our_monthly_profit:,.0f}/mo Our Share | {item['direct_url']}"
             ),
         })
 
-    print(f"[INFO] {len(qualified_leads)} leads passed the $500/mo Our-Share gate.")
+    logger.info(f"{len(qualified_leads)} leads passed the 18% ROI & $180/mo Our-Share gate.")
     if args.dry_run or not qualified_leads:
         return
 
-    for i in range(0, len(qualified_leads), 100):
-        chunk = qualified_leads[i : i + 100]
-        is_last = (i + 100) >= len(qualified_leads)
-        resp = requests.post(
-            WEBHOOK_URL,
-            json={"action": "APPEND_LEADS", "leads": chunk, "skip_sync": not is_last},
-            timeout=60,
-        )
-        print(f"[POST] Batch {i // 100 + 1}: {resp.text[:200]}")
+    save_verified_deals_to_sqlite(qualified_leads)
+    push_to_sheets_safe(qualified_leads)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Ingest Contarmarket CSV/XLSX catalog into pipeline")
+    parser = argparse.ArgumentParser(description="Ingest Contarmarket CSV/XLSX catalog into pipeline v3.0")
     parser.add_argument("filepath", nargs="?", default=None, help="Optional path to Contarmarket CSV or XLSX file")
     parser.add_argument(
         "--no-contarplus",
@@ -293,13 +612,29 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true", help="Do not post to Google Sheets webhook")
     args = parser.parse_args()
 
-    files = resolve_catalog_files(args.filepath)
-    if not files:
-        print(f"[INFO] No Contarmarket catalog files found in {INCOMING_DIR}; skipping until catalog is uploaded.")
+    lock_fp = open(INGEST_LOCK, "w")
+    try:
+        fcntl.flock(lock_fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        logger.info("Another ContarmarketIngestor instance is already active; skipping.")
+        lock_fp.close()
         return
 
-    for fpath in files:
-        process_catalog_file(fpath, args)
+    try:
+        blocked = load_blocked_brands()
+        files = resolve_catalog_files(args.filepath)
+        if not files:
+            logger.info(f"No Contarmarket catalog files found in {INCOMING_DIR}; skipping until catalog is uploaded.")
+            return
+
+        for fpath in files:
+            process_catalog_file(fpath, blocked, args)
+    finally:
+        try:
+            fcntl.flock(lock_fp, fcntl.LOCK_UN)
+            lock_fp.close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
