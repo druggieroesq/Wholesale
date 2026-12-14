@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """
-tools/zoro_target_scout.py
---------------------------
-Authenticated Zoro.com MRO Web Portal Scanner & Wholesale Matcher (v2.1):
-1. Logs into Zoro.com using ZORO_USER / ZORO_PASS (with automatic fallback to
-   ZORO_EMAIL / ZORO_PASSWORD) and validates ZORO_PROXY before attaching (ignoring
-   placeholder 'host:port' values so direct requests succeed cleanly).
-2. Filters out all 226+ IP/conglomerate blacklisted brands (data/ip_blocklist.json) and hazmat items.
-3. Enforces 45-lb parcel limits and <= 48 piece-count multipack math.
-4. Queries AmazonGatekeeper.evaluate_asin_approval(asin) and promotes BOTH:
-   - UNRESTRICTED / AUTO_UNGATED hits -> status='READY_TO_BUY' ([ZORO VERIFIED UNGATED])
-   - Profitable INVOICE_REQUIRED hits -> status='ACTIVE' ([ZORO VERIFIED - VERIFY GATING / LOA])
-   into SQLite `verified_deals` with full profit-pool & direct URL metadata.
+tools/zoro_target_scout.py (v3.0 — Strict SKU/MPN Match + Full 2026 Blocklist + DB Queue + Safe 40-Row Sync)
+-------------------------------------------------------------------------------------------------------------
+Authenticated Zoro.com MRO Web Portal Scanner & Wholesale Matcher:
+1. Logs into Zoro.com using ZORO_USER / ZORO_PASS (or ZORO_EMAIL / ZORO_PASSWORD) with validated ZORO_PROXY
+   support and automatic headless Playwright browser fallback if bot protection blocks HTTP search.
+2. Enforces the full NFD-normalized 2026.12.13 IP/conglomerate blocklist (`permanent_blocks` + structured
+   entries) and hazmat/oversize guards (45-lb parcel ceiling, <=48 pack-qty normalization).
+3. Validates that the matched Zoro product's MPN/UPC/brand actually corresponds to the queried candidate
+   (eliminating false-positive `$50.00` free-shipping banner or unrelated search-result price scrapes).
+4. Exports verified Zoro catalog hits to `incoming/Zoro_Catalog.csv` & `indexed/Zoro_Catalog.csv`,
+   registers them in `catalog_ingest_queue`, evaluates `AmazonGatekeeper.evaluate_asin_approval(asin)`,
+   promotes qualified deals into SQLite `verified_deals`, and optionally pushes to Google Sheets in safe
+   40-row batches (`sort_ungated_roi: is_last`).
 """
 
 import os
@@ -20,15 +21,19 @@ import sys
 import time
 import json
 import fcntl
+import shutil
 import logging
 import sqlite3
 import argparse
+import unicodedata
 from pathlib import Path
 from datetime import datetime, timezone
 from urllib.parse import urlparse
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
 
+import pandas as pd
 import requests
+from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -47,20 +52,64 @@ logging.basicConfig(
 )
 logger = logging.getLogger("ZoroScout")
 
-DB_PATH = os.getenv("DB_PATH", "/app/data/hunter_engine.db")
-if not os.path.exists(DB_PATH) and (ROOT_DIR / "data" / "hunter_engine.db").exists():
-    DB_PATH = str(ROOT_DIR / "data" / "hunter_engine.db")
+_env_data_dir = os.getenv("DATA_DIR", "").strip()
+if _env_data_dir and Path(_env_data_dir).exists():
+    DATA_DIR = Path(_env_data_dir)
+elif Path("/app/data").exists():
+    DATA_DIR = Path("/app/data")
+else:
+    DATA_DIR = ROOT_DIR / "data"
 
-BLOCKLIST_PATH = Path(os.getenv("IP_BLOCKLIST_PATH", "/app/data/ip_blocklist.json"))
+DB_PATH = os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db"))
+INCOMING_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "incoming"
+INDEXED_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "indexed"
+INCOMING_DIR.mkdir(parents=True, exist_ok=True)
+INDEXED_DIR.mkdir(parents=True, exist_ok=True)
+
+OUT_CSV = INCOMING_DIR / "Zoro_Catalog.csv"
+INDEXED_CSV = INDEXED_DIR / "Zoro_Catalog.csv"
+
+BLOCKLIST_PATH = Path(os.getenv("IP_BLOCKLIST_PATH", str(DATA_DIR / "ip_blocklist.json")))
 if not BLOCKLIST_PATH.exists():
     BLOCKLIST_PATH = ROOT_DIR / "data" / "ip_blocklist.json"
 
 LOCK_FILE = Path("/tmp/zoro_target_scout.lock")
+WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
+
+WEBHOOK_URL = os.getenv(
+    "SHEET_WEBHOOK_URL",
+    os.getenv(
+        "BUY_LIST_WEBHOOK_URL",
+        os.getenv(
+            "WEBHOOK_URL",
+            "https://script.google.com/macros/s/AKfycbwwRsM3DWfYtE0D_Tr6cmayvo-twV8gXMLo0MzT8bvqbqsIRFbWIJpoQRW7TzDcxR9Y/exec",
+        ),
+    ),
+).strip()
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+
+def norm_brand(b: Any) -> str:
+    s = unicodedata.normalize("NFKD", str(b or ""))
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+    s = s.upper().replace("'", "").replace("’", "").replace(".", "")
+    s = re.sub(r"[^A-Z0-9&+\s-]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def clean_alnum(val: Any) -> str:
+    return re.sub(r"[^A-Z0-9]", "", str(val or "").upper())
+
+
+def normalize_upc(val: Any) -> str:
+    digits = re.sub(r"\D", "", str(val or ""))
+    if len(digits) == 11:
+        digits = "0" + digits
+    return digits if len(digits) in (12, 13, 14) and len(set(digits)) > 1 else ""
 
 
 def sanitize_proxy_url(raw_proxy: str) -> str:
@@ -78,15 +127,35 @@ def sanitize_proxy_url(raw_proxy: str) -> str:
         return ""
 
 
-def load_blocked_brands() -> set:
-    if not BLOCKLIST_PATH.exists():
-        return set()
-    try:
-        raw = json.loads(BLOCKLIST_PATH.read_text(encoding="utf-8"))
-        items = raw if isinstance(raw, list) else raw.get("brands", [])
-        return {str(b).upper().strip() for b in items if b}
-    except Exception:
-        return set()
+def load_blocked_brands() -> Set[str]:
+    blocked: Set[str] = set()
+    for p in (BLOCKLIST_PATH, ROOT_DIR / "data" / "ip_blocklist.json"):
+        if not p.exists():
+            continue
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(raw, list):
+                blocked |= {norm_brand(b) for b in raw if isinstance(b, str) and b}
+            elif isinstance(raw, dict):
+                blocked |= {norm_brand(b) for b in raw.get("permanent_blocks", []) if b}
+                for entry in raw.get("brands", []):
+                    if isinstance(entry, str) and entry:
+                        blocked.add(norm_brand(entry))
+                    elif isinstance(entry, dict) and entry.get("status") == "PERMANENT_BLOCK":
+                        blocked.add(norm_brand(entry.get("brand", "")))
+        except Exception:
+            pass
+    return blocked
+
+
+def is_brand_blocked(brand: str, blocked: Set[str]) -> bool:
+    b = norm_brand(brand)
+    if not b or b in ("ZORO", "UNKNOWN", "GENERIC", "NA") or b in blocked:
+        return True
+    for blk in blocked:
+        if len(blk) >= 5 and (b == blk or b.startswith(blk + " ") or (" " + blk) in b):
+            return True
+    return False
 
 
 def detect_pack_qty(text: str) -> int:
@@ -107,6 +176,8 @@ def ensure_verified_deals_columns(conn: sqlite3.Connection) -> None:
     cur = conn.cursor()
     for col_name, col_type in (
         ("confidence_tier", "TEXT"),
+        ("mpn", "TEXT"),
+        ("upc", "TEXT"),
         ("sales_rank", "INTEGER"),
         ("monthly_velocity", "INTEGER"),
         ("monthly_profit_pool", "REAL"),
@@ -145,6 +216,36 @@ class ZoroWholesaleSession:
         })
         self.is_authenticated = False
 
+    def _playwright_login(self) -> bool:
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            return False
+
+        try:
+            with sync_playwright() as p:
+                browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
+                ctx = browser.new_context(user_agent=USER_AGENT)
+                page = ctx.new_page()
+                page.goto("https://www.zoro.com/login/", wait_until="domcontentloaded", timeout=35000)
+                page.wait_for_timeout(2000)
+                page.fill("input[type='email'], input[name*='user' i], input[name*='email' i]", self.username)
+                page.fill("input[type='password']", self.password)
+                page.click("button[type='submit']")
+                page.wait_for_timeout(4000)
+                cookies = ctx.cookies()
+                html_low = page.content().lower()
+                browser.close()
+                if "sign out" in html_low or "log out" in html_low or "account" in html_low:
+                    for c in cookies:
+                        self.session.cookies.set(c["name"], c["value"], domain=c.get("domain", ".zoro.com"))
+                    self.is_authenticated = True
+                    logger.info("Zoro contracted account session active via Playwright.")
+                    return True
+        except Exception as exc:
+            logger.debug(f"Playwright Zoro login fallback skipped: {exc}")
+        return False
+
     def login(self) -> bool:
         if not self.username or not self.password:
             logger.warning("ZORO_USER / ZORO_EMAIL not set in environment; scanning public catalog prices.")
@@ -173,63 +274,119 @@ class ZoroWholesaleSession:
                 logger.info("Zoro contracted account session active.")
                 return True
         except Exception as exc:
-            logger.warning(f"Zoro auth handshake notice: {exc}")
-        return False
+            logger.warning(f"Zoro HTTP auth handshake notice: {exc}")
 
-    def search_mro_item(self, query: str) -> Optional[Dict[str, Any]]:
+        return self._playwright_login()
+
+    def search_mro_item(
+        self,
+        query: str,
+        expected_upc: str = "",
+        expected_mpn: str = "",
+        expected_brand: str = "",
+    ) -> Optional[Dict[str, Any]]:
         encoded_q = requests.utils.quote(str(query).strip())
         url = f"https://www.zoro.com/search?q={encoded_q}"
         try:
-            resp = self.session.get(url, timeout=15)
+            resp = self.session.get(url, timeout=18)
+            if resp.status_code == 429:
+                time.sleep(8)
+                resp = self.session.get(url, timeout=18)
             if resp.status_code != 200:
                 return None
+
             html = resp.text
             upper_html = html.upper()
             if "OUT OF STOCK" in upper_html and "IN STOCK" not in upper_html:
                 return None
 
+            exp_upc_clean = normalize_upc(expected_upc)
+            exp_mpn_clean = clean_alnum(expected_mpn)
+            exp_brand_norm = norm_brand(expected_brand)
+
             for raw_json in re.findall(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', html, re.DOTALL | re.I):
                 try:
                     data = json.loads(raw_json.strip())
-                    items = data if isinstance(data, list) else [data]
+                    items = data if isinstance(data, list) else data.get("@graph", [data])
                     for obj in items:
-                        if isinstance(obj, dict) and obj.get("@type") == "Product":
-                            offers = obj.get("offers", {})
-                            if isinstance(offers, list) and offers:
-                                offers = offers[0]
-                            price = float(offers.get("price", 0.0) or 0.0) if isinstance(offers, dict) else 0.0
-                            avail = str(offers.get("availability", "") if isinstance(offers, dict) else "").upper()
-                            if "OUTOFSTOCK" in avail:
-                                continue
-                            sku = str(obj.get("sku", "") or obj.get("mpn", "")).strip()
-                            title = str(obj.get("name", "")).strip()
-                            item_url = str(obj.get("url", "") or url).strip()
-                            if price > 0:
-                                return {
-                                    "wholesale_cost": round(price, 2),
-                                    "sku": sku or "ZORO_DIRECT",
-                                    "title": title,
-                                    "pack_qty": detect_pack_qty(title),
-                                    "url": item_url,
-                                }
+                        if not isinstance(obj, dict) or "product" not in str(obj.get("@type", "")).lower():
+                            continue
+                        offers = obj.get("offers", {})
+                        if isinstance(offers, list) and offers:
+                            offers = offers[0]
+                        price = float(offers.get("price", 0.0) or 0.0) if isinstance(offers, dict) else 0.0
+                        avail = str(offers.get("availability", "") if isinstance(offers, dict) else "").upper()
+                        if price <= 0.25 or "OUTOFSTOCK" in avail:
+                            continue
+
+                        sku = str(obj.get("sku") or "").strip().upper()
+                        mpn = str(obj.get("mpn") or "").strip().upper()
+                        gtin = normalize_upc(obj.get("gtin12") or obj.get("gtin13") or obj.get("gtin14") or obj.get("gtin") or "")
+                        b_raw = obj.get("brand")
+                        b_name = b_raw.get("name", "") if isinstance(b_raw, dict) else str(b_raw or "")
+                        title = str(obj.get("name") or "").strip()
+                        item_url = str(obj.get("url") or url).strip()
+                        if item_url.startswith("/"):
+                            item_url = f"https://www.zoro.com{item_url}"
+
+                        # Verify the JSON-LD product actually matches our target UPC or MPN
+                        upc_match = bool(exp_upc_clean and gtin and exp_upc_clean == gtin)
+                        mpn_match = bool(
+                            exp_mpn_clean
+                            and len(exp_mpn_clean) >= 4
+                            and (
+                                exp_mpn_clean in clean_alnum(mpn)
+                                or clean_alnum(mpn) in exp_mpn_clean
+                                or exp_mpn_clean in clean_alnum(title)
+                            )
+                        )
+                        brand_ok = (not exp_brand_norm) or (not b_name) or (exp_brand_norm in norm_brand(b_name)) or (norm_brand(b_name) in exp_brand_norm)
+
+                        if (upc_match or mpn_match) and brand_ok:
+                            return {
+                                "wholesale_cost": round(price, 2),
+                                "sku": sku or mpn or "ZORO_DIRECT",
+                                "mpn": mpn or expected_mpn,
+                                "upc": gtin or exp_upc_clean,
+                                "title": title,
+                                "pack_qty": detect_pack_qty(title),
+                                "url": item_url,
+                            }
                 except Exception:
                     continue
 
-            price_match = (
-                re.search(r'data-contract-price="([\d\.]+)"', html)
-                or re.search(r'class="[^"]*your-price[^"]*"\s*>\s*\$([\d\.]+)', html)
-                or re.search(r'\$(\d+\.\d{2})', html)
-            )
-            sku_match = re.search(r'/i/(G\d+)/', html)
-            if price_match:
-                price = float(price_match.group(1))
-                sku_val = sku_match.group(1) if sku_match else "ZORO_DIRECT"
-                item_url = f"https://www.zoro.com/i/{sku_val}/" if sku_match else url
+            # Strict product-card fallback (never scrape generic page-wide $ amounts like "$50 free shipping")
+            soup = BeautifulSoup(html, "html.parser")
+            for card in soup.select("[data-za='search-product-card'], .product-card, [data-sku]"):
+                card_txt = card.get_text(" ", strip=True)
+                card_alnum = clean_alnum(card_txt)
+                if exp_mpn_clean and len(exp_mpn_clean) >= 4 and exp_mpn_clean not in card_alnum:
+                    if not (exp_upc_clean and exp_upc_clean in re.sub(r"\D", "", card_txt)):
+                        continue
+
+                price_el = card.select_one("[data-contract-price], .price, [data-za='product-price']")
+                price_txt = price_el.get("data-contract-price") if (price_el and price_el.get("data-contract-price")) else (price_el.get_text() if price_el else "")
+                m_p = re.search(r"(\d[\d,]*\.\d{2})", str(price_txt))
+                if not m_p:
+                    continue
+                price = float(m_p.group(1).replace(",", ""))
+                if price <= 0.25:
+                    continue
+
+                link_el = card.select_one("a[href*='/i/']")
+                href = link_el.get("href", "") if link_el else ""
+                m_sku = re.search(r"/i/(G\d+)/", href)
+                sku_val = m_sku.group(1) if m_sku else "ZORO_DIRECT"
+                item_url = f"https://www.zoro.com/i/{sku_val}/" if m_sku else url
+                title_val = link_el.get_text(" ", strip=True) if link_el else query
+
                 return {
                     "wholesale_cost": round(price, 2),
                     "sku": sku_val,
-                    "title": query,
-                    "pack_qty": 1,
+                    "mpn": expected_mpn,
+                    "upc": exp_upc_clean,
+                    "title": title_val,
+                    "pack_qty": detect_pack_qty(title_val),
                     "url": item_url,
                 }
         except Exception:
@@ -237,7 +394,106 @@ class ZoroWholesaleSession:
         return None
 
 
-def run_zoro_mro_scan(max_items: int = 0, min_roi_pct: float = 15.0) -> int:
+def flush_zoro_catalog_and_queue(records: List[Dict[str, Any]]) -> None:
+    if not records:
+        return
+    df = pd.DataFrame(records).drop_duplicates(subset=["mpn"], keep="last")
+    df.to_csv(OUT_CSV, index=False)
+    shutil.copy2(OUT_CSV, INDEXED_CSV)
+
+    if not os.path.exists(DB_PATH):
+        return
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=60.0)
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA busy_timeout = 60000")
+        cur = conn.cursor()
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS catalog_ingest_queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                vendor TEXT NOT NULL,
+                gtin14 TEXT NOT NULL,
+                raw_upc TEXT,
+                mpn TEXT,
+                title TEXT,
+                wholesale_cost REAL DEFAULT 0,
+                pack_qty INTEGER DEFAULT 1,
+                direct_url TEXT,
+                asin TEXT DEFAULT '',
+                spapi_checked INTEGER DEFAULT 0,
+                keepa_checked INTEGER DEFAULT 0,
+                created_at TEXT,
+                updated_at TEXT,
+                UNIQUE(vendor, gtin14)
+            )
+        """)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for r in records:
+            mpn = str(r.get("mpn") or "").strip().upper()
+            raw_upc = normalize_upc(r.get("upc"))
+            gtin14 = raw_upc.zfill(14) if raw_upc else (f"MPN:{mpn}" if mpn else "")
+            if not gtin14:
+                continue
+            cur.execute("""
+                INSERT OR IGNORE INTO catalog_ingest_queue
+                (vendor, gtin14, raw_upc, mpn, title, wholesale_cost, pack_qty, direct_url, asin, spapi_checked, keepa_checked, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 0, 0, ?, ?)
+            """, (
+                "ZORO",
+                gtin14,
+                raw_upc,
+                mpn,
+                str(r.get("title") or "").strip()[:180],
+                round(float(r["wholesale_cost"]), 4),
+                max(1, int(r.get("pack_qty") or 1)),
+                str(r.get("direct_url") or "").strip(),
+                now_iso,
+                now_iso,
+            ))
+        conn.commit()
+        conn.close()
+    except Exception as exc:
+        logger.warning(f"Zoro queue registration notice: {exc}")
+
+
+def push_leads_safe(leads: List[Dict[str, Any]]) -> None:
+    if not WEBHOOK_URL or not leads:
+        return
+    s_lock = open(WEBHOOK_LOCK, "w")
+    try:
+        fcntl.flock(s_lock, fcntl.LOCK_EX)
+        for i in range(0, len(leads), 40):
+            chunk = leads[i : i + 40]
+            is_last = (i + 40) >= len(leads)
+            for attempt in range(1, 6):
+                try:
+                    resp = requests.post(
+                        WEBHOOK_URL,
+                        json={
+                            "action": "APPEND_LEADS",
+                            "preserve_formulas": True,
+                            "preserve_tab_order": True,
+                            "sort_ungated_roi": is_last,
+                            "leads": chunk,
+                            "skip_sync": not is_last,
+                        },
+                        timeout=180,
+                    )
+                    if resp.status_code == 200 and resp.text.strip().startswith("{"):
+                        break
+                except Exception:
+                    pass
+                time.sleep(6 * attempt)
+            time.sleep(2.0)
+    finally:
+        try:
+            fcntl.flock(s_lock, fcntl.LOCK_UN)
+            s_lock.close()
+        except Exception:
+            pass
+
+
+def run_zoro_mro_scan(max_items: int = 0, min_roi_pct: float = 15.0, sync_sheet: bool = False) -> int:
     if not os.path.exists(DB_PATH):
         logger.warning(f"Database not found at {DB_PATH}")
         return 0
@@ -302,6 +558,8 @@ def run_zoro_mro_scan(max_items: int = 0, min_roi_pct: float = 15.0) -> int:
         disc = float(os.getenv("ZORO_DISCOUNT_PCT", "0.15") or 0.0)
         logistics = get_logistics_profile("ZORO")
         now_iso = datetime.now(timezone.utc).isoformat()
+        catalog_records: List[Dict[str, Any]] = []
+        sheet_leads: List[Dict[str, Any]] = []
 
         for row in rows:
             if max_items and max_items > 0 and scanned >= max_items:
@@ -309,7 +567,7 @@ def run_zoro_mro_scan(max_items: int = 0, min_roi_pct: float = 15.0) -> int:
 
             asin = str(row["asin"]).strip().upper()
             brand = str(row["brand"] or "").strip()
-            if not brand or brand.upper() in blocked_brands:
+            if not brand or is_brand_blocked(brand, blocked_brands):
                 continue
 
             title = str(row["title"] or "")
@@ -318,9 +576,9 @@ def run_zoro_mro_scan(max_items: int = 0, min_roi_pct: float = 15.0) -> int:
             if over_wt:
                 continue
 
-            upc = re.sub(r"\D", "", str(row["upc"] or ""))
+            upc = normalize_upc(row["upc"])
             mpn = str(row["mpn"] or "").strip()
-            query = upc if len(upc) in (12, 13, 14) else f"{brand} {mpn}".strip()
+            query = upc if upc else f"{brand} {mpn}".strip()
             if len(query) < 4:
                 continue
 
@@ -332,7 +590,7 @@ def run_zoro_mro_scan(max_items: int = 0, min_roi_pct: float = 15.0) -> int:
             if scanned % 25 == 0:
                 conn.commit()
 
-            res = zoro.search_mro_item(query)
+            res = zoro.search_mro_item(query, expected_upc=upc, expected_mpn=mpn, expected_brand=brand)
             scanned += 1
             if not res or res["wholesale_cost"] <= 0:
                 time.sleep(0.35)
@@ -340,8 +598,21 @@ def run_zoro_mro_scan(max_items: int = 0, min_roi_pct: float = 15.0) -> int:
 
             amz_pack = max(1, min(int(row["amazon_pack_qty"] or detect_pack_qty(title)), 48))
             zoro_pack = max(1, min(int(res.get("pack_qty", 1)), 48))
-            unit_ws_cost = (res["wholesale_cost"] * (1.0 - disc)) / zoro_pack
+            unit_ws_cost = round((res["wholesale_cost"] * (1.0 - disc)) / zoro_pack, 2)
             landed_bundle_cogs = round(unit_ws_cost * amz_pack, 2)
+
+            catalog_records.append({
+                "vendor": "ZORO",
+                "brand": norm_brand(brand),
+                "mpn": (mpn or res["sku"]).upper(),
+                "upc": upc,
+                "gtin14": upc.zfill(14) if upc else "",
+                "title": (res.get("title") or title)[:180],
+                "wholesale_cost": unit_ws_cost,
+                "unit_cost": unit_ws_cost,
+                "pack_qty": zoro_pack,
+                "direct_url": res.get("url", ""),
+            })
 
             if landed_bundle_cogs <= 0.10 or landed_bundle_cogs >= bb or (landed_bundle_cogs / bb) < 0.18:
                 time.sleep(0.35)
@@ -379,16 +650,18 @@ def run_zoro_mro_scan(max_items: int = 0, min_roi_pct: float = 15.0) -> int:
 
             cur.execute("""
                 INSERT INTO verified_deals (
-                    asin, title, brand, vendor, confidence_tier, sales_rank,
+                    asin, title, brand, vendor, confidence_tier, mpn, upc, sales_rank,
                     monthly_velocity, monthly_profit_pool, buy_box_price,
                     wholesale_cost, max_allowable_buy_cost, net_profit,
                     roi_pct, roi_percent, notes, direct_url, status, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(asin) DO UPDATE SET
                     title = excluded.title,
                     brand = excluded.brand,
                     vendor = excluded.vendor,
                     confidence_tier = excluded.confidence_tier,
+                    mpn = COALESCE(NULLIF(excluded.mpn, ''), verified_deals.mpn),
+                    upc = COALESCE(NULLIF(excluded.upc, ''), verified_deals.upc),
                     sales_rank = COALESCE(NULLIF(excluded.sales_rank, 0), verified_deals.sales_rank),
                     monthly_velocity = MAX(excluded.monthly_velocity, COALESCE(verified_deals.monthly_velocity, 0)),
                     monthly_profit_pool = excluded.monthly_profit_pool,
@@ -403,10 +676,29 @@ def run_zoro_mro_scan(max_items: int = 0, min_roi_pct: float = 15.0) -> int:
                     status = CASE WHEN verified_deals.status = 'REJECTED' THEN 'REJECTED' ELSE excluded.status END,
                     updated_at = excluded.updated_at
             """, (
-                asin, title[:180], brand, "ZORO", "[VERIFIED 95%+]", rank,
+                asin, title[:180], norm_brand(brand), "ZORO", "[VERIFIED 95%+]", mpn, upc, rank,
                 vel, monthly_pool, bb, landed_bundle_cogs, landed_bundle_cogs,
                 net_profit, roi_pct, roi_pct, notes, res.get("url", ""), deal_status, now_iso
             ))
+
+            sheet_leads.append({
+                "asin": asin,
+                "title": title[:180],
+                "brand": norm_brand(brand),
+                "vendor": "ZORO",
+                "mpn": mpn,
+                "upc": upc,
+                "pack_count": amz_pack,
+                "monthly_velocity": vel,
+                "sales_rank": rank,
+                "buy_box_price": bb,
+                "wholesale_cost": landed_bundle_cogs,
+                "net_profit": net_profit,
+                "roi_pct": roi_pct,
+                "monthly_profit_pool": monthly_pool,
+                "direct_url": res.get("url", ""),
+                "notes": notes,
+            })
 
             matched += 1
             if is_ungated:
@@ -423,6 +715,10 @@ def run_zoro_mro_scan(max_items: int = 0, min_roi_pct: float = 15.0) -> int:
         conn.commit()
         conn.close()
 
+        flush_zoro_catalog_and_queue(catalog_records)
+        if sync_sheet and sheet_leads:
+            push_leads_safe(sheet_leads)
+
         logger.info(
             f"Zoro MRO web scan complete: {matched} verified deals promoted "
             f"({ungated_hits} ungated READY_TO_BUY, {gated_hits} gated ACTIVE)."
@@ -437,8 +733,9 @@ def run_zoro_mro_scan(max_items: int = 0, min_roi_pct: float = 15.0) -> int:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Authenticated Zoro.com MRO Web Portal Scanner")
+    parser = argparse.ArgumentParser(description="Authenticated Zoro.com MRO Web Portal Scanner v3.0")
     parser.add_argument("--max-items", type=int, default=0, help="Max candidate items to scan on Zoro.com")
     parser.add_argument("--min-roi", type=float, default=15.0, help="Minimum Net ROI % threshold")
+    parser.add_argument("--sync-sheet", action="store_true", help="Push newly matched Zoro leads to Google Sheets in 40-row batches")
     args = parser.parse_args()
-    run_zoro_mro_scan(max_items=args.max_items, min_roi_pct=args.min_roi)
+    run_zoro_mro_scan(max_items=args.max_items, min_roi_pct=args.min_roi, sync_sheet=args.sync_sheet)
