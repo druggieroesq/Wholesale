@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """
-tools/scrape_jb_tools.py (v2.3)
+tools/scrape_jb_tools.py (v2.4)
 -------------------------------
-Hybrid JB Tools Sourcing Engine (Storefront/SearchSpring API + Keepa Reverse-Brand Finder)
+Full-Catalog Hybrid JB Tools Sourcing Engine (Storefront/SearchSpring API + Keepa Reverse-Brand Finder)
 - Bypasses jbtools.com Cloudflare XML sitemap blocks by querying:
-  1. JB Tools' public SearchSpring storefront JSON index (`api.searchspring.net`) to harvest
-     real Brand, MPN, UPC, Price, and In-Stock SKUs, inserting directly into SQLite
-     `catalog_ingest_queue` using exact `(vendor, gtin14, raw_upc, mpn, title, wholesale_cost,
-     pack_qty, direct_url)` columns, AND
-  2. Keepa Product Finder (`POST /query` + `GET /product`) across JB Tools' core non-IP-blocked
-     automotive/diagnostic/shop brands (`Lisle`, `Astro Pneumatic`, `GearWrench`, `OTC`, `Autel`,
-     `CTA Tools`, `Mityvac`, `Lang Tools`, `Sunex Tools`, `Grey Pneumatic`, `TEKTON`, `Mayhew`,
-     `VIM Tools`, `Titan Tools`, `Cal-Van Tools`, `Performance Tool`, `Schumacher`, `NOCO`, `Kastar`),
-     saving verified leads directly to SQLite `verified_deals` and Google Sheets under
-     `/tmp/sheet_webhook.lock`.
+  1. JB Tools' public SearchSpring storefront JSON index (`api.searchspring.net`) across all
+     pages (--max-items 0 = unlimited, up to 50,000 SKUs) to harvest real Brand, MPN, UPC, Price,
+     and In-Stock SKUs, writing to both incoming/ and indexed/, running catalog_normalizer.py,
+     and inserting directly into SQLite `catalog_ingest_queue`, AND
+  2. Keepa Product Finder (`POST /query` + `GET /product`) with proactive token-bucket pacing
+     across JB Tools' core non-IP-blocked automotive/diagnostic/shop brands (`Lisle`,
+     `Astro Pneumatic`, `GearWrench`, `OTC`, `Autel`, `CTA Tools`, `Mityvac`, `Lang Tools`,
+     `Sunex Tools`, `Grey Pneumatic`, `TEKTON`, `Mayhew`, `VIM Tools`, `Titan Tools`,
+     `Cal-Van Tools`, `Performance Tool`, `Schumacher`, `NOCO`, `Kastar`), saving verified leads
+     directly to SQLite `verified_deals` and Google Sheets under `/tmp/sheet_webhook.lock`.
 """
 
 import os
@@ -22,9 +22,12 @@ import sys
 import json
 import time
 import fcntl
+import shutil
 import sqlite3
 import logging
 import argparse
+import subprocess
+import unicodedata
 import urllib.parse
 from pathlib import Path
 from datetime import datetime, timezone
@@ -56,8 +59,12 @@ else:
 
 DB_PATH = os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db"))
 INCOMING_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "incoming"
+INDEXED_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "indexed"
 INCOMING_DIR.mkdir(parents=True, exist_ok=True)
+INDEXED_DIR.mkdir(parents=True, exist_ok=True)
+
 OUT_CSV = INCOMING_DIR / "Jb_Tools_Catalog.csv"
+INDEXED_CSV = INDEXED_DIR / "Jb_Tools_Catalog.csv"
 BLOCKLIST_PATH = DATA_DIR / "ip_blocklist.json"
 SEEN_ASINS_FILE = DATA_DIR / "jb_tools_keepa_seen_asins.json"
 SCRAPER_LOCK = Path("/tmp/scrape_jb_tools.lock")
@@ -106,22 +113,43 @@ JB_TOOLS_BRANDS = [
 SEARCHSPRING_SITE_IDS = ("y2a01u", "8f3w1b", "jbtools")
 
 
+def norm_brand(b: Any) -> str:
+    s = unicodedata.normalize("NFKD", str(b or ""))
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+    s = s.upper().replace("'", "").replace("’", "").replace(".", "")
+    s = re.sub(r"[^A-Z0-9&+\s-]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
 def load_blocked_brands() -> Set[str]:
-    if not BLOCKLIST_PATH.exists():
-        return set()
-    try:
-        raw = json.loads(BLOCKLIST_PATH.read_text(encoding="utf-8", errors="ignore"))
-        items = raw if isinstance(raw, list) else raw.get("brands", [])
-        return {str(b).upper().strip() for b in items if b}
-    except Exception:
-        return set()
+    blocked: Set[str] = set()
+    for p in (BLOCKLIST_PATH, ROOT_DIR / "data" / "ip_blocklist.json"):
+        if not p.exists():
+            continue
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(raw, list):
+                blocked |= {norm_brand(b) for b in raw if isinstance(b, str) and b}
+            elif isinstance(raw, dict):
+                blocked |= {norm_brand(b) for b in raw.get("permanent_blocks", []) if b}
+                for entry in raw.get("brands", []):
+                    if isinstance(entry, str) and entry:
+                        blocked.add(norm_brand(entry))
+                    elif isinstance(entry, dict) and entry.get("status") == "PERMANENT_BLOCK":
+                        blocked.add(norm_brand(entry.get("brand", "")))
+        except Exception:
+            pass
+    return blocked
 
 
 def is_blocked(brand: str, blocked: Set[str]) -> bool:
-    b = brand.upper().strip()
-    if not b or b in ("JB TOOLS", "UNKNOWN", "GENERIC", "N/A") or b in blocked:
+    b = norm_brand(brand)
+    if not b or b in ("JB TOOLS", "UNKNOWN", "GENERIC", "NA") or b in blocked:
         return True
-    return any(blk in b or b in blk for blk in blocked if len(blk) >= 4)
+    for blk in blocked:
+        if len(blk) >= 5 and (b == blk or b.startswith(blk + " ") or (" " + blk) in b):
+            return True
+    return False
 
 
 def normalize_upc(val: Any) -> str:
@@ -140,7 +168,7 @@ def extract_pack_count(text: str) -> int:
     return 1
 
 
-def fetch_jb_searchspring_catalog(blocked: Set[str], max_items: int = 3500) -> List[Dict[str, Any]]:
+def fetch_jb_searchspring_catalog(blocked: Set[str], max_items: int = 0) -> List[Dict[str, Any]]:
     records: List[Dict[str, Any]] = []
     seen_keys: Set[Tuple[str, str]] = set()
     headers = {
@@ -167,9 +195,9 @@ def fetch_jb_searchspring_catalog(blocked: Set[str], max_items: int = 3500) -> L
         logger.info("SearchSpring endpoint unavailable; using Keepa JB Tools brand discovery.")
         return []
 
-    max_pages = max(1, (max_items // 100) + 1)
+    max_pages = 500 if max_items <= 0 else max(1, (max_items // 100) + 1)
     for page in range(1, max_pages + 1):
-        if len(records) >= max_items:
+        if max_items > 0 and len(records) >= max_items:
             break
         try:
             r = requests.get(
@@ -185,6 +213,8 @@ def fetch_jb_searchspring_catalog(blocked: Set[str], max_items: int = 3500) -> L
                 break
 
             for it in results:
+                if max_items > 0 and len(records) >= max_items:
+                    break
                 brand = str(it.get("brand") or it.get("manufacturer") or "").strip()
                 if not brand or is_blocked(brand, blocked):
                     continue
@@ -204,21 +234,26 @@ def fetch_jb_searchspring_catalog(blocked: Set[str], max_items: int = 3500) -> L
                     else f"https://www.jbtools.com/{raw_url.lstrip('/')}" if raw_url
                     else f"https://www.jbtools.com/search?search_query={urllib.parse.quote_plus(mpn or upc)}"
                 )
-                key = (brand.upper(), upc or mpn.upper())
+                key = (norm_brand(brand), upc or mpn.upper())
                 if key in seen_keys:
                     continue
                 seen_keys.add(key)
                 records.append({
                     "vendor": "JB TOOLS",
-                    "brand": brand.upper(),
+                    "brand": norm_brand(brand),
                     "mpn": mpn,
                     "upc": upc,
+                    "gtin14": upc.zfill(14) if upc else "",
                     "title": title[:180],
                     "wholesale_cost": round(price, 2),
+                    "unit_cost": round(price, 2),
                     "uom": "EA",
                     "pack_qty": extract_pack_count(title),
                     "direct_url": direct_url,
                 })
+
+            if page % 25 == 0:
+                logger.info(f"  SearchSpring page {page} | Harvested {len(records):,} unique JB Tools SKUs so far...")
         except Exception:
             break
         time.sleep(0.35)
@@ -293,20 +328,25 @@ def keepa_request_with_retry(
     url: str,
     params: Dict[str, Any],
     json_body: Optional[Dict[str, Any]] = None,
-    max_retries: int = 12,
+    max_retries: int = 20,
 ) -> Dict[str, Any]:
     for attempt in range(1, max_retries + 1):
-        if method == "POST":
-            resp = requests.post(url, params=params, json=json_body, headers={"Content-Type": "application/json"}, timeout=45)
-        else:
-            resp = requests.get(url, params=params, timeout=35)
+        try:
+            if method == "POST":
+                resp = requests.post(url, params=params, json=json_body, headers={"Content-Type": "application/json"}, timeout=45)
+            else:
+                resp = requests.get(url, params=params, timeout=35)
+        except Exception as exc:
+            logger.warning(f"Keepa request error ({exc}); retrying in 6s...")
+            time.sleep(6)
+            continue
 
         if resp.status_code == 429:
             wait_sec = 65
             try:
                 refill_ms = int(resp.json().get("refillIn") or 0)
                 if refill_ms > 0:
-                    wait_sec = max(15, int(refill_ms / 1000) + 5)
+                    wait_sec = max(20, int(refill_ms / 1000) + 6)
             except Exception:
                 pass
             logger.info(f"[KEEPA-429] Token bucket empty ({attempt}/{max_retries}). Waiting {wait_sec}s...")
@@ -314,11 +354,19 @@ def keepa_request_with_retry(
             continue
 
         resp.raise_for_status()
-        return resp.json()
+        data = resp.json()
+        tokens_left = data.get("tokensLeft")
+        if isinstance(tokens_left, (int, float)) and tokens_left <= 35:
+            refill_ms = int(data.get("refillIn") or 45000)
+            wait_sec = max(30, min(90, int(refill_ms / 1000) + 8))
+            logger.info(f"[KEEPA-THROTTLE] tokensLeft={tokens_left}; pausing {wait_sec}s for refill...")
+            time.sleep(wait_sec)
+        return data
+
     raise RuntimeError("Keepa rate limit persisted.")
 
 
-def run_jb_keepa_finder(blocked: Set[str], per_page: int = 500, pages: int = 2) -> int:
+def run_jb_keepa_finder(blocked: Set[str], per_page: int = 500, pages: int = 3) -> int:
     if not KEEPA_API_KEY:
         logger.warning("KEEPA_API_KEY not set; skipping JB Tools Keepa Finder.")
         return 0
@@ -338,7 +386,7 @@ def run_jb_keepa_finder(blocked: Set[str], per_page: int = 500, pages: int = 2) 
             "brand": clean_brands[:50],
             "current_BUY_BOX_SHIPPING_gte": 1200,
             "offerCountFBA_lte": 8,
-            "current_COUNT_NEW_gte": 1,
+            "current_COUNT_NEW_gte": 2,
             "buyBoxIsAmazon": False,
             "salesRankDrops30_gte": 6,
             "sort": [["salesRankDrops30", "desc"]],
@@ -395,7 +443,13 @@ def run_jb_keepa_finder(blocked: Set[str], per_page: int = 500, pages: int = 2) 
 
             fba = max(0, int(stats.get("offerCountFBA") or 0))
             fbm = max(0, int(stats.get("offerCountFBM") or 0))
-            if not ((fba == 0 and fbm >= 1) or (1 <= fba <= 8)):
+            total_sellers = max(
+                fba + fbm,
+                int(current[11] if len(current) > 11 and current[11] and current[11] > 0 else 0),
+            )
+            if total_sellers < 2:
+                continue
+            if not ((fba == 0 and fbm >= 2) or (1 <= fba <= 8)):
                 continue
 
             drops_90 = int(stats.get("salesRankDrops90") or 0)
@@ -406,15 +460,19 @@ def run_jb_keepa_finder(blocked: Set[str], per_page: int = 500, pages: int = 2) 
 
             ref_fee = round(bb * 0.15, 2)
             fba_fee_cents = (prod.get("fbaFees") or {}).get("pickAndPackFee") or 0
-            fba_fee = round(fba_fee_cents / 100.0, 2) if fba_fee_cents > 0 else round(min(6.75, max(3.40, bb * 0.12)), 2)
+            base_fba = round(fba_fee_cents / 100.0, 2) if fba_fee_cents > 0 else round(min(6.75, max(3.68, bb * 0.15)), 2)
+            surcharge_35 = round(base_fba * 0.035, 2)
+            sub15_fee = 0.38 if bb < 15.0 else 0.0
+            fba_fee = round(base_fba + surcharge_35 + sub15_fee, 2)
+
             net_payout = round(bb - ref_fee - fba_fee, 2)
-            max_cogs = round(net_payout / 1.15, 2)
+            max_cogs = round(net_payout / 1.18, 2)
             if max_cogs <= 2.0:
                 continue
 
             min_profit = round(net_payout - max_cogs, 2)
             monthly_pool = round(vel * min_profit, 2)
-            if (our_share * min_profit) < 250.0:
+            if (our_share * min_profit) < 150.0:
                 continue
 
             mpn = str(prod.get("partNumber") or prod.get("model") or "").strip()
@@ -433,26 +491,26 @@ def run_jb_keepa_finder(blocked: Set[str], per_page: int = 500, pages: int = 2) 
             qualified.append({
                 "asin": asin,
                 "title": title,
-                "brand": brand.upper(),
+                "brand": norm_brand(brand),
                 "pack_count": extract_pack_count(title),
                 "monthly_velocity": vel,
                 "drops_90": drops_90,
                 "competitive_fba": fba,
-                "total_sellers": fba + fbm,
+                "total_sellers": total_sellers,
                 "sales_rank": int(current[3]) if len(current) > 3 and current[3] and current[3] > 0 else 0,
                 "buy_box_price": bb,
                 "avg90_bb": round(avg90_cents / 100.0, 2),
                 "wholesale_cost": max_cogs,
                 "net_profit": min_profit,
-                "roi_pct": 15.0,
+                "roi_pct": 18.0,
                 "monthly_profit_pool": monthly_pool,
                 "vendor": "JB TOOLS",
                 "mpn": mpn,
                 "upc": upc,
                 "direct_url": jb_url,
-                "notes": f"TARGET JB TOOLS BUY <= ${max_cogs:.2f} (15%+ ROI) | UPC: {upc or 'N/A'} | MPN: {mpn or 'N/A'} | {jb_url}",
+                "notes": f"TARGET JB TOOLS BUY <= ${max_cogs:.2f} (18%+ ROI) | UPC: {upc or 'N/A'} | MPN: {mpn or 'N/A'} | {jb_url}",
             })
-        time.sleep(1.5)
+        time.sleep(2.0)
 
     SEEN_ASINS_FILE.write_text(json.dumps(sorted(seen), indent=2), encoding="utf-8")
     if not qualified:
@@ -477,6 +535,7 @@ def run_jb_keepa_finder(blocked: Set[str], per_page: int = 500, pages: int = 2) 
                 "buy_box_price": item["buy_box_price"],
                 "net_profit": item["net_profit"],
                 "roi_pct": item["roi_pct"],
+                "roi_percent": item["roi_pct"],
                 "monthly_velocity": item["monthly_velocity"],
                 "monthly_profit_pool": item["monthly_profit_pool"],
                 "sales_rank": item["sales_rank"],
@@ -525,7 +584,7 @@ def run_jb_keepa_finder(blocked: Set[str], per_page: int = 500, pages: int = 2) 
     return len(qualified)
 
 
-def run_jb_tools_ingestion(max_items: int = 3500) -> int:
+def run_jb_tools_ingestion(max_items: int = 0) -> int:
     lock_fp = open(SCRAPER_LOCK, "w")
     try:
         fcntl.flock(lock_fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -535,17 +594,25 @@ def run_jb_tools_ingestion(max_items: int = 3500) -> int:
         return 0
 
     try:
-        logger.info("Starting hybrid JB Tools catalog & Keepa sourcing ingestion...")
+        logger.info("Starting full-catalog hybrid JB Tools & Keepa sourcing ingestion (v2.4)...")
         blocked = load_blocked_brands()
 
         ss_records = fetch_jb_searchspring_catalog(blocked, max_items=max_items)
         if ss_records:
             df = pd.DataFrame(ss_records).drop_duplicates(subset=["brand", "mpn"])
             df.to_csv(OUT_CSV, index=False)
+            shutil.copy2(OUT_CSV, INDEXED_CSV)
             enq = enqueue_to_sqlite(df.to_dict(orient="records"))
-            logger.info(f"Exported {len(df):,} JB Tools SKUs -> {OUT_CSV} (enqueued {enq:,} into queue).")
+            logger.info(f"Exported {len(df):,} JB Tools SKUs -> {OUT_CSV} & {INDEXED_CSV} (enqueued {enq:,} into queue).")
 
-        keepa_leads = run_jb_keepa_finder(blocked, per_page=500, pages=2)
+            norm_script = ROOT_DIR / "tools" / "catalog_normalizer.py"
+            if norm_script.exists():
+                subprocess.run(
+                    [sys.executable, str(norm_script), str(OUT_CSV), str(INDEXED_DIR), "JB"],
+                    check=False,
+                )
+
+        keepa_leads = run_jb_keepa_finder(blocked, per_page=500, pages=3)
         return len(ss_records) + keepa_leads
     finally:
         try:
@@ -556,8 +623,8 @@ def run_jb_tools_ingestion(max_items: int = 3500) -> int:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="JB Tools Hybrid Storefront + Keepa Sourcing Engine")
-    parser.add_argument("--max-items", "--max-urls", dest="max_items", type=int, default=3500, help="Max catalog items to fetch")
+    parser = argparse.ArgumentParser(description="JB Tools Full-Catalog Storefront + Keepa Sourcing Engine v2.4")
+    parser.add_argument("--max-items", "--max-urls", dest="max_items", type=int, default=0, help="Max catalog items to fetch (0 = all)")
     parser.add_argument("--workers", type=int, default=8, help="Compatibility flag")
     args = parser.parse_args()
     count = run_jb_tools_ingestion(max_items=args.max_items)
