@@ -1,18 +1,15 @@
+cat << 'EOF' > /app/tools/push_full_backlog_to_sheet.py
 #!/usr/bin/env python3
 """
-tools/push_full_backlog_to_sheet.py (v20.67 — Fast Single-Pass SQLite Scan + Full 10k Pipeline)
------------------------------------------------------------------------------------------------
+tools/push_full_backlog_to_sheet.py (v20.68 — Full 10k+ Unmapped & Distributor Sync + HTML Rate-Limit Retry)
+----------------------------------------------------------------------------------------------------------
 - Coordinates via `/tmp/sheet_webhook.lock` so `push_full_backlog_to_sheet.py` and
   `sp_api_restrictions_daemon.py` never collide on Google Apps Script's `ScriptLock`.
-- Eliminates slow SQLite expression `ORDER BY` sorts on `candidate_cache` by streaming rows
-  in a single sequential pass and sorting qualifying leads in memory (<1.5s DB read).
-- Includes all active wholesale distributors (`GRAINGER`, `CONTARMARKET`, `ZORO`,
-  `PRIME NATIONAL`, `EEDISTRIBUTION`, `FERGUSON`, `JB TOOLS`, `MSC DIRECT`,
-  `MIDLAND METAL`, `BCI`, `IMPERIAL DADE`, `FASTENAL`, `FRONTIER`, `AFFIRMA`,
-  `MARLO BEAUTY`, `PETEDGE`, `MOTION INDUSTRIES`, `ATLANTIC SPICE`) in the unified priority tier.
-- Expands candidate backlog capacity (`max_modeled=8500`) and allows high-ROI verified B2B
-  distributor deals (`roi_pct <= 1000.0`) so the full ~10,000-row pipeline syncs cleanly.
-- Supports `--wipe-first` to clear purged/stale rows and rebuild clean, uniform table borders.
+- Properly detects Google Apps Script HTML rate-limit/429 responses on HTTP 200 and backs off
+  instead of silently treating HTML pages as `{"status": "ok"}`.
+- Aligns Python modeled candidate thresholds (`our_share >= 0.5`, `our_monthly_profit >= 25.0`)
+  with `Code.gs` v20.68 so the full ~10,000-11,250 row candidate & distributor pipeline syncs.
+- Supports `--skip-first` to resume directly from unpushed tail records without wasting batch calls.
 """
 
 import os
@@ -100,7 +97,7 @@ def is_verified_vendor(vendor: str) -> bool:
     return True
 
 
-def post_with_retry(payload: dict, timeout: int = 180, retries: int = 4) -> dict:
+def post_with_retry(payload: dict, timeout: int = 180, retries: int = 5) -> dict:
     for attempt in range(1, retries + 1):
         try:
             r = requests.post(WEBHOOK_URL, json=payload, timeout=timeout)
@@ -108,23 +105,31 @@ def post_with_retry(payload: dict, timeout: int = 180, retries: int = 4) -> dict
                 try:
                     res = r.json()
                 except Exception:
-                    return {"status": "ok", "http": 200}
-                if res.get("status") == "locked":
-                    print(f"    [Attempt {attempt}/{retries}] Apps Script locked; retrying...")
-                    time.sleep(5.0 * attempt)
+                    print(f"    [Attempt {attempt}/{retries}] HTML rate-limit response on HTTP 200; backing off...", flush=True)
+                    time.sleep(8.0 * attempt)
+                    continue
+                if res.get("status") in ("locked", "error"):
+                    print(f"    [Attempt {attempt}/{retries}] Apps Script {res.get('status')}: {res.get('message', '')}; retrying...", flush=True)
+                    time.sleep(6.0 * attempt)
                     continue
                 return res
-            print(f"    [Attempt {attempt}/{retries}] HTTP {r.status_code}")
+            print(f"    [Attempt {attempt}/{retries}] HTTP {r.status_code}", flush=True)
         except Exception as e:
-            print(f"    [Attempt {attempt}/{retries}] Timeout/error: {e}")
-        time.sleep(5.0 * attempt)
+            print(f"    [Attempt {attempt}/{retries}] Timeout/error: {e}", flush=True)
+        time.sleep(6.0 * attempt)
     return {"status": "failed"}
 
 
-def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 8500, max_leads: int = 50000, wipe_first: bool = False):
+def run_pipeline_sync(
+    batch_size: int = 200,
+    max_modeled: int = 8500,
+    max_leads: int = 50000,
+    wipe_first: bool = False,
+    skip_first: int = 0,
+):
     t0 = time.time()
     print("=" * 72, flush=True)
-    print("STARTING REAL-KEEPA PIPELINE SYNC (v20.67 — FAST SINGLE-PASS 10K SYNC)", flush=True)
+    print("STARTING REAL-KEEPA PIPELINE SYNC (v20.68 — FULL 10K+ UNMAPPED & DISTRIBUTOR SYNC)", flush=True)
     print("=" * 72, flush=True)
 
     if not os.path.exists(DB_PATH):
@@ -236,7 +241,7 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 8500, max_leads:
                 verified = is_verified_vendor(vendor)
                 bb = float(r["buy_box_price"] or 0.0)
                 ws = float(r["wholesale_cost"] or 0.0)
-                min_bb = 6.50 if verified else 10.0
+                min_bb = 6.50 if verified else 8.50
                 if bb < min_bb or ws <= 0.05 or ws >= bb:
                     continue
 
@@ -259,7 +264,7 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 8500, max_leads:
                     continue
 
                 roi_pct = (net_profit / ws) * 100.0
-                max_roi = 1000.0 if verified else 350.0
+                max_roi = 1000.0 if verified else 400.0
                 if roi_pct < 15.0 or roi_pct > max_roi:
                     continue
 
@@ -270,7 +275,7 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 8500, max_leads:
                     else (max(1, min(4, total_sellers - 1)) if total_sellers > 1 else 0)
                 )
                 our_share = round(real_vel / (comp_fba + 1), 1)
-                if not verified and our_share < 2.0:
+                if not verified and our_share < 0.5:
                     continue
 
                 cost_source = "CATALOG_EXACT" if verified else "MODELED_ESTIMATE"
@@ -317,7 +322,6 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 8500, max_leads:
         print(f"Loaded {len(exact_leads)} exact + {len(modeled_leads)} modeled deals from verified_deals in {time.time() - t0:.1f}s", flush=True)
 
         if cc_cols and max_modeled > 0:
-            # Single sequential table scan (no slow SQLite ORDER BY on computed product)
             cur.execute("""
                 SELECT
                     c.asin, c.title, c.brand,
@@ -337,7 +341,7 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 8500, max_leads:
                     COALESCE(c.fba_fee, 0) AS fba_fee
                 FROM candidate_cache c
                 WHERE (c.monthly_sold > 0 OR c.drops_90 > 0)
-                  AND COALESCE(NULLIF(c.avg90_bb, 0), c.current_bb, 0) >= 12.0
+                  AND COALESCE(NULLIF(c.avg90_bb, 0), c.current_bb, 0) >= 8.50
             """)
 
             for r in cur:
@@ -377,13 +381,15 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 8500, max_leads:
                 ref_pct = float(r["referral_pct"] or 0.15)
                 if ref_pct > 1.0:
                     ref_pct /= 100.0
-                fba_fee = float(r["fba_fee"] or 0.0) or max(3.50, bb * 0.18)
+                if bb < 10.0 and ref_pct >= 0.15:
+                    ref_pct = 0.08
+                fba_fee = float(r["fba_fee"] or 0.0) or max(3.15, bb * 0.17)
                 net_profit = round(bb - (bb * ref_pct) - fba_fee - ws, 2)
                 if net_profit <= 0.0:
                     continue
 
                 roi_pct = (net_profit / ws) * 100.0
-                max_roi = 1000.0 if verified else 350.0
+                max_roi = 1000.0 if verified else 400.0
                 if roi_pct < 15.0 or roi_pct > max_roi:
                     continue
 
@@ -396,9 +402,9 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 8500, max_leads:
                 our_share = round(real_vel / (comp_fba + 1), 1)
                 our_monthly_profit = round(our_share * net_profit, 2)
 
-                if cost_source == "MODELED_ESTIMATE" and (our_share < 2.0 or our_monthly_profit < 150.0):
+                if cost_source == "MODELED_ESTIMATE" and (our_share < 0.5 or our_monthly_profit < 25.0):
                     continue
-                if cost_source == "CATALOG_EXACT" and our_share < 1.0:
+                if cost_source == "CATALOG_EXACT" and our_share < 0.5:
                     continue
 
                 seen.add(asin)
@@ -432,7 +438,6 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 8500, max_leads:
 
         conn.close()
 
-        # Sort Ungated YES first, then priority distributors, then profit pool descending
         exact_leads.sort(
             key=lambda x: (
                 1 if x["is_ungated"] == "YES" else 0,
@@ -453,10 +458,13 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 8500, max_leads:
         qualifying = exact_leads + modeled_leads
         if max_leads > 0:
             qualifying = qualifying[:max_leads]
+        if skip_first > 0:
+            qualifying = qualifying[skip_first:]
+
         total_records = len(qualifying)
         print(
             f"Total leads clearing thresholds in {time.time() - t0:.1f}s: {total_records} "
-            f"(CATALOG_EXACT={len(exact_leads)}, MODELED_ESTIMATE={len(modeled_leads)})",
+            f"(CATALOG_EXACT={len(exact_leads)}, MODELED_ESTIMATE={len(modeled_leads)}, skip_first={skip_first})",
             flush=True,
         )
         if total_records == 0:
@@ -500,14 +508,18 @@ def run_pipeline_sync(batch_size: int = 250, max_modeled: int = 8500, max_leads:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--batch-size", type=int, default=250)
+    parser.add_argument("--batch-size", type=int, default=200)
     parser.add_argument("--max-modeled", type=int, default=8500)
     parser.add_argument("--max-leads", type=int, default=50000)
     parser.add_argument("--wipe-first", action="store_true", help="Wipe old data/borders before rebuilding unified table")
+    parser.add_argument("--skip-first", type=int, default=0, help="Skip first N already-synced records")
     args = parser.parse_args()
     run_pipeline_sync(
         batch_size=args.batch_size,
         max_modeled=args.max_modeled,
         max_leads=args.max_leads,
         wipe_first=args.wipe_first,
+        skip_first=args.skip_first,
     )
+EOF
+chmod +x /app/tools/push_full_backlog_to_sheet.py
