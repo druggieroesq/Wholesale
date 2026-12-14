@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """
-tools/scrape_petedge.py (v2.0)
-------------------------------
-Authenticates into PetEdge (petedge.com / bosspetedge.com), harvests active sitewide/brand
-promotions from /current-promotions, crawls sitemap + full paginated B2B categories,
-extracts UPC/GTIN/MPN + Magento tier pricing, filters IP-blocked brands, writes
-incoming/PetEdge_Catalog.csv + indexed/PetEdge_Catalog.csv, and runs catalog_normalizer.py.
+tools/scrape_petedge.py (v3.0 — BossPetEdge B2B Auth + Product Sitemap + Playwright Fallback + DB Queue)
+-----------------------------------------------------------------------------------------------------
+- Auto-resolves active PetEdge B2B domain (`bosspetedge.com` / `petedge.com` after redirects) and
+  authenticates via Magento form_key POST with automatic headless Playwright fallback when JS/WAF blocks.
+- Filters sitemaps specifically for `.html` product pages (`product_sitemap` / `.html` URLs) so
+  category pages never pollute the product queue.
+- Extracts UPC/GTIN/MPN, JSON-LD, Magento tier pricing, and active `/current-promotions` discounts.
+- Filters IP-blocked brands, writes `incoming/PetEdge_Catalog.csv` + `indexed/PetEdge_Catalog.csv`,
+  registers SKUs directly in `hunter_engine.db` (`catalog_ingest_queue`), and chains normalizer/UPC hunter.
 """
 
 import os
@@ -15,14 +18,16 @@ import csv
 import json
 import time
 import shutil
+import random
 import logging
 import argparse
+import sqlite3
 import subprocess
 import unicodedata
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Any, Tuple
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -38,6 +43,7 @@ DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data"))
 if not DATA_DIR.exists():
     DATA_DIR = ROOT_DIR / "data"
 
+DB_PATH = os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db"))
 INCOMING_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "incoming"
 INDEXED_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "indexed"
 INCOMING_DIR.mkdir(parents=True, exist_ok=True)
@@ -47,33 +53,39 @@ OUTPUT_CSV = INCOMING_DIR / "PetEdge_Catalog.csv"
 INDEXED_CSV = INDEXED_DIR / "PetEdge_Catalog.csv"
 PRIMARY_IP_FILE = DATA_DIR / "ip_blocklist.json"
 
-BASE_URL = os.getenv("PETEDGE_BASE_URL", "https://www.petedge.com").rstrip("/")
-PETEDGE_EMAIL = os.getenv("PETEDGE_EMAIL", "").strip()
-PETEDGE_PASSWORD = os.getenv("PETEDGE_PASSWORD", "").strip()
-
-SITEMAP_CANDIDATES = [
-    f"{BASE_URL}/sitemap.xml",
-    f"{BASE_URL}/pub/sitemap/sitemap.xml",
-    f"{BASE_URL}/media/sitemap/sitemap.xml",
+DEFAULT_DOMAINS = [
+    os.getenv("PETEDGE_BASE_URL", "").strip().rstrip("/"),
+    "https://www.bosspetedge.com",
+    "https://www.petedge.com",
 ]
+PETEDGE_EMAIL = (os.getenv("PETEDGE_EMAIL") or os.getenv("PETEDGE_USER") or "").strip()
+PETEDGE_PASSWORD = (os.getenv("PETEDGE_PASSWORD") or os.getenv("PETEDGE_PASS") or "").strip()
 
-FALLBACK_CATEGORY_URLS = [
-    f"{BASE_URL}/grooming/all-grooming",
-    f"{BASE_URL}/grooming-tools",
-    f"{BASE_URL}/grooming/shampoos-conditioners",
-    f"{BASE_URL}/grooming/clippers-blades",
-    f"{BASE_URL}/grooming/shears",
-    f"{BASE_URL}/grooming/grooming-tables-tubs",
-    f"{BASE_URL}/grooming/dryers",
-    f"{BASE_URL}/dog-toys",
-    f"{BASE_URL}/dog-treats-chews",
-    f"{BASE_URL}/dog-collars-leashes",
-    f"{BASE_URL}/dog-crates-kennels",
-    f"{BASE_URL}/dog-beds",
-    f"{BASE_URL}/cat-supplies",
-    f"{BASE_URL}/health-wellness",
-    f"{BASE_URL}/flea-tick",
-    f"{BASE_URL}/sale-clearance",
+CATEGORY_PATHS = [
+    "/grooming/all-grooming.html",
+    "/grooming/shampoos-conditioners.html",
+    "/grooming/clippers-blades.html",
+    "/grooming/shears.html",
+    "/grooming/grooming-tools.html",
+    "/grooming/dryers.html",
+    "/dog/toys.html",
+    "/dog/treats-chews.html",
+    "/dog/collars-leashes-harnesses.html",
+    "/dog/crates-kennels.html",
+    "/dog/beds-mats.html",
+    "/cat.html",
+    "/health-wellness.html",
+    "/flea-tick.html",
+    "/sale-clearance.html",
+    "/grooming/all-grooming",
+    "/grooming-tools",
+    "/dog-toys",
+    "/dog-treats-chews",
+    "/dog-collars-leashes",
+    "/cat-supplies",
+    "/health-wellness",
+    "/flea-tick",
+    "/sale-clearance",
 ]
 
 KNOWN_PETEDGE_BRANDS = [
@@ -90,7 +102,7 @@ NON_PRODUCT_SLUGS = {
     "blog", "catalogsearch", "customer", "checkout", "wishlist", "compare",
     "privacy-policy", "terms-and-conditions", "contact", "about-us",
     "petedge-catalogs", "become-a-pet-supplies-retailer", "shipping-policies",
-    "current-promotions", "brands", "quick-order",
+    "current-promotions", "brands", "quick-order", "sales", "static",
 }
 
 FIELDNAMES = [
@@ -103,9 +115,9 @@ FIELDNAMES = [
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
 }
 
@@ -180,52 +192,105 @@ def parse_pack_qty(title: str) -> int:
     return 1
 
 
-def login_magento_b2b(session: requests.Session) -> bool:
+def resolve_active_base_url(session: requests.Session) -> str:
+    for candidate in DEFAULT_DOMAINS:
+        if not candidate:
+            continue
+        try:
+            resp = session.get(candidate, timeout=20, allow_redirects=True)
+            if resp.status_code == 200:
+                parsed = urlparse(resp.url)
+                resolved = f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
+                logger.info(f"Resolved active PetEdge storefront: {resolved}")
+                return resolved
+        except Exception as exc:
+            logger.debug(f"Domain probe failed for {candidate}: {exc}")
+    return "https://www.bosspetedge.com"
+
+
+def login_with_playwright(base_url: str, session: requests.Session) -> bool:
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        logger.warning("Playwright not installed; skipping browser login fallback.")
+        return False
+
+    login_url = f"{base_url}/customer/account/login/"
+    logger.info(f"Attempting headless Playwright B2B login at {login_url}...")
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
+            ctx = browser.new_context(user_agent=HEADERS["User-Agent"], viewport={"width": 1366, "height": 900})
+            page = ctx.new_page()
+            page.goto(login_url, wait_until="domcontentloaded", timeout=45000)
+            page.wait_for_timeout(2000)
+
+            email_sel = 'input[name="login[username]"], input#email, input[type="email"]'
+            pass_sel = 'input[name="login[password]"], input#pass, input[type="password"]'
+            page.fill(email_sel, PETEDGE_EMAIL)
+            page.fill(pass_sel, PETEDGE_PASSWORD)
+            page.click('button#send2, button[type="submit"]')
+            page.wait_for_timeout(4500)
+
+            current_url = page.url.lower()
+            cookies = ctx.cookies()
+            browser.close()
+
+            if "/customer/account/login" in current_url:
+                logger.error("Playwright PetEdge login remained on login page—verify credentials.")
+                return False
+
+            for c in cookies:
+                session.cookies.set(c["name"], c["value"], domain=c.get("domain", ""), path=c.get("path", "/"))
+            logger.info("Playwright PetEdge B2B login succeeded—session cookies transferred.")
+            return True
+    except Exception as exc:
+        logger.error(f"Playwright login error: {exc}")
+        return False
+
+
+def login_magento_b2b(session: requests.Session, base_url: str) -> bool:
     if not PETEDGE_EMAIL or not PETEDGE_PASSWORD:
         logger.warning("PETEDGE_EMAIL / PETEDGE_PASSWORD not set; attempting unauthenticated crawl.")
         return False
 
-    login_page_url = f"{BASE_URL}/customer/account/login/"
-    logger.info(f"Authenticating PetEdge B2B session as {PETEDGE_EMAIL}...")
+    login_page_url = f"{base_url}/customer/account/login/"
+    logger.info(f"Authenticating PetEdge B2B session as {PETEDGE_EMAIL} on {base_url}...")
     try:
-        resp = session.get(login_page_url, timeout=25)
-        resp.raise_for_status()
-        soup = BeautifulSoup(resp.text, "html.parser")
+        resp = session.get(login_page_url, timeout=25, allow_redirects=True)
+        if resp.status_code == 200:
+            soup = BeautifulSoup(resp.text, "html.parser")
+            form = soup.select_one("form#login-form") or soup.find("form", action=re.compile(r"loginPost", re.I))
+            post_url = urljoin(resp.url, form["action"]) if (form and form.get("action")) else f"{base_url}/customer/account/loginPost/"
+            fk_input = (form.find("input", {"name": "form_key"}) if form else None) or soup.find("input", {"name": "form_key"})
+            form_key = fk_input["value"].strip() if (fk_input and fk_input.get("value")) else session.cookies.get("form_key", "")
 
-        form = soup.select_one("form#login-form") or soup.find("form", action=re.compile(r"loginPost", re.I))
-        post_url = urljoin(BASE_URL, form["action"]) if (form and form.get("action")) else f"{BASE_URL}/customer/account/loginPost/"
-
-        fk_input = (form.find("input", {"name": "form_key"}) if form else None) or soup.find("input", {"name": "form_key"})
-        form_key = fk_input["value"].strip() if (fk_input and fk_input.get("value")) else session.cookies.get("form_key", "")
-
-        payload = {
-            "form_key": form_key,
-            "login[username]": PETEDGE_EMAIL,
-            "login[password]": PETEDGE_PASSWORD,
-            "send": "",
-        }
-        session.post(
-            post_url,
-            data=payload,
-            headers={"Referer": login_page_url, "Origin": BASE_URL, "Content-Type": "application/x-www-form-urlencoded"},
-            timeout=25,
-            allow_redirects=True,
-        )
-        acct_resp = session.get(f"{BASE_URL}/customer/account/", timeout=25, allow_redirects=True)
-        if "/customer/account/login" in acct_resp.url.lower():
-            logger.error("PetEdge login failed—check PETEDGE_EMAIL / PETEDGE_PASSWORD.")
-            return False
-
-        logger.info("PetEdge B2B login successful—wholesale pricing unlocked.")
-        return True
+            payload = {
+                "form_key": form_key,
+                "login[username]": PETEDGE_EMAIL,
+                "login[password]": PETEDGE_PASSWORD,
+                "send": "",
+            }
+            session.post(
+                post_url,
+                data=payload,
+                headers={"Referer": resp.url, "Origin": base_url, "Content-Type": "application/x-www-form-urlencoded"},
+                timeout=25,
+                allow_redirects=True,
+            )
+            acct_resp = session.get(f"{base_url}/customer/account/", timeout=25, allow_redirects=True)
+            if acct_resp.status_code == 200 and "/customer/account/login" not in acct_resp.url.lower():
+                logger.info("PetEdge B2B HTTP login successful—wholesale pricing unlocked.")
+                return True
     except Exception as exc:
-        logger.error(f"PetEdge login error: {exc}")
-        return False
+        logger.warning(f"HTTP login attempt failed ({exc}); falling back to Playwright...")
+
+    return login_with_playwright(base_url, session)
 
 
-def fetch_active_promotions(session: requests.Session) -> List[Dict[str, Any]]:
+def fetch_active_promotions(session: requests.Session, base_url: str) -> List[Dict[str, Any]]:
     promos: List[Dict[str, Any]] = []
-    for promo_url in (f"{BASE_URL}/current-promotions", BASE_URL):
+    for promo_url in (f"{base_url}/current-promotions", f"{base_url}/current-promotions.html", base_url):
         try:
             resp = session.get(promo_url, timeout=20)
             if resp.status_code != 200:
@@ -294,16 +359,32 @@ def best_applicable_promo(
     return best_rate, best_note
 
 
-def discover_product_urls(session: requests.Session, max_items: int) -> List[str]:
+def is_likely_product_url(url: str, base_host: str) -> bool:
+    parsed = urlparse(url)
+    if base_host not in parsed.netloc:
+        return False
+    path = parsed.path.strip("/")
+    if not path:
+        return False
+    first_seg = path.split("/")[0].lower()
+    if first_seg in NON_PRODUCT_SLUGS:
+        return False
+    # Exclude obvious top-level category paths
+    if path.lower().rstrip(".html") in {c.strip("/").rstrip(".html").lower() for c in CATEGORY_PATHS}:
+        return False
+    return True
+
+
+def discover_product_urls(session: requests.Session, base_url: str, max_items: int) -> List[str]:
     urls: List[str] = []
     seen: Set[str] = set()
+    base_host = urlparse(base_url).netloc.replace("www.", "")
 
-    def add_url(u: str) -> bool:
+    def add_url(u: str, require_html: bool = False) -> bool:
         u_clean = u.split("#")[0].split("?")[0].rstrip("/")
-        if not u_clean.startswith(BASE_URL):
+        if require_html and not u_clean.lower().endswith(".html"):
             return False
-        path = u_clean[len(BASE_URL):].strip("/")
-        if not path or ("/" in path and path.split("/")[0] in NON_PRODUCT_SLUGS) or path in NON_PRODUCT_SLUGS:
+        if not is_likely_product_url(u_clean, base_host):
             return False
         if u_clean not in seen:
             seen.add(u_clean)
@@ -311,7 +392,12 @@ def discover_product_urls(session: requests.Session, max_items: int) -> List[str
             return True
         return False
 
-    for sm_url in SITEMAP_CANDIDATES:
+    sitemap_candidates = [
+        f"{base_url}/sitemap.xml",
+        f"{base_url}/pub/sitemap/sitemap.xml",
+        f"{base_url}/media/sitemap/sitemap.xml",
+    ]
+    for sm_url in sitemap_candidates:
         try:
             resp = session.get(sm_url, timeout=25)
             if resp.status_code != 200 or "<loc>" not in resp.text:
@@ -320,6 +406,9 @@ def discover_product_urls(session: requests.Session, max_items: int) -> List[str
             root = ET.fromstring(resp.text)
             locs = [el.text.strip() for el in root.iter() if el.tag.endswith("loc") and el.text]
             sub_sitemaps = [u for u in locs if u.endswith(".xml")]
+            # Prioritize product sub-sitemaps first
+            sub_sitemaps.sort(key=lambda u: 0 if "product" in u.lower() else 1)
+
             if sub_sitemaps:
                 for sub in sub_sitemaps:
                     if len(urls) >= max_items * 2:
@@ -330,25 +419,26 @@ def discover_product_urls(session: requests.Session, max_items: int) -> List[str
                             s_root = ET.fromstring(s_resp.text)
                             for el in s_root.iter():
                                 if el.tag.endswith("loc") and el.text:
-                                    add_url(el.text.strip())
+                                    add_url(el.text.strip(), require_html=True)
                     except Exception:
                         continue
             else:
                 for u in locs:
-                    add_url(u)
+                    add_url(u, require_html=True)
             if urls:
-                logger.info(f"Sitemap yielded {len(urls)} candidate URLs.")
+                logger.info(f"Sitemap yielded {len(urls)} product URLs.")
                 break
-        except Exception:
-            continue
+        except Exception as exc:
+            logger.debug(f"Sitemap skipped ({sm_url}): {exc}")
 
     if len(urls) < max_items:
         logger.info("Crawling paginated PetEdge B2B categories to expand product URL list...")
-        for cat_url in FALLBACK_CATEGORY_URLS:
+        for cat_path in CATEGORY_PATHS:
             if len(urls) >= max_items * 2:
                 break
+            cat_url = urljoin(base_url, cat_path)
             added_in_cat = 0
-            for page in range(1, 26):
+            for page in range(1, 30):
                 if len(urls) >= max_items * 2:
                     break
                 paged_url = f"{cat_url}?p={page}" if page > 1 else cat_url
@@ -357,13 +447,13 @@ def discover_product_urls(session: requests.Session, max_items: int) -> List[str
                     if resp.status_code != 200:
                         break
                     soup = BeautifulSoup(resp.text, "html.parser")
-                    links = soup.select("a.product-item-link, .product-item-info a[href]")
+                    links = soup.select("a.product-item-link, .product-item-info a[href], .product-item a[href]")
                     if not links:
                         break
                     new_on_page = 0
                     for a in links:
                         href = a.get("href", "").strip()
-                        if href and add_url(urljoin(BASE_URL, href)):
+                        if href and add_url(urljoin(base_url, href), require_html=False):
                             new_on_page += 1
                             added_in_cat += 1
                     if new_on_page == 0:
@@ -401,7 +491,7 @@ def extract_upc_from_page(soup: BeautifulSoup, ld: Dict[str, Any], raw_html: str
         if 11 <= len(digits) <= 14 and len(set(digits)) > 1:
             return digits
 
-    for row in soup.select("#product-attribute-specs-table tr, .additional-attributes tr"):
+    for row in soup.select("#product-attribute-specs-table tr, .additional-attributes tr, table.data.table tr"):
         th = row.find("th")
         td = row.find("td")
         if th and td and any(k in th.get_text(" ", strip=True).lower() for k in ("upc", "gtin", "ean", "barcode")):
@@ -504,6 +594,10 @@ def parse_product_page(
                 final_price = float(str(offers.get("price") or offers.get("lowPrice") or 0).replace(",", ""))
             except ValueError:
                 final_price = 0.0
+    if final_price <= 0.05:
+        m_json_price = re.search(r'"finalPrice"\s*:\s*\{\s*"amount"\s*:\s*(\d+(?:\.\d+)?)', raw_html)
+        if m_json_price:
+            final_price = float(m_json_price.group(1))
 
     if final_price <= 0.05:
         return None
@@ -546,6 +640,61 @@ def parse_product_page(
     }
 
 
+def register_in_catalog_queue(rows: List[Dict[str, Any]]) -> None:
+    if not rows or not Path(DB_PATH).exists():
+        return
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=60.0)
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA busy_timeout = 60000")
+        cur = conn.cursor()
+        cols = {r[1] for r in cur.execute("PRAGMA table_info(catalog_ingest_queue)").fetchall()}
+        if not cols:
+            conn.close()
+            return
+
+        inserted = 0
+        now_ts = int(time.time())
+        for r in rows:
+            upc = r["upc_raw"]
+            mpn = r["clean_mpn"]
+            if not upc and not mpn:
+                continue
+            exists = cur.execute(
+                "SELECT 1 FROM catalog_ingest_queue WHERE vendor = 'PETEDGE' AND (upc = ? OR mpn = ?) LIMIT 1",
+                (upc, mpn),
+            ).fetchone()
+            if exists:
+                continue
+
+            row_data: Dict[str, Any] = {
+                "vendor": "PETEDGE",
+                "brand": r["brand"],
+                "title": r["title"],
+                "upc": upc,
+                "mpn": mpn,
+                "wholesale_cost": r["promo_unit_cost"],
+                "pack_qty": r["pack_qty"],
+                "source_url": r["source_url"],
+                "keepa_checked": 0,
+                "created_at": now_ts,
+            }
+            valid_cols = [k for k in row_data if k in cols]
+            placeholders = ", ".join(["?"] * len(valid_cols))
+            col_list = ", ".join(valid_cols)
+            cur.execute(
+                f"INSERT OR IGNORE INTO catalog_ingest_queue ({col_list}) VALUES ({placeholders})",
+                [row_data[k] for k in valid_cols],
+            )
+            inserted += cur.rowcount
+
+        conn.commit()
+        conn.close()
+        logger.info(f"Registered {inserted} new PETEDGE SKUs into catalog_ingest_queue.")
+    except Exception as exc:
+        logger.warning(f"Skipped catalog_ingest_queue registration: {exc}")
+
+
 def flush_csv(rows: List[Dict[str, Any]]) -> None:
     if not rows:
         return
@@ -557,7 +706,7 @@ def flush_csv(rows: List[Dict[str, Any]]) -> None:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="PetEdge Authenticated & Promo-Aware Catalog Scraper")
+    parser = argparse.ArgumentParser(description="PetEdge Authenticated & Promo-Aware Catalog Scraper (v3.0)")
     parser.add_argument("--max-items", type=int, default=4000, help="Maximum product URLs to harvest")
     parser.add_argument("--delay", type=float, default=0.35, help="Delay in seconds between product page requests")
     parser.add_argument("--run-upc-hunter", action="store_true", help="Chain multipack_reverse_upc_hunter.py after normalizing")
@@ -568,10 +717,12 @@ def main():
 
     session = requests.Session()
     session.headers.update(HEADERS)
-    login_magento_b2b(session)
-    promos = fetch_active_promotions(session)
 
-    product_urls = discover_product_urls(session, max_items=args.max_items)
+    base_url = resolve_active_base_url(session)
+    login_magento_b2b(session, base_url)
+    promos = fetch_active_promotions(session, base_url)
+
+    product_urls = discover_product_urls(session, base_url, max_items=args.max_items)
     if not product_urls:
         logger.warning("No PetEdge product URLs discovered; check network or storefront availability.")
         return
@@ -595,9 +746,10 @@ def main():
                 logger.info(
                     f"Processed {idx}/{len(product_urls)} pages | Valid open-brand SKUs: {len(rows)} (with UPC: {upc_hits})"
                 )
-            time.sleep(args.delay)
+            time.sleep(args.delay + random.uniform(0.05, 0.2))
     finally:
         flush_csv(rows)
+        register_in_catalog_queue(rows)
 
     if not rows:
         logger.warning("0 valid PetEdge SKUs extracted—check PETEDGE_EMAIL/PETEDGE_PASSWORD or page selectors.")
