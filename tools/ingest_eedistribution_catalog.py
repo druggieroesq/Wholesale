@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 """
-tools/ingest_eedistribution_catalog.py (v3.0)
+tools/ingest_eedistribution_catalog.py (v3.1)
 ---------------------------------------------
-Authenticated EE Distribution All-Brand Catalog & Strict Marketplace-Restriction Scraper
+Full-Catalog Authenticated EE Distribution All-Brand & Strict Marketplace-Restriction Scraper
 - Authenticates via POST https://www.eedistribution.com/Account/Login with __RequestVerificationToken
 - Fail-closed authentication guard (aborts immediately if login fails)
 - Auto-discovers ALL sellable brand slugs on eedistribution.com when --all-brands is passed
-  (or no --brands restriction is specified), filtered by the IP blocklist
+  (or no --brands restriction is specified), filtered by NFD-normalized IP blocklist
+- Defaults to --max-pages 0 (up to 100 pages/brand) and --max-pdps-per-brand 0 (unlimited SKUs/brand)
 - Polite 2.2s PDP pacing + adaptive 429 backoff
-- Incremental crash-safe CSV saves every 10 verified SKUs + finally-block flush
+- Incremental crash-safe CSV saves every 10 verified SKUs + finally-block flush + catalog_normalizer.py
 - 5-Layer 3rd-Party / Amazon / eBay Restriction Detector on both listing cards and PDPs
 - Automatically inserts verified ALLOWED_3RD_PARTY SKUs into SQLite `catalog_ingest_queue`
   using the exact `(vendor, gtin14, raw_upc, mpn, title, wholesale_cost, pack_qty, direct_url)` schema
 - Optional --run-pipeline flag chains auto_cross_catalog_matcher_daemon.py ->
-  multipack_reverse_upc_hunter.py -> push_full_backlog_to_sheet.py
+  multipack_reverse_upc_hunter.py --vendors "EE Distribution" -> push_full_backlog_to_sheet.py
 """
 
 import os
@@ -118,8 +119,11 @@ DEFAULT_SEED_BRAND_SLUGS = [
 
 
 def norm_brand(b: Any) -> str:
-    s = unicodedata.normalize("NFKD", str(b or "")).encode("ascii", "ignore").decode("ascii")
-    return re.sub(r"\s+", " ", s.upper().strip())
+    s = unicodedata.normalize("NFKD", str(b or ""))
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+    s = s.upper().replace("'", "").replace("’", "").replace(".", "")
+    s = re.sub(r"[^A-Z0-9&+\s-]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
 
 
 def normalize_upc(val: Any) -> str:
@@ -130,16 +134,26 @@ def normalize_upc(val: Any) -> str:
 
 
 def load_blocked_brands() -> Tuple[Set[str], List[str]]:
-    if not BLOCKLIST_PATH.exists():
-        return set(), []
-    try:
-        raw = json.loads(BLOCKLIST_PATH.read_text(encoding="utf-8"))
-        items = raw if isinstance(raw, list) else raw.get("brands", [])
-        blocked = {norm_brand(b) for b in items if b} - EE_WHITELIST_OVERRIDE
-        multi_word = [b for b in sorted(blocked) if len(b) >= 5]
-        return blocked, multi_word
-    except Exception:
-        return set(), []
+    blocked: Set[str] = set()
+    for p in (BLOCKLIST_PATH, ROOT_DIR / "data" / "ip_blocklist.json"):
+        if not p.exists():
+            continue
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                blocked |= {norm_brand(b) for b in raw if isinstance(b, str) and b}
+            elif isinstance(raw, dict):
+                blocked |= {norm_brand(b) for b in raw.get("permanent_blocks", []) if b}
+                for entry in raw.get("brands", []):
+                    if isinstance(entry, str) and entry:
+                        blocked.add(norm_brand(entry))
+                    elif isinstance(entry, dict) and entry.get("status") == "PERMANENT_BLOCK":
+                        blocked.add(norm_brand(entry.get("brand", "")))
+        except Exception:
+            pass
+    blocked -= EE_WHITELIST_OVERRIDE
+    multi_word = [b for b in sorted(blocked) if len(b) >= 5]
+    return blocked, multi_word
 
 
 def is_brand_blocked(brand: str, blocked: Set[str], multi_word: List[str]) -> bool:
@@ -151,18 +165,18 @@ def is_brand_blocked(brand: str, blocked: Set[str], multi_word: List[str]) -> bo
     if b in blocked:
         return True
     for entry in multi_word:
-        if b.startswith(entry + " ") or (" " + entry) in b:
+        if b == entry or b.startswith(entry + " ") or (" " + entry) in b:
             return True
     return False
 
 
 def get_with_backoff(session: requests.Session, url: str, timeout: int = 25) -> Optional[requests.Response]:
-    for attempt in range(1, 4):
+    for attempt in range(1, 5):
         try:
             resp = session.get(url, timeout=timeout, allow_redirects=True)
             if resp.status_code == 429:
                 wait_s = 12 * attempt
-                logger.warning(f"Rate limited (HTTP 429) on {url} — sleeping {wait_s}s before retry {attempt}/3...")
+                logger.warning(f"Rate limited (HTTP 429) on {url} — sleeping {wait_s}s before retry {attempt}/4...")
                 time.sleep(wait_s)
                 continue
             return resp
@@ -331,11 +345,12 @@ def check_ee_marketplace_eligibility(soup: BeautifulSoup, raw_html: str) -> Tupl
 def discover_brand_product_urls(
     session: requests.Session,
     brand_slug: str,
-    max_pages: int = 12,
+    max_pages: int = 0,
     rejected_records: Optional[List[Dict[str, str]]] = None,
 ) -> List[str]:
     urls: List[str] = []
-    page_limit = 50 if max_pages <= 0 else max_pages
+    seen_urls: Set[str] = set()
+    page_limit = 100 if max_pages <= 0 else max_pages
     for page in range(1, page_limit + 1):
         list_url = f"{BASE_URL}/s/{brand_slug}/c" if page == 1 else f"{BASE_URL}/s/{brand_slug}/c?page={page}"
         r = get_with_backoff(session, list_url, timeout=25)
@@ -350,8 +365,9 @@ def discover_brand_product_urls(
             if "/product/" not in href:
                 continue
             full = urljoin(BASE_URL, href.split("?")[0])
-            if full in urls:
+            if full in seen_urls:
                 continue
+            seen_urls.add(full)
 
             parent_card = a.find_parent(["div", "li", "article"])
             card_restricted = False
@@ -375,7 +391,7 @@ def discover_brand_product_urls(
 
         if found_on_page == 0:
             break
-        time.sleep(2.2)
+        time.sleep(1.5)
     return urls
 
 
@@ -420,7 +436,7 @@ def parse_ee_product_page(
                     b_val = it.get("brand", "")
                     brand = str(b_val.get("name") if isinstance(b_val, dict) else b_val or "").strip()
                     mpn = str(it.get("sku") or it.get("mpn") or sku_from_url).strip()
-                    raw_upc = str(it.get("gtin12") or it.get("gtin13") or it.get("gtin") or it.get("upc") or "")
+                    raw_upc = str(it.get("gtin12") or it.get("gtin13") or it.get("gtin14") or it.get("gtin") or it.get("upc") or "")
                     upc = normalize_upc(raw_upc)
                     offers = it.get("offers", {})
                     if isinstance(offers, dict):
@@ -492,12 +508,14 @@ def parse_ee_product_page(
         return None, None
 
     unit_cogs = round((raw_price / pack_qty) + freight_per_unit, 2)
+    gtin14 = upc.zfill(14) if upc else ""
 
     return {
         "vendor": "EE DISTRIBUTION",
-        "brand": brand.upper(),
+        "brand": norm_brand(brand),
         "mpn": mpn.upper(),
         "upc": upc,
+        "gtin14": gtin14,
         "title": title[:180],
         "wholesale_cost": unit_cogs,
         "unit_cost": unit_cogs,
@@ -612,8 +630,8 @@ def flush_outputs(approved_records: List[Dict[str, Any]], rejected_records: List
 def run_ee_ingestion(
     brands: Optional[List[str]] = None,
     all_brands: bool = True,
-    max_pages: int = 12,
-    max_pdps_per_brand: int = 120,
+    max_pages: int = 0,
+    max_pdps_per_brand: int = 0,
     freight_per_unit: float = 0.85,
     in_stock_only: bool = True,
     pdp_delay: float = 2.2,
@@ -635,11 +653,11 @@ def run_ee_ingestion(
         if max_pdps_per_brand > 0:
             b_urls = b_urls[:max_pdps_per_brand]
         if b_urls:
-            logger.info(f"  -> Queued {len(b_urls)} candidate product URLs for '{b}'")
+            logger.info(f"  -> Queued {len(b_urls):,} candidate product URLs for '{b}'")
         all_urls.extend(b_urls)
 
     all_urls = list(dict.fromkeys(all_urls))
-    logger.info(f"Inspecting {len(all_urls)} EE Distribution PDPs across {len(target_brands)} brands with 5-Layer 3rd-Party Shield ({pdp_delay}s pacing)...")
+    logger.info(f"Inspecting {len(all_urls):,} EE Distribution PDPs across {len(target_brands)} brands with 5-Layer 3rd-Party Shield ({pdp_delay}s pacing)...")
 
     approved_records: List[Dict[str, Any]] = []
 
@@ -652,7 +670,7 @@ def run_ee_ingestion(
                 approved_records.append(rec)
                 if len(approved_records) % 10 == 0:
                     saved_cnt = flush_outputs(approved_records, rejected_records)
-                    logger.info(f"[{idx}/{len(all_urls)}] Verified {len(approved_records)} EE SKUs (total on disk: {saved_cnt})...")
+                    logger.info(f"[{idx:,}/{len(all_urls):,}] Verified {len(approved_records):,} EE SKUs (total on disk: {saved_cnt:,})...")
             elif rej:
                 rejected_records.append(rej)
                 logger.info(f"[EXCLUDED - MARKETPLACE RESTRICTED] {rej['sku']} -> {rej['reason']}")
@@ -660,9 +678,16 @@ def run_ee_ingestion(
     finally:
         final_cnt = flush_outputs(approved_records, rejected_records)
         if rejected_records:
-            logger.info(f"Saved {len(rejected_records)} excluded EE restricted SKUs -> {REJECT_LOG_CSV}")
+            logger.info(f"Saved {len(rejected_records):,} excluded EE restricted SKUs -> {REJECT_LOG_CSV}")
         if final_cnt > 0:
-            logger.info(f"Saved {final_cnt} verified 3rd-party-eligible EE Distribution SKUs -> {OUT_CSV} & {INDEXED_CSV}")
+            logger.info(f"Saved {final_cnt:,} verified 3rd-party-eligible EE Distribution SKUs -> {OUT_CSV} & {INDEXED_CSV}")
+
+            norm_script = ROOT_DIR / "tools" / "catalog_normalizer.py"
+            if norm_script.exists():
+                subprocess.run(
+                    [sys.executable, str(norm_script), str(OUT_CSV), str(INDEXED_DIR), "EEDISTRIBUTION"],
+                    check=False,
+                )
 
     return len(approved_records)
 
@@ -671,8 +696,8 @@ def trigger_downstream_match_and_sync():
     logger.info("Triggering Keepa UPC/Multipack matching and Google Sheets backlog sync...")
     for cmd in (
         [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
-        [sys.executable, str(ROOT_DIR / "tools" / "multipack_reverse_upc_hunter.py")],
-        [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "250", "--max-leads", "50000"],
+        [sys.executable, str(ROOT_DIR / "tools" / "multipack_reverse_upc_hunter.py"), "--vendors", "EE Distribution"],
+        [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "200", "--max-modeled", "10500"],
     ):
         script_path = Path(cmd[1])
         if script_path.exists():
@@ -681,7 +706,7 @@ def trigger_downstream_match_and_sync():
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Authenticated EE Distribution All-Brand Scraper v3.0 with 5-Layer Marketplace Gate")
+    parser = argparse.ArgumentParser(description="Authenticated EE Distribution Full-Catalog Scraper v3.1 with 5-Layer Marketplace Gate")
     parser.add_argument(
         "--brands",
         nargs="+",
@@ -689,8 +714,8 @@ if __name__ == "__main__":
         help="Optional explicit brand slugs (defaults to auto-discovering ALL sellable brands on eedistribution.com)"
     )
     parser.add_argument("--all-brands", action="store_true", help="Auto-discover and crawl ALL sellable brands on eedistribution.com")
-    parser.add_argument("--max-pages", type=int, default=12, help="Max pagination pages per brand (0 = unlimited up to 50 pages)")
-    parser.add_argument("--max-pdps-per-brand", type=int, default=120, help="Max PDPs to inspect per brand (0 = unlimited)")
+    parser.add_argument("--max-pages", type=int, default=0, help="Max pagination pages per brand (0 = unlimited up to 100 pages)")
+    parser.add_argument("--max-pdps-per-brand", type=int, default=0, help="Max PDPs to inspect per brand (0 = unlimited)")
     parser.add_argument("--freight-per-unit", type=float, default=0.85, help="Estimated inbound freight per unit")
     parser.add_argument("--pdp-delay", type=float, default=2.2, help="Delay in seconds between PDP requests (avoids 429)")
     parser.add_argument("--include-preorders", action="store_true", help="Include pre-order items as well as In Stock Now")
