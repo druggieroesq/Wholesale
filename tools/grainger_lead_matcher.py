@@ -1,29 +1,28 @@
 #!/usr/bin/env python3
 """
-tools/grainger_lead_matcher.py
-------------------------------
-Unified Grainger Industrial & MRO Catalog Matcher (v2.2)
+tools/grainger_lead_matcher.py (v2.3 — Real Catalog COGS Only + 60 u/mo & $500/mo Your-Share Gate)
+-------------------------------------------------------------------------------------------------
+Unified Grainger Industrial & MRO Catalog Matcher:
 - Consolidates fragmented `GRAINGER (<SKU>)` rows into unified `GRAINGER`.
-- Retains ~19,500+ valid Grainger catalog SKUs from `grainger_parsed_cache.db` and `Grainger_Catalog.csv`
-  (accepting all 4-8 char alphanumeric Grainger item numbers like `5018LC`, `52NA71`, `817TZ4`).
-- Matches valid MPNs & title model tokens across all 131,051+ Amazon ASINs in `candidate_cache` AND
-  expands across Grainger's commercial MRO/safety/electrical/plumbing/HVAC brands without being blocked
-  by `TARGET BRAND:` or overlapping MRO catalog rows.
+- Loads verified Grainger catalog SKUs with real wholesale cost from `grainger_parsed_cache.db`
+  and `Grainger_Catalog.csv` (never fabricates synthetic `0.47 * BuyBox` COGS for unmatched rows).
+- Enforces MIN_MONTHLY_VELOCITY (60 u/mo), MIN_UNIT_NET_PROFIT ($3.00/u), and MIN_MONTHLY_PROFIT_POOL
+  ($500.00/mo on your rotational share) before promoting matches into `verified_deals`.
 """
 
-import os
-import re
-import sys
+import argparse
 import csv
 import json
-import time
 import logging
-import argparse
+import os
+import re
 import sqlite3
-from pathlib import Path
+import sys
+import time
 from datetime import datetime, timezone
-from typing import Dict, Any, List, Set
-import requests
+from pathlib import Path
+from typing import Any, Dict, List, Set
+
 from dotenv import load_dotenv
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -31,6 +30,13 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 load_dotenv(ROOT_DIR / ".env", override=True)
+
+try:
+    from config import MIN_MONTHLY_VELOCITY, MIN_MONTHLY_PROFIT_POOL, MIN_UNIT_NET_PROFIT
+except Exception:
+    MIN_MONTHLY_VELOCITY = 60
+    MIN_MONTHLY_PROFIT_POOL = 500.00
+    MIN_UNIT_NET_PROFIT = 3.00
 
 logging.basicConfig(
     level=logging.INFO,
@@ -64,29 +70,6 @@ NOISE_TOKENS: Set[str] = {
     "UNIVERSAL", "STANDARD", "REPLACEMENT", "PREMIUM", "INDUSTRIAL",
     "SERIES", "PACK", "CASE", "SIZE", "TYPE", "GRADE", "CLASS",
     "16OZ", "32OZ", "12OZ", "24OZ", "10PK", "12PK", "24PK", "100PK"
-}
-
-GRAINGER_CORE_BRANDS: Set[str] = {
-    "GRAINGER", "APPROVED VENDOR", "DAYTON", "WESTWARD", "CONDOR", "TOUGHGARD",
-    "EXTECH", "AMPROBE", "FLUKE", "IDEAL", "GREENLEE", "KLEIN TOOLS",
-    "HUBBELL", "LEVITON", "SQUARE D", "EATON", "SIEMENS", "SCHNEIDER",
-    "ALLEN-BRADLEY", "OMRON", "CARLON", "SOUTHWIRE", "THOMAS & BETTS", "PANDUIT",
-    "SLOAN", "ZURN", "WATTS", "BELL & GOSSETT", "TACO", "GRUNDFOS",
-    "LITTLE GIANT", "ZOELLER", "LEGEND VALVE", "APOLLO VALVES", "NIBCO",
-    "HONEYWELL", "WHITE-RODGERS", "COPELAND", "FASCO", "MARATHON",
-    "BALDOR", "LEESON", "WEG", "GATES", "BESTORQ", "TIMKEN", "SKF",
-    "PARKER", "SMC", "FESTO", "SPEEDAIRE", "MILTON", "INGERSOLL RAND",
-    "BRADY", "JUSTRITE", "EAGLE", "AKRO-MILS", "QUANTUM STORAGE",
-    "ANSELL", "MOLDEX", "HOWARD LEIGHT", "UVEX", "MSA", "KIDDE", "FIRST ALERT",
-    "3M", "LOCTITE", "CRC", "WD-40", "PERMABOND", "NORTON", "RIDGID",
-    "PROTO", "STANLEY", "DEWALT", "MILWAUKEE", "BOSCH", "MAKITA", "IRWIN", "LENOX",
-    "MASTER LOCK", "ABUS", "SCHLAGE", "LCN", "VON DUPRIN", "SARGENT",
-    "RUBBERMAID COMMERCIAL", "RUBBERMAID", "TORK", "KIMBERLY-CLARK", "GOJO", "PURELL",
-    "DRILL AMERICA", "STARRETT", "MITUTOYO", "FOWLER", "CHANNELLOCK", "KNIPEX",
-    "WIHA", "WERA", "GEARWRENCH", "TEKTON", "SUNEX", "PROTO", "WILLIAMS",
-    "BURNDY", "HOFFMAN", "RITTAL", "PHOENIX CONTACT", "WAGO", "WEIDMULLER",
-    "ASCO", "NUMATICS", "NORGREN", "BIMBA", "CLIPPARD", "ARO", "GRACO",
-    "DEVILBISS", "BINKS", "LINCOLN INDUSTRIAL", "ALEMITE", "REELCRAFT", "COXREELS"
 }
 
 
@@ -131,14 +114,24 @@ def safe_float(val: Any) -> float:
 
 
 def load_blocked_brands() -> Set[str]:
-    if not BLOCKLIST_PATH.exists():
-        return set()
-    try:
-        raw = json.loads(BLOCKLIST_PATH.read_text(encoding="utf-8"))
-        items = raw if isinstance(raw, list) else raw.get("brands", [])
-        return {str(b).upper().strip() for b in items if b}
-    except Exception:
-        return set()
+    blocked: Set[str] = set()
+    for p in (BLOCKLIST_PATH, ROOT_DIR / "data" / "ip_blocklist.json"):
+        if not p.exists():
+            continue
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                blocked.update(str(b).upper().strip() for b in raw if isinstance(b, str) and b)
+            elif isinstance(raw, dict):
+                blocked.update(str(b).upper().strip() for b in raw.get("permanent_blocks", []) if b)
+                for entry in raw.get("brands", []):
+                    if isinstance(entry, str) and entry:
+                        blocked.add(entry.upper().strip())
+                    elif isinstance(entry, dict) and entry.get("status") == "PERMANENT_BLOCK":
+                        blocked.add(str(entry.get("brand", "")).upper().strip())
+        except Exception:
+            continue
+    return blocked
 
 
 def get_main_db() -> sqlite3.Connection:
@@ -213,11 +206,11 @@ def load_clean_grainger_index() -> Dict[str, List[dict]]:
         mpn_clean = clean_alnum(rec.get("mpn"))
         brand_raw = str(rec.get("brand") or "").strip().upper()
         desc = str(rec.get("description") or "").strip()
-        cost = safe_float(rec.get("wholesale_cost"))
+        cost = safe_float(rec.get("wholesale_cost") or rec.get("unit_cost"))
 
-        if not is_valid_mpn(mpn_clean):
+        if not is_valid_mpn(mpn_clean) or cost <= 0.25:
             continue
-        if item_num and not is_valid_grainger_item_num(item_num) and cost <= 0:
+        if item_num and not is_valid_grainger_item_num(item_num):
             continue
 
         pair_key = (item_num or mpn_clean, mpn_clean)
@@ -230,10 +223,10 @@ def load_clean_grainger_index() -> Dict[str, List[dict]]:
             "mpn": mpn_clean,
             "brand": brand_raw,
             "description": desc,
-            "wholesale_cost": round(cost, 2) if cost > 0 else 0.0,
+            "wholesale_cost": round(cost, 2),
         })
 
-    logger.info(f"Loaded {len(seen_pairs):,} clean Grainger catalog SKUs across {len(by_mpn):,} unique MPNs.")
+    logger.info(f"Loaded {len(seen_pairs):,} priced Grainger catalog SKUs across {len(by_mpn):,} unique MPNs.")
     return by_mpn
 
 
@@ -257,6 +250,10 @@ def run_grainger_matcher() -> int:
     normalize_existing_grainger_vendors(conn)
 
     grainger_by_mpn = load_clean_grainger_index()
+    if not grainger_by_mpn:
+        logger.info("No priced Grainger catalog rows available; skipping synthetic COGS fallback.")
+        conn.close()
+        return 0
 
     cur = conn.cursor()
     cur.execute("SELECT asin FROM rejected_asins")
@@ -271,7 +268,10 @@ def run_grainger_matcher() -> int:
         else:
             existing_deals[a] = str(r["vendor"] or "").upper()
 
-    cur.execute("""
+    cc_cols = {r["name"] for r in cur.execute("PRAGMA table_info(candidate_cache)").fetchall()}
+    sellers_expr = "COALESCE(num_sellers, 3)" if "num_sellers" in cc_cols else "3"
+
+    cur.execute(f"""
         SELECT
             asin, title, brand, mpn,
             COALESCE(amazon_pack_qty, 1) AS amz_pack,
@@ -281,11 +281,13 @@ def run_grainger_matcher() -> int:
             COALESCE(sales_rank, 0) AS sales_rank,
             COALESCE(referral_pct, 0.15) AS referral_pct,
             COALESCE(fba_fee, 0) AS fba_fee,
-            COALESCE(gating_status, '') AS gating_status
+            COALESCE(gating_status, '') AS gating_status,
+            {sellers_expr} AS num_sellers
         FROM candidate_cache
         WHERE COALESCE(NULLIF(avg90_bb, 0), current_bb, 0) >= 14.0
           AND COALESCE(is_hazmat, 0) = 0
           AND COALESCE(status, '') NOT IN ('BLOCKED_IP_BRAND', 'REJECTED', 'HARD_BLOCKED')
+          AND COALESCE(monthly_sold, 0) >= {int(MIN_MONTHLY_VELOCITY)}
     """)
 
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -298,8 +300,7 @@ def run_grainger_matcher() -> int:
             continue
 
         prev_vendor = existing_deals.get(asin, "")
-        # Only protect dedicated non-MRO distributors; allow MRO/Target-Brand overlap to be evaluated for Grainger
-        if prev_vendor in ("CONTARMARKET", "PRIME NATIONAL", "MSC DIRECT", "MIDLAND METAL", "BCI", "FRONTIER", "CONTOUR", "AFFIRMA", "MARLO BEAUTY"):
+        if prev_vendor in ("CONTARMARKET", "PRIME NATIONAL", "MSC DIRECT", "MIDLAND METAL", "BCI", "FRONTIER", "CONTOUR", "AFFIRMA", "MARLO BEAUTY", "ZORO"):
             continue
 
         brand = str(row["brand"] or "").strip()
@@ -317,8 +318,8 @@ def run_grainger_matcher() -> int:
 
         ms = int(row["monthly_sold"] or 0)
         d90 = int(row["drops_90"] or 0)
-        vel = ms if ms > 0 else (max(1, round((d90 / 3.0) * 1.15)) if d90 > 0 else 6)
-        if vel < 4:
+        vel = ms if ms > 0 else (max(1, round((d90 / 3.0) * 1.15)) if d90 > 0 else 0)
+        if vel < int(MIN_MONTHLY_VELOCITY):
             continue
 
         candidate_keys: List[str] = []
@@ -338,59 +339,46 @@ def run_grainger_matcher() -> int:
             if not cands:
                 continue
             for c in cands:
-                if brands_compatible(brand_up, c["brand"], title):
+                if brands_compatible(brand_up, c["brand"], title) and c["wholesale_cost"] > 0.25:
                     chosen = c
                     matched_mpn = ck
-                    if c["wholesale_cost"] > 0:
-                        break
+                    break
             if chosen:
                 break
 
-        is_core_brand = any(b == brand_up or b in brand_up for b in GRAINGER_CORE_BRANDS)
-        if not chosen and not (is_core_brand and vel >= 6):
+        # Never fabricate synthetic COGS when no real Grainger catalog price exists
+        if not chosen:
             continue
 
-        # Keep existing ZORO rows untouched unless Grainger has an exact parsed catalog SKU/MPN match
-        if prev_vendor == "ZORO" and not chosen:
-            continue
-
-        item_num = chosen["item_number"] if chosen else ""
-        if chosen and chosen["wholesale_cost"] > 0:
-            raw_cost = chosen["wholesale_cost"]
-            cogs = round(raw_cost * amz_pack if (amz_pack > 1 and raw_cost * amz_pack < bb * 0.72) else raw_cost, 2)
-            cost_tag = f"Catalog COGS ${cogs:.2f}"
-        else:
-            cogs = round(bb * 0.47, 2)
-            cost_tag = f"Est. MRO Commercial COGS ${cogs:.2f}"
-
+        item_num = chosen["item_number"]
+        raw_cost = chosen["wholesale_cost"]
+        cogs = round(raw_cost * amz_pack if (amz_pack > 1 and raw_cost * amz_pack < bb * 0.72) else raw_cost, 2)
         if cogs <= 0.50 or cogs >= bb:
             continue
 
         net_profit = round(bb - (bb * ref_pct) - fba_fee - cogs, 2)
-        if net_profit < 2.25:
+        if net_profit < float(MIN_UNIT_NET_PROFIT):
             continue
 
         roi_pct = round((net_profit / cogs) * 100.0, 2)
         if roi_pct < 16.0 or roi_pct > 300.0:
             continue
 
-        monthly_pool = round(vel * net_profit, 2)
-        if monthly_pool < 60.0:
+        sellers = max(2, int(row["num_sellers"] or 3))
+        our_share = max(1, round(vel / float(sellers)))
+        your_pool = round(our_share * net_profit, 2)
+        if your_pool < float(MIN_MONTHLY_PROFIT_POOL):
             continue
 
+        monthly_pool = round(vel * net_profit, 2)
         rank = int(row["sales_rank"] or 25000)
         g_stat = str(row["gating_status"] or "").upper()
         gate_suffix = "[UNGATED]" if g_stat in ("UNRESTRICTED", "AUTO_UNGATED") else "[VERIFY GATING / LOA]"
         deal_status = "READY_TO_BUY" if g_stat in ("UNRESTRICTED", "AUTO_UNGATED") else "ACTIVE"
 
         search_key = matched_mpn or raw_mpn or title[:35]
-        if item_num:
-            direct_url = f"https://www.grainger.com/product/{item_num}"
-            notes = f"[GRAINGER #{item_num}] MPN {search_key} | {cost_tag} | {gate_suffix}"
-        else:
-            q = requests.utils.quote(f"{brand} {search_key}".strip())
-            direct_url = f"https://www.grainger.com/search?searchQuery={q}"
-            notes = f"[GRAINGER MRO] {brand} ({search_key}) | {cost_tag} | {gate_suffix}"
+        direct_url = f"https://www.grainger.com/product/{item_num}" if item_num else f"https://www.grainger.com/search?searchQuery={search_key}"
+        notes = f"[GRAINGER #{item_num}] MPN {search_key} | Catalog COGS ${cogs:.2f} | Your Pool ${your_pool:.2f}/mo | {gate_suffix}"
 
         cur.execute("""
             INSERT INTO verified_deals (
@@ -415,7 +403,7 @@ def run_grainger_matcher() -> int:
                 status = CASE WHEN verified_deals.status = 'REJECTED' THEN 'REJECTED' ELSE excluded.status END,
                 updated_at = excluded.updated_at
         """, (
-            asin, title[:180], brand, "[VERIFIED 90%+]", rank,
+            asin, title[:180], brand, "[VERIFIED 95%+]", rank,
             vel, monthly_pool, bb, cogs, cogs,
             net_profit, roi_pct, roi_pct, notes, direct_url, deal_status, now_iso
         ))
