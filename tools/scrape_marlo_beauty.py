@@ -1,43 +1,42 @@
 #!/usr/bin/env python3
 """
-tools/scrape_marlo_beauty.py (v3.0 — Playwright Login Fallback + Direct DB Queue + Safe 40-Row Sync)
------------------------------------------------------------------------------------------------------
+tools/scrape_marlo_beauty.py (v3.1 — HTTP/1.1 Playwright Login + Direct Parquet Export + Safe Sync)
+---------------------------------------------------------------------------------------------------
 - Authenticates into Marlo Beauty Supply (`marlobeauty.com`) via `MARLO_COOKIE` (`ecosid=...`),
-  form POST `/login.php?action=process` (`MARLO_USER` / `MARLO_PASS`), OR automatic headless
-  Playwright Chromium login fallback if JS/WAF blocks raw HTTP POST.
+  form POST `/login.php?action=process` (`MARLO_USER`/`DISTRIBUTOR_USER` + `MARLO_PASS`/`DISTRIBUTOR_PASS`),
+  or automatic headless Playwright Chromium (`--disable-http2`) login fallback.
 - Strict fail-closed authentication guard: verifies `logoff.php` / `Log Off` session presence so
   unauthenticated `$0.00` retail pages are never scraped.
-- Discovers all live `/p\\d+/` product URLs via XML sitemaps + full paginated (`?page=N`)
-  `/manufacturers.php` (`/b\\d+/`) and recursive category trees (`/c\\d+/`).
+- Discovers all live `/p\d+/` product URLs via XML sitemaps + full paginated (`?page=N`)
+  `/manufacturers.php` (`/b\d+/`) and recursive category trees (`/c\d+/`).
 - Normalizes multi-pack/box pricing to true per-unit COGS (+ inbound freight), enforces the 5-Layer
-  Marketplace Restriction Shield + NFD IP blocklist, and flags beauty hazmat items.
-- Exports clean CSVs to `incoming/Marlo_Beauty_Catalog.csv` & `indexed/Marlo_Beauty_Catalog.csv`,
-  registers SKUs directly in SQLite `catalog_ingest_queue`, runs `catalog_normalizer.py`, and
-  chains `multipack_reverse_upc_hunter.py` -> `push_full_backlog_to_sheet.py --batch-size 40`.
+  Marketplace Restriction Shield + IP blocklist, and flags beauty hazmat items.
+- Exports clean CSVs to `incoming/Marlo_Beauty_Catalog.csv`, `indexed/Marlo_Beauty_Catalog.csv`, and
+  `indexed/marlo_beauty_normalized.csv/.parquet`, and registers SKUs in SQLite `catalog_ingest_queue`.
 """
 
-import os
-import re
-import sys
-import json
-import time
-import fcntl
-import shutil
-import random
-import sqlite3
-import logging
 import argparse
+import fcntl
+import json
+import logging
+import os
+import random
+import re
+import shutil
+import sqlite3
 import subprocess
+import sys
+import time
 import unicodedata
 import xml.etree.ElementTree as ET
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
-from urllib.parse import urljoin, urlparse, parse_qs, urlencode, urlunparse
+from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
 
-import requests
 import pandas as pd
+import requests
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
@@ -69,6 +68,8 @@ INDEXED_DIR.mkdir(parents=True, exist_ok=True)
 
 OUT_CSV = INCOMING_DIR / "Marlo_Beauty_Catalog.csv"
 INDEXED_CSV = INDEXED_DIR / "Marlo_Beauty_Catalog.csv"
+NORM_CSV = INDEXED_DIR / "marlo_beauty_normalized.csv"
+NORM_PQ = INDEXED_DIR / "marlo_beauty_normalized.parquet"
 REJECT_LOG_CSV = DATA_DIR / "reports" / "marlo_beauty_restricted_skipped.csv"
 REJECT_LOG_CSV.parent.mkdir(parents=True, exist_ok=True)
 BLOCKLIST_PATH = DATA_DIR / "ip_blocklist.json"
@@ -183,22 +184,34 @@ def _login_marlo_playwright(session: requests.Session, user: str, pwd: str) -> b
     except ImportError:
         return False
 
-    logger.info(f"Attempting headless Playwright B2B login at {LOGIN_PAGE_URL}...")
+    logger.info(f"Attempting headless Playwright B2B login (HTTP/1.1 mode) at {LOGIN_PAGE_URL}...")
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch(
                 headless=True,
-                args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"],
+                args=[
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-http2",
+                    "--disable-blink-features=AutomationControlled",
+                ],
             )
-            ctx = browser.new_context(user_agent=HEADERS["User-Agent"], viewport={"width": 1366, "height": 900})
+            ctx = browser.new_context(
+                user_agent=HEADERS["User-Agent"],
+                viewport={"width": 1366, "height": 900},
+                ignore_https_errors=True,
+            )
             page = ctx.new_page()
             page.goto(LOGIN_PAGE_URL, wait_until="domcontentloaded", timeout=45000)
             page.wait_for_timeout(2000)
 
-            page.fill("input[name='email_address'], input[type='email']", user)
-            page.fill("input[name='password'], input[type='password']", pwd)
-            page.click("button[type='submit'], input[type='submit'], input[type='image']")
-            page.wait_for_timeout(4500)
+            email_loc = page.locator("input[name='email_address']:visible, input[type='email']:visible, input[name*='email' i]:visible").first
+            pass_loc = page.locator("input[name='password']:visible, input[type='password']:visible").first
+            if email_loc.count() > 0 and pass_loc.count() > 0:
+                email_loc.fill(user, timeout=12000)
+                pass_loc.fill(pwd, timeout=12000)
+                page.locator("button[type='submit']:visible, input[type='submit']:visible, input[type='image']:visible").first.click(timeout=12000)
+                page.wait_for_timeout(4500)
 
             html_low = page.content().lower()
             cookies = ctx.cookies()
@@ -231,13 +244,24 @@ def create_authenticated_marlo_session() -> requests.Session:
                 return session
         except Exception:
             pass
-        logger.warning("MARLO_COOKIE expired or invalid — falling back to MARLO_USER / MARLO_PASS login...")
+        logger.warning("MARLO_COOKIE expired or invalid — falling back to MARLO_USER / DISTRIBUTOR_USER login...")
 
-    user = (os.getenv("MARLO_USER") or os.getenv("MARLO_EMAIL") or "").strip().strip('"').strip("'")
-    pwd = (os.getenv("MARLO_PASS") or os.getenv("MARLO_PASSWORD") or "").strip().strip('"').strip("'")
+    user = (
+        os.getenv("MARLO_USER")
+        or os.getenv("MARLO_EMAIL")
+        or os.getenv("DISTRIBUTOR_USER")
+        or ""
+    ).strip().strip('"').strip("'")
+    pwd = (
+        os.getenv("MARLO_PASS")
+        or os.getenv("MARLO_PASSWORD")
+        or os.getenv("DISTRIBUTOR_PASS")
+        or ""
+    ).strip().strip('"').strip("'")
+
     if not user or not pwd:
         raise RuntimeError(
-            "FAIL-CLOSED: Missing valid MARLO_COOKIE or MARLO_USER/MARLO_PASS in Railway environment variables."
+            "FAIL-CLOSED: Missing valid MARLO_COOKIE or MARLO_USER/DISTRIBUTOR_USER & password in environment variables."
         )
 
     try:
@@ -544,7 +568,9 @@ def parse_product_page(
     return {
         "vendor": "MARLO BEAUTY SUPPLY",
         "brand": norm_brand(brand),
+        "sku": final_mpn,
         "mpn": final_mpn,
+        "clean_mpn": re.sub(r"[^A-Z0-9]", "", final_mpn),
         "upc": clean_upc,
         "gtin14": gtin14,
         "title": title[:180],
@@ -553,6 +579,7 @@ def parse_product_page(
         "case_cost": round(price, 2),
         "uom": "EA",
         "pack_qty": pack_qty,
+        "case_qty": pack_qty,
         "hazmat_flag": hazmat_flag,
         "marketplace_status": "ALLOWED_3RD_PARTY",
         "direct_url": url,
@@ -631,6 +658,11 @@ def flush_outputs(approved_records: List[Dict[str, Any]], rejected_records: List
         df = pd.DataFrame(approved_records).drop_duplicates(subset=["mpn"], keep="last")
         df.to_csv(OUT_CSV, index=False)
         shutil.copy2(OUT_CSV, INDEXED_CSV)
+        df.to_csv(NORM_CSV, index=False)
+        try:
+            df.to_parquet(NORM_PQ, index=False)
+        except Exception:
+            pass
         return len(df)
     return 0
 
@@ -649,7 +681,7 @@ def run_marlo_beauty_ingestion(
         return 0
 
     try:
-        logger.info("Starting authenticated full-catalog Marlo Beauty Supply scrape (v3.0)...")
+        logger.info("Starting authenticated full-catalog Marlo Beauty Supply scrape (v3.1)...")
         session = create_authenticated_marlo_session()
         blocked, blocked_multi = load_blocked_brands()
 
@@ -686,7 +718,7 @@ def run_marlo_beauty_ingestion(
             if final_cnt > 0:
                 enq = enqueue_to_sqlite(approved_records)
                 logger.info(
-                    f"Saved {final_cnt:,} IP-clean Marlo Beauty SKUs -> {OUT_CSV} & {INDEXED_CSV} (enqueued {enq:,} into SQLite queue)"
+                    f"Saved {final_cnt:,} IP-clean Marlo Beauty SKUs -> {OUT_CSV}, {INDEXED_CSV}, & {NORM_PQ} (enqueued {enq:,} into SQLite queue)"
                 )
 
                 norm_script = ROOT_DIR / "tools" / "catalog_normalizer.py"
@@ -718,7 +750,7 @@ def trigger_downstream_match_and_sync():
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Authenticated Marlo Beauty Full-Catalog Scraper v3.0")
+    parser = argparse.ArgumentParser(description="Authenticated Marlo Beauty Full-Catalog Scraper v3.1")
     parser.add_argument("--max-items", type=int, default=0, help="Max product pages to crawl (0 = full catalog)")
     parser.add_argument("--freight-per-unit", type=float, default=0.65, help="Estimated inbound freight per unit")
     parser.add_argument("--delay", type=float, default=0.35, help="Delay in seconds between requests")
