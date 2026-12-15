@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """
-tools/push_full_backlog_to_sheet.py (v20.73 — Sheet Junk Cleanup + Hard-Coded 60 u/mo & $500/Mo Pool Gate)
-----------------------------------------------------------------------------------------------------------
+tools/push_full_backlog_to_sheet.py (v20.74 — Preserve Manual-Review Integrity Leads + 60 u/mo & $500/Mo Gate)
+-------------------------------------------------------------------------------------------------------------
 - Enforces single-instance execution via `/tmp/push_full_backlog.lock` so duplicate spawns exit immediately.
 - Hard-codes MIN_MONTHLY_VELOCITY (60 u/mo), MIN_UNIT_NET_PROFIT ($3.00/u), and MIN_MONTHLY_PROFIT_POOL
   ($500.00/mo on our rotational share) across both `verified_deals` and `candidate_cache`.
-- Supports `--purge-sheet` to wipe stale low-velocity leads from Google Sheets on Batch 1
+- Preserves `MANUAL_REVIEW` rows (leads flagged by verify_catalog_match_integrity.py) as
+  `[LOW SCORE - MANUAL MATCH]` ranked below `[VERIFIED WHOLESALE]` rows so zero leads are lost.
+- Supports `--purge-sheet` to wipe stale low-velocity rows from Google Sheets on Batch 1
   (`replace_existing: true`) and repopulate cleanly with only qualifying high-velocity deals.
 - Coordinates via `/tmp/sheet_webhook.lock` and caps batch size to <= 75 rows.
 """
@@ -241,7 +243,7 @@ def collect_backlog_leads(
         c.execute("""
             UPDATE verified_deals
             SET status = 'LOW_VELOCITY_PRUNED'
-            WHERE status IN ('ACTIVE', 'QUALIFIED', 'READY_TO_BUY', 'READY FOR ORDER')
+            WHERE status IN ('ACTIVE', 'QUALIFIED', 'READY_TO_BUY', 'READY FOR ORDER', 'MANUAL_REVIEW')
               AND (
                   COALESCE(monthly_velocity, 0) < ?
                   OR COALESCE(net_profit, 0) < ?
@@ -271,7 +273,7 @@ def collect_backlog_leads(
         if len(asin) != 10 or asin in BLOCKED_ASINS:
             continue
         status_up = str(r.get("status") or "").strip().upper()
-        if status_up not in ("QUALIFIED", "ACTIVE", "READY_TO_BUY", "READY FOR ORDER", "VERIFY_GRAINGER_CART"):
+        if status_up not in ("QUALIFIED", "ACTIVE", "READY_TO_BUY", "READY FOR ORDER", "VERIFY_GRAINGER_CART", "MANUAL_REVIEW"):
             continue
         brand = str(r.get("brand") or "").strip()
         if not brand or brand.upper() in blocked_brands:
@@ -302,11 +304,29 @@ def collect_backlog_leads(
         upc = str(r.get("upc") or "").strip()
         direct_url = build_direct_vendor_url(vendor, mpn, upc, title, str(r.get("direct_url") or ""))
 
+        raw_notes = str(r.get("notes") or f"Your Pool: ${your_monthly_pool:.2f}/mo | Vendor: {vendor}")
+        is_manual_review = (status_up == "MANUAL_REVIEW") or ("[LOW SCORE - MANUAL MATCH]" in raw_notes.upper())
+        if is_manual_review and "[LOW SCORE - MANUAL MATCH]" not in raw_notes.upper():
+            raw_notes = f"[LOW SCORE - MANUAL MATCH] {raw_notes}"
+
+        if is_manual_review:
+            conf_tier = "[LOW SCORE - MANUAL MATCH]"
+            sheet_status = "Manual Match Needed (Low Score)"
+            prio = 2
+        elif is_verified_vendor(vendor):
+            conf_tier = str(r.get("confidence_tier") or "[VERIFIED WHOLESALE]")
+            sheet_status = "Ready for Order"
+            prio = 0 if vendor.upper() in PRIORITY_NEW_VENDORS else 1
+        else:
+            conf_tier = "[UNMAPPED CANDIDATE]"
+            sheet_status = "Candidate Cache Target"
+            prio = 3
+
         leads_by_asin[asin] = {
             "asin": asin,
             "title": title,
             "brand": brand,
-            "confidence_tier": str(r.get("confidence_tier") or "[VERIFIED WHOLESALE]"),
+            "confidence_tier": conf_tier,
             "vendor": vendor,
             "sales_rank": bsr,
             "monthly_velocity": vel,
@@ -324,9 +344,9 @@ def collect_backlog_leads(
             "direct_url": direct_url,
             "seller_check_url": f"https://sellercentral.amazon.com/product-search/search?q={asin}",
             "seller_approval_url": f"https://sellercentral.amazon.com/hz/approvalrequest/restrictions/approve?asin={asin}",
-            "notes": str(r.get("notes") or f"Your Pool: ${your_monthly_pool:.2f}/mo | Vendor: {vendor}"),
-            "status": "Ready for Order" if is_verified_vendor(vendor) else "Candidate Cache Target",
-            "_priority": 0 if vendor.upper() in PRIORITY_NEW_VENDORS else 1,
+            "notes": raw_notes,
+            "status": sheet_status,
+            "_priority": prio,
         }
 
     if len(leads_by_asin) < max_modeled:
@@ -421,7 +441,7 @@ def collect_backlog_leads(
                 "seller_approval_url": f"https://sellercentral.amazon.com/hz/approvalrequest/restrictions/approve?asin={asin}",
                 "notes": f"Your Pool: ${our_monthly_profit:.2f}/mo | Share: {our_share:.1f}/mo | UPC: {upc or 'N/A'} | MPN: {mpn or 'N/A'}",
                 "status": "Ready for Order" if has_vendor else "Candidate Cache Target",
-                "_priority": 0 if vendor_label.upper() in PRIORITY_NEW_VENDORS else (1 if has_vendor else 2),
+                "_priority": 0 if vendor_label.upper() in PRIORITY_NEW_VENDORS else (1 if has_vendor else 3),
             }
 
     all_leads = sorted(
@@ -475,7 +495,7 @@ def post_batch_with_retry(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Push full qualified & modeled backlog to Google Sheets (v20.73)")
+    parser = argparse.ArgumentParser(description="Push full qualified & modeled backlog to Google Sheets (v20.74)")
     parser.add_argument("--batch-size", type=int, default=75, help="Rows per Apps Script webhook batch (capped at 75)")
     parser.add_argument("--max-modeled", type=int, default=10500, help="Maximum total leads to collect and push")
     parser.add_argument("--max-leads", type=int, default=None, help="Alias for --max-modeled from legacy callers")
@@ -508,7 +528,7 @@ def main():
 
         total = len(leads)
         print(
-            f"[INFO] Collected {total:,} high-velocity leads (>={MIN_MONTHLY_VELOCITY} u/mo & >=${MIN_MONTHLY_PROFIT_POOL:.0f}/mo pool). "
+            f"[INFO] Collected {total:,} high-velocity leads (>={MIN_MONTHLY_VELOCITY} u/mo & >=${MIN_MONTHLY_PROFIT_POOL:.0f}/mo pool, including MANUAL_REVIEW). "
             f"Pushing in batches of {safe_batch_size} (purge_sheet={args.purge_sheet})...",
             flush=True,
         )
