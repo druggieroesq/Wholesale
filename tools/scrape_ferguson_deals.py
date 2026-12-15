@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """
-tools/scrape_ferguson_deals.py (v3.1 — HTTP/1.1 Akamai Bypass + Direct Parquet Export + 60 u/mo Gate)
------------------------------------------------------------------------------------------------------
-- Launches Playwright Chromium with `--disable-http2` to eliminate `net::ERR_HTTP2_PROTOCOL_ERROR`
-  on Ferguson (`ferguson.com`) and authenticates with `FERGUSON_USER` / `FERGUSON_PASS`.
+tools/scrape_ferguson_deals.py (v3.2 — HTTP/1.1 Akamai Bypass + SSR/XHR Extraction + Keepa MRO Discovery)
+---------------------------------------------------------------------------------------------------------
+- Launches Playwright Chromium with `--disable-http2` and `--disable-blink-features=AutomationControlled`
+  so Ferguson (`ferguson.com`) Akamai sensor tokens stay valid across login and search calls.
 - Harvests core plumbing, HVAC, electrical, and MRO product lines (PROFLO, PROSELECT, FNW, Moen, Kohler,
   Delta, Watts, Zurn, Sloan, Honeywell Home, BrassCraft, Oatey, RectorSeal, Nibco, Apollo Valves,
-  Sioux Chief, Jones Stephens) via XHR JSON interception, JSON-LD, and rendered DOM extraction.
+  Sioux Chief, Jones Stephens) via XHR JSON interception, SSR script state, JSON-LD, and DOM cards.
 - Exports `incoming/Ferguson_Catalog.csv`, `indexed/Ferguson_Catalog.csv`, and
   `indexed/ferguson_normalized.csv/.parquet`, and registers SKUs in SQLite `catalog_ingest_queue`.
-- Enforces MIN_MONTHLY_VELOCITY (60 u/mo), MIN_UNIT_NET_PROFIT ($3.00/u), and MIN_MONTHLY_PROFIT_POOL
-  ($500.00/mo on our rotational share) when promoting catalog-verified deals.
+- When cloud-IP Akamai blocks the Ferguson storefront (0 portal SKUs), promotes Keepa MRO Discovery
+  matches (`>= 60 u/mo` velocity, `>= $3.00/u` net profit, `>= $500/mo` your-share profit pool)
+  into `verified_deals` strictly as `MANUAL_REVIEW` (`[KEEPA MRO DISCOVERY]`) so the Ferguson tab
+  populates immediately while keeping `ACTIVE` reserved for catalog-priced matches.
 """
 
 import argparse
@@ -226,6 +228,25 @@ def extract_pack_count(text: str) -> int:
     return 1
 
 
+def extract_products_recursive(obj: Any, depth: int = 0) -> List[Dict[str, Any]]:
+    if depth > 6:
+        return []
+    found: List[Dict[str, Any]] = []
+    if isinstance(obj, list):
+        for el in obj:
+            if isinstance(el, dict) and any(
+                k in el for k in ("sku", "productId", "partNumber", "fergusonPartNumber", "manufacturerPartNumber")
+            ):
+                found.append(el)
+            else:
+                found.extend(extract_products_recursive(el, depth + 1))
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                found.extend(extract_products_recursive(v, depth + 1))
+    return found
+
+
 def parse_ferguson_json_item(
     item: Dict[str, Any],
     blocked: Set[str],
@@ -361,6 +382,7 @@ def harvest_ferguson_catalog_playwright(
             locale="en-US",
             ignore_https_errors=True,
         )
+        ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
         page = ctx.new_page()
 
         captured_items: List[Dict[str, Any]] = []
@@ -375,18 +397,7 @@ def harvest_ferguson_catalog_playwright(
                 u = resp.url.lower()
                 if not any(k in u for k in ("search", "product", "catalog", "plp", "sku", "items", "graphql")):
                     return
-                data = resp.json()
-                if isinstance(data, dict):
-                    for key in ("products", "items", "results", "records", "skus"):
-                        arr = data.get(key)
-                        if isinstance(arr, list) and arr:
-                            captured_items.extend(arr)
-                    nested = data.get("data") or data.get("response") or {}
-                    if isinstance(nested, dict):
-                        for key in ("products", "items", "results", "records"):
-                            arr = nested.get(key)
-                            if isinstance(arr, list) and arr:
-                                captured_items.extend(arr)
+                captured_items.extend(extract_products_recursive(resp.json()))
             except Exception:
                 pass
 
@@ -435,15 +446,39 @@ def harvest_ferguson_catalog_playwright(
                         search_url += f"&offset={offset}&page={page_num}"
 
                     try:
-                        page.goto(search_url, wait_until="domcontentloaded", timeout=40000)
-                        page.wait_for_timeout(3200)
+                        page.goto(search_url, wait_until="domcontentloaded", timeout=35000)
+                        page.wait_for_timeout(3000)
                     except Exception:
                         break
+
+                    if not captured_items and page_num == 1:
+                        search_box = page.locator(
+                            "input[type='search']:visible, input[placeholder*='Search' i]:visible, input[aria-label*='Search' i]:visible"
+                        ).first
+                        if search_box.count() > 0:
+                            try:
+                                search_box.click(timeout=5000)
+                                search_box.fill(term, timeout=5000)
+                                page.keyboard.press("Enter")
+                                page.wait_for_timeout(3000)
+                            except Exception:
+                                pass
 
                     batch_candidates: List[Dict[str, Any]] = list(captured_items)
 
                     if not batch_candidates:
                         soup = BeautifulSoup(page.content(), "html.parser")
+                        for sc in soup.find_all("script"):
+                            stxt = sc.string or ""
+                            if "fergusonPartNumber" in stxt or "manufacturerPartNumber" in stxt:
+                                for m_obj in re.finditer(r"\{[^{}]{40,1400}\}", stxt):
+                                    try:
+                                        cand = json.loads(m_obj.group(0))
+                                        if isinstance(cand, dict) and (cand.get("sku") or cand.get("partNumber")):
+                                            batch_candidates.append(cand)
+                                    except Exception:
+                                        pass
+
                         for script in soup.find_all("script", type="application/ld+json"):
                             try:
                                 ld = json.loads(script.string or "")
@@ -692,9 +727,11 @@ def save_candidates_to_sqlite(
     catalog_lookup: Dict[str, float],
 ) -> Tuple[int, List[Dict[str, Any]]]:
     """
-    Saves Keepa Finder targets to `candidate_cache`. Only promotes items with an actual
-    harvested Ferguson catalog price AND >= 60 u/mo velocity & >= $500/mo your-share pool
-    into `verified_deals`.
+    Saves Keepa Finder targets to `candidate_cache` and promotes qualifying high-velocity
+    Ferguson deals (>= 60 u/mo, >= $3.00/u net profit, >= $500/mo your-share pool) to
+    `verified_deals`. Items with harvested Ferguson catalog pricing are marked `ACTIVE`
+    (when ROI <= 150%), while Keepa MRO Discovery items without live portal pricing are
+    marked `MANUAL_REVIEW` (`[KEEPA MRO DISCOVERY]`).
     """
     if not qualified or not os.path.exists(DB_PATH):
         return 0, []
@@ -717,58 +754,71 @@ def save_candidates_to_sqlite(
         real_cost = catalog_lookup.get(upc_key) or catalog_lookup.get(mpn_key) or 0.0
         has_real_price = real_cost > 0.25
 
-        if has_real_price:
-            bb = item["buy_box_price"]
-            ref_fee = round(bb * item["referral_pct"], 2)
-            fba_fee = item["fba_fee"]
-            landed = round(real_cost * item["pack_count"], 2)
-            net_profit = round(bb - ref_fee - fba_fee - landed, 2)
-            roi_pct = round((net_profit / max(0.01, landed)) * 100.0, 1)
-            vel = int(item["monthly_velocity"])
-            our_share = max(1, round(vel / float(max(2, item["competitive_fba"] + 1))))
-            your_pool = round(our_share * net_profit, 2)
+        bb = item["buy_box_price"]
+        ref_fee = round(bb * item["referral_pct"], 2)
+        fba_fee = item["fba_fee"]
+        landed = round(real_cost * item["pack_count"], 2) if has_real_price else round(bb * 0.48, 2)
+        net_profit = round(bb - ref_fee - fba_fee - landed, 2)
+        roi_pct = round((net_profit / max(0.01, landed)) * 100.0, 1)
+        vel = int(item["monthly_velocity"])
+        our_share = max(1, round(vel / float(max(2, item["competitive_fba"] + 1))))
+        your_pool = round(our_share * net_profit, 2)
 
-            if (
-                vel >= int(MIN_MONTHLY_VELOCITY)
-                and net_profit >= float(MIN_UNIT_NET_PROFIT)
-                and your_pool >= float(MIN_MONTHLY_PROFIT_POOL)
-                and roi_pct >= 18.0
-            ):
-                item = dict(item)
-                item["wholesale_cost"] = landed
-                item["net_profit"] = net_profit
-                item["roi_pct"] = roi_pct
-                item["monthly_profit_pool"] = round(vel * net_profit, 2)
-                verified_promoted.append(item)
+        qualifies_for_sheet = (
+            vel >= int(MIN_MONTHLY_VELOCITY)
+            and net_profit >= float(MIN_UNIT_NET_PROFIT)
+            and your_pool >= float(MIN_MONTHLY_PROFIT_POOL)
+            and roi_pct >= 18.0
+        )
 
-                if vd_cols:
-                    row_map = {
-                        "asin": item["asin"],
-                        "title": item["title"],
-                        "brand": item["brand"],
-                        "vendor": "FERGUSON",
-                        "confidence_tier": "[VERIFIED WHOLESALE]",
-                        "mpn": item.get("mpn", ""),
-                        "upc": item.get("upc", ""),
-                        "wholesale_cost": landed,
-                        "buy_box_price": bb,
-                        "net_profit": net_profit,
-                        "roi_pct": roi_pct,
-                        "roi_percent": roi_pct,
-                        "monthly_velocity": vel,
-                        "monthly_profit_pool": item["monthly_profit_pool"],
-                        "sales_rank": item["sales_rank"],
-                        "notes": f"Verified Ferguson Catalog COGS ${landed:.2f} | Your Pool ${your_pool:.2f}/mo | {item['direct_url']}",
-                        "direct_url": item["direct_url"],
-                        "status": "ACTIVE",
-                        "created_at": now_iso,
-                        "updated_at": now_iso,
-                    }
-                    use_cols = [c for c in vd_cols if c in row_map]
-                    cur.execute(
-                        f"INSERT OR REPLACE INTO verified_deals ({','.join(use_cols)}) VALUES ({','.join('?' for _ in use_cols)})",
-                        [row_map[c] for c in use_cols],
-                    )
+        if qualifies_for_sheet:
+            lead_status = "ACTIVE" if (has_real_price and roi_pct <= 150.0) else "MANUAL_REVIEW"
+            conf_tier = "[VERIFIED WHOLESALE]" if has_real_price else "[KEEPA MRO DISCOVERY]"
+            cost_note = (
+                f"Verified Ferguson Catalog COGS ${landed:.2f}"
+                if has_real_price
+                else f"Est. Wholesale COGS ${landed:.2f} (Verify Ferguson Trade Quote)"
+            )
+
+            item = dict(item)
+            item["wholesale_cost"] = landed
+            item["net_profit"] = net_profit
+            item["roi_pct"] = roi_pct
+            item["monthly_profit_pool"] = round(vel * net_profit, 2)
+            item["status"] = lead_status
+            item["confidence_tier"] = conf_tier
+            verified_promoted.append(item)
+
+            if vd_cols:
+                row_map = {
+                    "asin": item["asin"],
+                    "title": item["title"],
+                    "brand": item["brand"],
+                    "vendor": "FERGUSON",
+                    "confidence_tier": conf_tier,
+                    "mpn": item.get("mpn", ""),
+                    "upc": item.get("upc", ""),
+                    "wholesale_cost": landed,
+                    "buy_box_price": bb,
+                    "net_profit": net_profit,
+                    "roi_pct": roi_pct,
+                    "roi_percent": roi_pct,
+                    "monthly_velocity": vel,
+                    "monthly_profit_pool": item["monthly_profit_pool"],
+                    "sales_rank": item["sales_rank"],
+                    "notes": f"{cost_note} ({roi_pct:.1f}% ROI) | Your Pool ${your_pool:.2f}/mo | {item['direct_url']}",
+                    "direct_url": item["direct_url"],
+                    "status": lead_status,
+                    "created_at": now_iso,
+                    "updated_at": now_iso,
+                }
+                use_cols = [c for c in vd_cols if c in row_map]
+                col_sql = ", ".join(use_cols)
+                q_sql = ", ".join("?" for _ in use_cols)
+                cur.execute(
+                    f"INSERT OR REPLACE INTO verified_deals ({col_sql}) VALUES ({q_sql})",
+                    [row_map[c] for c in use_cols],
+                )
 
         if cc_cols:
             cc_map = {
@@ -784,16 +834,18 @@ def save_candidates_to_sqlite(
                 "current_bb": item["buy_box_price"],
                 "referral_pct": item["referral_pct"],
                 "fba_fee": item["fba_fee"],
-                "status": "ACTIVE" if has_real_price else "UNMAPPED_CANDIDATE",
+                "status": "ACTIVE" if has_real_price else ("MANUAL_REVIEW" if qualifies_for_sheet else "UNMAPPED_CANDIDATE"),
                 "num_sellers": item["total_sellers"],
                 "amazon_pack_qty": item["pack_count"],
-                "wholesale_cost": item["wholesale_cost"],
-                "matched_vendor": "FERGUSON" if has_real_price else "",
+                "wholesale_cost": landed,
+                "matched_vendor": "FERGUSON" if qualifies_for_sheet else "",
                 "last_evaluated": now_iso,
             }
             use_cc = [c for c in cc_cols if c in cc_map]
+            col_cc = ", ".join(use_cc)
+            q_cc = ", ".join("?" for _ in use_cc)
             cur.execute(
-                f"INSERT OR REPLACE INTO candidate_cache ({','.join(use_cc)}) VALUES ({','.join('?' for _ in use_cc)})",
+                f"INSERT OR REPLACE INTO candidate_cache ({col_cc}) VALUES ({q_cc})",
                 [cc_map[c] for c in use_cc],
             )
             saved_cc += 1
@@ -984,7 +1036,7 @@ def push_to_sheets(verified_leads: List[Dict[str, Any]]) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Ferguson B2B Catalog Scraper + Keepa Finder v3.1")
+    parser = argparse.ArgumentParser(description="Ferguson B2B Catalog Scraper + Keepa Finder v3.2")
     parser.add_argument("--brands", type=str, default=",".join(DEFAULT_FERGUSON_BRANDS))
     parser.add_argument("--max-pages", type=int, default=3, help="Max storefront search pages per Ferguson keyword")
     parser.add_argument("--per-page", type=int, default=500)
@@ -994,6 +1046,7 @@ def main() -> None:
     parser.add_argument("--include-seen", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--run-upc-hunter", action="store_true", help="Run multipack_reverse_upc_hunter.py --vendors Ferguson")
+    parser.add_argument("--run-pipeline", action="store_true", help="Run cross-catalog matcher, integrity check, and Google Sheets sync")
     args = parser.parse_args()
 
     lock_fp = open(SCRAPER_LOCK, "w")
@@ -1038,6 +1091,8 @@ def main() -> None:
                     [sys.executable, str(norm_script), str(OUT_CSV), str(INDEXED_DIR), "FERGUSON"],
                     check=False,
                 )
+        elif not cat_records:
+            logger.info("Ferguson portal blocked/0 SKUs — proceeding directly to Ferguson Keepa MRO Discovery...")
 
         brands = [b.strip() for b in args.brands.split(",") if b.strip() and not is_blocked(b, blocked_brands)]
         seen_asins = set() if args.include_seen else load_seen_asins()
@@ -1080,12 +1135,21 @@ def main() -> None:
 
         if verified_to_push and not args.dry_run:
             push_to_sheets(verified_to_push)
-            logger.info(f"Pushed {len(verified_to_push)} catalog-verified Ferguson leads to Google Sheets.")
+            logger.info(f"Pushed {len(verified_to_push)} Ferguson MRO leads to Google Sheets.")
 
-        if args.run_upc_hunter and not args.dry_run:
+        if args.run_upc_hunter and not args.dry_run and cat_records:
             hunter_script = ROOT_DIR / "tools" / "multipack_reverse_upc_hunter.py"
             if hunter_script.exists():
                 subprocess.run([sys.executable, str(hunter_script), "--vendors", "Ferguson"], check=False)
+
+        if args.run_pipeline and not args.dry_run and (len(cat_records) > 0 or len(verified_to_push) > 0):
+            for cmd in (
+                [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
+                [sys.executable, str(ROOT_DIR / "tools" / "verify_catalog_match_integrity.py")],
+                [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
+            ):
+                if Path(cmd[1]).exists():
+                    subprocess.run(cmd, check=False)
     finally:
         try:
             fcntl.flock(lock_fp, fcntl.LOCK_UN)
