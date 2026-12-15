@@ -1,33 +1,29 @@
 #!/usr/bin/env python3
 """
-tools/auto_cross_catalog_matcher_daemon.py
-------------------------------------------
-Universal Cross-Catalog Matcher Daemon (v2.7 — Hard-Coded 60 u/mo Velocity & $500/Mo Pool Gate)
-- Dynamically loads all normalized distributor & manufacturer catalogs from
-  data/catalogs/wholesale_catalogs/indexed/ (*.parquet / *.csv).
-- Auto-migrates SQLite `verified_deals` schema, backfills legacy velocity/pool values,
-  and automatically archives any active row below 60 total units/mo, $3.00/unit net profit,
-  or $500.00/mo competitive-share profit pool to `LOW_VELOCITY_PRUNED`.
-- Matches candidate_cache ASINs against normalized distributor SKUs via:
-  1) Exact 14-digit zero-padded GTIN / UPC match
-  2) Brand-verified stripped MPN / Part Number match
-- Enforces MIN_MONTHLY_VELOCITY (60 u/mo), MIN_UNIT_NET_PROFIT ($3.00/u), and
-  MIN_MONTHLY_PROFIT_POOL ($500.00/mo on our rotational share) before upserting.
-- Respects SQLite rejected_asins and REJECTED status so dismissed ASINs never return.
+tools/push_full_backlog_to_sheet.py (v20.73 — Sheet Junk Cleanup + Hard-Coded 60 u/mo & $500/Mo Pool Gate)
+----------------------------------------------------------------------------------------------------------
+- Enforces single-instance execution via `/tmp/push_full_backlog.lock` so duplicate spawns exit immediately.
+- Hard-codes MIN_MONTHLY_VELOCITY (60 u/mo), MIN_UNIT_NET_PROFIT ($3.00/u), and MIN_MONTHLY_PROFIT_POOL
+  ($500.00/mo on our rotational share) across both `verified_deals` and `candidate_cache`.
+- Supports `--purge-sheet` to wipe stale low-velocity leads from Google Sheets on Batch 1
+  (`replace_existing: true`) and repopulate cleanly with only qualifying high-velocity deals.
+- Coordinates via `/tmp/sheet_webhook.lock` and caps batch size to <= 75 rows.
 """
 
 import os
 import re
 import sys
+import json
 import time
+import math
 import fcntl
-import logging
-import sqlite3
+import random
 import argparse
+import sqlite3
+import urllib.parse
+import requests
 from pathlib import Path
-from datetime import datetime, timezone
-from typing import Dict, List, Tuple
-import pandas as pd
+from typing import Any, Dict, List, Set
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -40,11 +36,13 @@ except Exception:
     MIN_MONTHLY_PROFIT_POOL = 500.00
     MIN_UNIT_NET_PROFIT = 3.00
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] CrossCatalogMatcher: %(message)s"
-)
-logger = logging.getLogger("CrossCatalogMatcher")
+WEBHOOK_URL = os.getenv(
+    "SHEET_WEBHOOK_URL",
+    os.getenv(
+        "BUY_LIST_WEBHOOK_URL",
+        "https://script.google.com/macros/s/AKfycbwwRsM3DWfYtE0D_Tr6cmayvo-twV8gXMLo0MzT8bvqbqsIRFbWIJpoQRW7TzDcxR9Y/exec"
+    )
+).strip()
 
 _env_data_dir = os.getenv("DATA_DIR", "").strip()
 if _env_data_dir and Path(_env_data_dir).exists():
@@ -55,519 +53,516 @@ else:
     DATA_DIR = ROOT_DIR / "data"
 
 DB_PATH = os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db"))
-WHOLESALE_INDEXED = DATA_DIR / "catalogs" / "wholesale_catalogs" / "indexed"
-WHOLESALE_INDEXED.mkdir(parents=True, exist_ok=True)
-LOCK_FILE = Path("/tmp/cross_catalog_matcher.lock")
+IP_FILE = DATA_DIR / "ip_blocklist.json"
+WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
+PROCESS_LOCK = Path("/tmp/push_full_backlog.lock")
+
+BLOCKED_ASINS = {"B0FHHLY2D7", "B0GFTK78F2", "B00000TEST"}
+BLOCKED_TITLE_TERMS = (
+    "ceiling fan", "chandelier", "pendant light", "floor lamp",
+    "table lamp", "area rug", "shirt", "t-shirt", "hoodie", "sneakers"
+)
+
+PRIORITY_NEW_VENDORS = {
+    "BCI",
+    "MOTION INDUSTRIES",
+    "MSC DIRECT",
+    "MIDLAND METAL",
+    "IMPERIAL DADE",
+    "GLOBAL INDUSTRIAL",
+    "CLEARBRAND",
+    "LOLLICUPSTORE",
+    "PETEDGE",
+    "ATLANTIC SPICE",
+    "PRIME NATIONAL",
+    "EEDISTRIBUTION",
+    "EE DISTRIBUTION",
+    "FERGUSON",
+    "JB TOOLS",
+    "JB",
+    "FASTENAL",
+    "FRONTIER",
+    "FRONTIER CO-OP",
+    "AFFIRMA",
+    "MARLO BEAUTY",
+    "MARLO BEAUTY SUPPLY",
+    "CONTARMARKET",
+    "GRAINGER",
+    "ZORO",
+}
 
 
-def normalize_gtin14(raw_val) -> str:
-    if raw_val is None:
-        return ""
-    s = str(raw_val).strip()
-    if not s or s.lower() in ("nan", "none", "n/a", "null", "0"):
-        return ""
-    if "e+" in s.lower():
+def get_db_connection() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, timeout=90.0, isolation_level=None)
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
+    conn.execute("PRAGMA busy_timeout = 90000")
+    return conn
+
+
+def execute_write_with_retry(conn: sqlite3.Connection, fn, max_retries: int = 15) -> None:
+    for attempt in range(1, max_retries + 1):
         try:
-            s = f"{int(float(s))}"
+            conn.execute("BEGIN IMMEDIATE")
+            fn(conn.cursor())
+            conn.execute("COMMIT")
+            return
+        except sqlite3.OperationalError:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            if attempt >= max_retries:
+                raise
+            time.sleep(min(10.0, 0.5 * attempt + random.uniform(0.1, 0.6)))
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+
+
+def load_blocked_brands() -> Set[str]:
+    blocked: Set[str] = set()
+    for p in (IP_FILE, ROOT_DIR / "data" / "ip_blocklist.json"):
+        if not p.exists():
+            continue
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(raw, list):
+                blocked |= {str(b).strip().upper() for b in raw if isinstance(b, str) and b.strip()}
+            elif isinstance(raw, dict):
+                blocked |= {str(b).strip().upper() for b in raw.get("permanent_blocks", []) if str(b).strip()}
+                for entry in raw.get("brands", []):
+                    if isinstance(entry, str) and entry.strip():
+                        blocked.add(entry.strip().upper())
+                    elif isinstance(entry, dict) and entry.get("status") == "PERMANENT_BLOCK":
+                        b = str(entry.get("brand", "")).strip().upper()
+                        if b:
+                            blocked.add(b)
         except Exception:
             pass
-    if s.endswith(".0"):
-        s = s[:-2]
-    digits = re.sub(r"\D", "", s)
-    if len(digits) < 8 or len(digits) > 14 or len(set(digits)) == 1:
+    return blocked
+
+
+def normalize_vendor_name(vendor: str) -> str:
+    if not vendor:
         return ""
-    return digits.zfill(14)
+    v = str(vendor).strip()
+    if re.match(r"^GRAINGER\s*\(", v, re.I):
+        return "GRAINGER"
+    if v.upper() in ("EEDISTRIBUTION", "EE DISTRIBUTION"):
+        return "EE DISTRIBUTION"
+    if v.upper() in ("JB", "JB TOOLS"):
+        return "JB TOOLS"
+    if v.upper() in ("FRONTIER", "FRONTIER CO-OP"):
+        return "FRONTIER CO-OP"
+    if v.upper() in ("MARLO BEAUTY", "MARLO BEAUTY SUPPLY"):
+        return "MARLO BEAUTY SUPPLY"
+    return v
 
 
-def clean_token(raw_val) -> str:
-    if raw_val is None:
-        return ""
-    s = str(raw_val).strip().upper()
-    if s.endswith(".0") and s[:-2].isdigit():
-        s = s[:-2]
-    return re.sub(r"[^A-Z0-9]", "", s)
-
-
-def ensure_schema_and_backfill(conn: sqlite3.Connection) -> None:
-    cur = conn.cursor()
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS rejected_asins (
-            asin TEXT PRIMARY KEY,
-            reason TEXT,
-            rejected_at TEXT
-        )
-    """)
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS verified_deals (
-            asin TEXT PRIMARY KEY,
-            title TEXT,
-            brand TEXT,
-            vendor TEXT,
-            wholesale_cost REAL,
-            buy_box_price REAL,
-            net_profit REAL,
-            roi_pct REAL,
-            roi_percent REAL,
-            sales_rank INTEGER,
-            monthly_velocity INTEGER,
-            monthly_profit_pool REAL,
-            notes TEXT,
-            direct_url TEXT,
-            status TEXT DEFAULT 'ACTIVE',
-            updated_at TEXT
-        )
-    """)
-    for col_name, col_type in (
-        ("roi_pct", "REAL"),
-        ("roi_percent", "REAL"),
-        ("sales_rank", "INTEGER"),
-        ("monthly_velocity", "INTEGER"),
-        ("monthly_profit_pool", "REAL"),
-        ("direct_url", "TEXT"),
-        ("status", "TEXT DEFAULT 'ACTIVE'"),
-        ("updated_at", "TEXT"),
-        ("notes", "TEXT"),
-    ):
-        try:
-            cur.execute(f"ALTER TABLE verified_deals ADD COLUMN {col_name} {col_type}")
-        except sqlite3.OperationalError:
-            pass
-
-    cur.execute("PRAGMA table_info(candidate_cache)")
-    cc_cols = {r[1] for r in cur.fetchall()}
-    if cc_cols:
-        vel_expr = (
-            "COALESCE(NULLIF(c.monthly_sold, 0), ROUND((c.drops_90 / 3.0) * 1.15), 5)"
-            if ("monthly_sold" in cc_cols and "drops_90" in cc_cols)
-            else ("COALESCE(NULLIF(c.monthly_sold, 0), 5)" if "monthly_sold" in cc_cols else "5")
-        )
-        cur.execute(f"""
-            UPDATE verified_deals
-            SET
-                monthly_velocity = COALESCE(
-                    NULLIF(monthly_velocity, 0),
-                    (SELECT {vel_expr} FROM candidate_cache c WHERE UPPER(TRIM(c.asin)) = UPPER(TRIM(verified_deals.asin))),
-                    5
-                ),
-                monthly_profit_pool = ROUND(
-                    COALESCE(
-                        NULLIF(monthly_velocity, 0),
-                        (SELECT {vel_expr} FROM candidate_cache c WHERE UPPER(TRIM(c.asin)) = UPPER(TRIM(verified_deals.asin))),
-                        5
-                    ) * COALESCE(net_profit, 0),
-                    2
-                ),
-                roi_pct = COALESCE(roi_pct, roi_percent),
-                roi_percent = COALESCE(roi_percent, roi_pct)
-            WHERE (COALESCE(monthly_profit_pool, 0) <= 0 OR COALESCE(monthly_velocity, 0) <= 0)
-              AND COALESCE(net_profit, 0) > 0
-        """)
-        if cur.rowcount > 0:
-            logger.info(f"Backfilled monthly_velocity & monthly_profit_pool on {cur.rowcount:,} legacy verified_deals rows.")
-
-    # Enforce hard-coded velocity & $500/mo competitive-share profit pool floor on active rows
-    cur.execute("""
-        UPDATE verified_deals
-        SET status = 'LOW_VELOCITY_PRUNED'
-        WHERE status IN ('ACTIVE', 'QUALIFIED', 'READY_TO_BUY', 'READY FOR ORDER')
-          AND (
-              COALESCE(monthly_velocity, 0) < ?
-              OR COALESCE(net_profit, 0) < ?
-              OR (COALESCE(net_profit, 0) * (COALESCE(monthly_velocity, 0) / 3.0)) < ?
-          )
-    """, (int(MIN_MONTHLY_VELOCITY), float(MIN_UNIT_NET_PROFIT), float(MIN_MONTHLY_PROFIT_POOL)))
-    if cur.rowcount > 0:
-        logger.info(f"Pruned {cur.rowcount:,} low-velocity (<{MIN_MONTHLY_VELOCITY} u/mo or <${MIN_MONTHLY_PROFIT_POOL:.0f}/mo pool) active rows.")
-
-    conn.commit()
-
-
-def load_all_indexed_catalogs() -> Tuple[Dict[str, List[dict]], Dict[str, List[dict]]]:
-    upc_index: Dict[str, List[dict]] = {}
-    mpn_index: Dict[str, List[dict]] = {}
-
-    files_by_stem: Dict[str, Path] = {}
-    for f in sorted(WHOLESALE_INDEXED.glob("*_normalized.*")):
-        if f.suffix.lower() in (".parquet", ".csv"):
-            stem = f.stem
-            if stem not in files_by_stem or f.suffix.lower() == ".parquet":
-                files_by_stem[stem] = f
-
-    total_skus = 0
-    for stem, fpath in sorted(files_by_stem.items()):
-        try:
-            if fpath.suffix.lower() == ".parquet":
-                df = pd.read_parquet(fpath)
-            else:
-                df = pd.read_csv(fpath, dtype=str, on_bad_lines="skip")
-        except Exception as e:
-            logger.warning(f"Skipping unreadable catalog {fpath.name}: {e}")
-            continue
-
-        if df is None or df.empty:
-            continue
-
-        file_skus = 0
-        for _, r in df.iterrows():
-            try:
-                cost = float(r.get("unit_cost") or 0.0)
-            except Exception:
-                cost = 0.0
-            if cost <= 0.01:
-                continue
-
-            vendor = str(r.get("vendor") or stem.replace("_normalized", "")).strip().upper()
-            brand = str(r.get("brand") or vendor).strip()
-            brand_clean = clean_token(brand)
-            mpn_raw = str(r.get("mpn") or "").strip()
-            mpn_c = clean_token(r.get("mpn_clean") or r.get("clean_mpn") or mpn_raw)
-            gtin14 = normalize_gtin14(r.get("upc_gtin14") or r.get("gtin14") or r.get("upc") or "")
-            try:
-                pack_qty = max(1, int(float(r.get("pack_qty") or r.get("case_qty") or 1)))
-            except Exception:
-                pack_qty = 1
-
-            sku_rec = {
-                "vendor": vendor,
-                "brand": brand,
-                "brand_clean": brand_clean,
-                "mpn": mpn_raw or mpn_c,
-                "mpn_clean": mpn_c,
-                "gtin14": gtin14,
-                "title": str(r.get("title") or "").strip(),
-                "unit_cost": round(cost, 4),
-                "pack_qty": pack_qty,
-                "in_stock": str(r.get("in_stock") or "YES").strip().upper(),
-                "direct_url": str(r.get("direct_url") or "").strip(),
-            }
-
-            if gtin14:
-                upc_index.setdefault(gtin14, []).append(sku_rec)
-            if mpn_c and len(mpn_c) >= 4:
-                mpn_index.setdefault(mpn_c, []).append(sku_rec)
-            file_skus += 1
-
-        total_skus += file_skus
-        logger.info(f"Loaded {file_skus:,} SKUs from {fpath.name}")
-
-    logger.info(f"Catalog index ready: {total_skus:,} SKUs across {len(files_by_stem)} normalized catalogs.")
-    return upc_index, mpn_index
-
-
-def _brands_compatible(amz_brand: str, cat_brand: str, vendor: str) -> bool:
-    ab = clean_token(amz_brand)
-    cb = clean_token(cat_brand)
-    vb = clean_token(vendor)
-    if not ab or len(ab) < 2:
+def is_verified_vendor(vendor: str) -> bool:
+    if not vendor:
         return False
-    if cb and cb != vb:
-        return (ab in cb) or (cb in ab)
+    v = normalize_vendor_name(vendor).strip().lower()
+    if (
+        not v
+        or "unmapped" in v
+        or "contour" in v
+        or v.startswith("target brand:")
+        or v in ("unknown", "none", "local hub", "distributor catalog")
+    ):
+        return False
     return True
 
 
-def _build_verification_notes(
-    sku: dict,
-    match_type: str,
-    amz_pack: int,
-    cat_pack: int,
-    effective_unit_cost: float,
-    bundle_cogs: float,
-    net_profit: float,
-    roi_pct: float,
-    sales_rank: int,
-    gating_status: str,
-) -> str:
-    tags: List[str] = []
-    if amz_pack != cat_pack:
-        tags.append(f"[VERIFY PACK SIZE: Amz {amz_pack}-pk vs Cat {cat_pack}-pk]")
-    if match_type != "EXACT_UPC":
-        tags.append("[VERIFY MPN / CROSS-REF]")
-    if sku.get("in_stock") != "YES":
-        tags.append("[VERIFY STOCK / MOQ]")
-    if str(gating_status or "").upper() not in ("UNGATED", "APPROVED", "YES"):
-        tags.append("[VERIFY GATING / LOA]")
+def build_direct_vendor_url(vendor: str, mpn: str, upc: str, title: str, existing_url: str = "") -> str:
+    if existing_url and existing_url.startswith("http"):
+        return existing_url
+    v_up = normalize_vendor_name(vendor).upper()
+    q = urllib.parse.quote_plus((mpn or upc or title[:45] or "").strip())
+    if not q:
+        return ""
+    if "GRAINGER" in v_up:
+        return f"https://www.grainger.com/search?searchQuery={q}"
+    if "ZORO" in v_up:
+        return f"https://www.zoro.com/search?q={q}"
+    if "FASTENAL" in v_up:
+        return f"https://www.fastenal.com/product/all?term={q}"
+    if "FERGUSON" in v_up:
+        return f"https://www.ferguson.com/search/{q}"
+    if "JB TOOLS" in v_up:
+        return f"https://www.jbtools.com/search?q={q}"
+    if "PETEDGE" in v_up:
+        return f"https://www.petedge.com/catalogsearch/result/?q={q}"
+    if "MARLO" in v_up:
+        return f"https://www.marlobeauty.com/search?q={q}"
+    if "EE DISTRIBUTION" in v_up:
+        return f"https://www.eedistribution.com/search?q={q}"
+    if "FRONTIER" in v_up:
+        return f"https://www.frontiercoop.com/catalogsearch/result/?q={q}"
+    if "ATLANTIC SPICE" in v_up:
+        return f"https://www.atlanticspice.com/search?q={q}"
+    if "MSC" in v_up:
+        return f"https://www.mscdirect.com/browse/tn?searchterm={q}"
+    if "MIDLAND" in v_up:
+        return f"https://www.midlandindustries.com/search?q={q}"
+    if "MOTION" in v_up:
+        return f"https://www.motion.com/products/search?q={q}"
+    if "IMPERIAL" in v_up:
+        return f"https://www.imperialdade.com/search?q={q}"
+    if "GLOBAL INDUSTRIAL" in v_up:
+        return f"https://www.globalindustrial.com/searchResult?q={q}"
+    if "CLEARBRAND" in v_up:
+        return f"https://www.clearbrand.com/search?q={q}"
+    if "LOLLICUP" in v_up:
+        return f"https://lollicupstore.com/search?q={q}"
+    if "BCI" in v_up:
+        return f"https://www.bcidist.com/search?q={q}"
+    return ""
 
-    prefix = " ".join(tags) + " " if tags else "[EXACT UPC VERIFIED] "
-    sku_label = f"SKU #{sku['mpn']}" if sku.get("mpn") else (f"GTIN {sku['gtin14']}" if sku.get("gtin14") else "Catalog Match")
-    if amz_pack >= 2 and cat_pack == 1:
-        math_str = (
-            f"MATCHED ({match_type}) -> {sku['vendor']} ({sku_label}) | "
-            f"{amz_pack}x ${effective_unit_cost:.2f}/ea = ${bundle_cogs:.2f} bundle COGS "
-            f"(${net_profit:.2f} net | {roi_pct:.1f}% ROI)"
-        )
-    else:
-        math_str = (
-            f"MATCHED ({match_type}) -> {sku['vendor']} ({sku_label}) | "
-            f"COGS ${bundle_cogs:.2f} (${net_profit:.2f} net | {roi_pct:.1f}% ROI)"
-        )
-    if sales_rank <= 0 or sales_rank > 900000:
-        math_str += " | [VERIFY BSR]"
-    return (prefix + math_str).strip()
 
+def collect_backlog_leads(
+    conn: sqlite3.Connection,
+    max_modeled: int = 10500,
+    reset_sync: bool = False,
+) -> List[Dict[str, Any]]:
+    blocked_brands = load_blocked_brands()
 
-def run_cross_catalog_match() -> int:
-    if not os.path.exists(DB_PATH):
-        logger.error(f"Database not found at {DB_PATH}")
-        return 0
-
-    lock_fp = open(LOCK_FILE, "w")
-    try:
-        fcntl.flock(lock_fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        logger.info("Another cross-catalog match pass is already running; skipping overlapping run.")
-        lock_fp.close()
-        return 0
-
-    try:
-        conn = sqlite3.connect(DB_PATH, timeout=60.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute("PRAGMA busy_timeout = 60000")
-        ensure_schema_and_backfill(conn)
-
-        upc_index, mpn_index = load_all_indexed_catalogs()
-        if not upc_index and not mpn_index:
-            conn.close()
-            logger.info("No indexed catalogs available yet; skipping match cycle.")
-            return 0
-
-        cur = conn.cursor()
-
-        cur.execute("SELECT asin FROM rejected_asins")
-        rejected_set = {str(r["asin"]).strip().upper() for r in cur.fetchall() if r["asin"]}
-
-        cur.execute("SELECT asin, status FROM verified_deals")
-        for r in cur.fetchall():
-            a = str(r["asin"] or "").strip().upper()
-            if str(r["status"] or "").upper() in ("REJECTED", "BLOCKED_IP_BRAND"):
-                rejected_set.add(a)
-
-        cur.execute("PRAGMA table_info(candidate_cache)")
-        cand_cols = {row["name"] for row in cur.fetchall()}
-
-        upc_col = "upc" if "upc" in cand_cols else ("ean" if "ean" in cand_cols else "''")
-        mpn_col = "mpn" if "mpn" in cand_cols else ("part_number" if "part_number" in cand_cols else "''")
-        pack_col = "amazon_pack_qty" if "amazon_pack_qty" in cand_cols else ("pack_count" if "pack_count" in cand_cols else "1")
-        bb_col = "COALESCE(NULLIF(avg90_bb, 0), current_bb, 0)" if "avg90_bb" in cand_cols else "COALESCE(current_bb, 0)"
-        vel_col = "COALESCE(monthly_sold, 0)" if "monthly_sold" in cand_cols else "0"
-        d90_col = "COALESCE(drops_90, 0)" if "drops_90" in cand_cols else "0"
-        rank_col = "COALESCE(sales_rank, 0)" if "sales_rank" in cand_cols else "0"
-        ref_col = "COALESCE(referral_pct, 0.15)" if "referral_pct" in cand_cols else "0.15"
-        fba_col = "COALESCE(fba_fee, 0)" if "fba_fee" in cand_cols else "0"
-        gate_col = "COALESCE(gating_status, 'NO')" if "gating_status" in cand_cols else "'NO'"
-        sel_col = "COALESCE(num_sellers, 2)" if "num_sellers" in cand_cols else "2"
-
-        cur.execute(f"""
-            SELECT
-                asin,
-                title,
-                brand,
-                {upc_col} AS raw_upc,
-                {mpn_col} AS raw_mpn,
-                {pack_col} AS amz_pack,
-                {bb_col} AS buy_box,
-                {vel_col} AS monthly_sold,
-                {d90_col} AS drops_90,
-                {rank_col} AS sales_rank,
-                {ref_col} AS referral_pct,
-                {fba_col} AS fba_fee,
-                {gate_col} AS gating_status,
-                {sel_col} AS num_sellers
-            FROM candidate_cache
-            WHERE {bb_col} >= 12.0
-        """)
-
-        now_iso = datetime.now(timezone.utc).isoformat()
-        matched_updates = 0
-        skipped_low_velocity = 0
-
-        for row in cur.fetchall():
-            asin = str(row["asin"] or "").strip().upper()
-            if len(asin) != 10 or asin in rejected_set:
-                continue
-
-            title = str(row["title"] or "").strip()
-            brand = str(row["brand"] or "").strip()
-            bb = float(row["buy_box"] or 0.0)
-            if bb < 12.0 or not brand:
-                continue
-
-            ms = int(row["monthly_sold"] or 0)
-            d90 = int(row["drops_90"] or 0)
-            vel = ms if ms > 0 else (max(1, round((d90 / 3.0) * 1.15)) if d90 > 0 else 5)
-            if vel < int(MIN_MONTHLY_VELOCITY):
-                skipped_low_velocity += 1
-                continue
-
-            amz_pack = max(1, int(float(row["amz_pack"] or 1)))
-            gtin14 = normalize_gtin14(row["raw_upc"])
-            mpn_c = clean_token(row["raw_mpn"])
-
-            candidates: List[Tuple[str, dict]] = []
-            if gtin14 and gtin14 in upc_index:
-                for s in upc_index[gtin14]:
-                    candidates.append(("EXACT_UPC", s))
-            if not candidates and mpn_c and len(mpn_c) >= 4 and mpn_c in mpn_index:
-                for s in mpn_index[mpn_c]:
-                    if _brands_compatible(brand, s["brand"], s["vendor"]):
-                        candidates.append(("BRAND_MPN", s))
-
-            if not candidates:
-                continue
-
-            best_offer = None
-            for match_type, sku in candidates:
-                cat_pack = max(1, int(sku.get("pack_qty") or 1))
-                raw_unit_cost = float(sku["unit_cost"])
-
-                if amz_pack > cat_pack and (amz_pack % cat_pack == 0):
-                    multiplier = amz_pack // cat_pack
-                    bundle_cogs = round(raw_unit_cost * multiplier, 2)
-                    eff_unit = round(raw_unit_cost / cat_pack, 2)
-                elif cat_pack > amz_pack and (cat_pack % amz_pack == 0):
-                    divisor = cat_pack // amz_pack
-                    bundle_cogs = round(raw_unit_cost / divisor, 2)
-                    eff_unit = round(bundle_cogs / amz_pack, 2)
-                else:
-                    bundle_cogs = round(raw_unit_cost * amz_pack, 2) if (amz_pack > 1 and cat_pack == 1) else round(raw_unit_cost, 2)
-                    eff_unit = round(bundle_cogs / amz_pack, 2)
-
-                if bundle_cogs <= 0.05 or bundle_cogs >= bb:
-                    continue
-
-                ref_pct = float(row["referral_pct"] or 0.15)
-                if ref_pct > 1.0:
-                    ref_pct /= 100.0
-                fba_fee = float(row["fba_fee"] or 0.0) or max(3.50, bb * 0.18)
-                net_profit = round(bb - (bb * ref_pct) - fba_fee - bundle_cogs, 2)
-                if net_profit < float(MIN_UNIT_NET_PROFIT):
-                    continue
-
-                roi_pct = round((net_profit / bundle_cogs) * 100.0, 2)
-                if roi_pct < 15.0 or roi_pct > 350.0:
-                    continue
-
-                if best_offer is None or net_profit > best_offer["net_profit"]:
-                    best_offer = {
-                        "match_type": match_type,
-                        "sku": sku,
-                        "cat_pack": cat_pack,
-                        "eff_unit": eff_unit,
-                        "bundle_cogs": bundle_cogs,
-                        "net_profit": net_profit,
-                        "roi_pct": roi_pct,
-                    }
-
-            if not best_offer:
-                continue
-
-            comp_sellers = max(1, int(row["num_sellers"] or 2))
-            our_share_vel = vel / float(comp_sellers + 1)
-            your_monthly_pool = round(our_share_vel * best_offer["net_profit"], 2)
-            if your_monthly_pool < float(MIN_MONTHLY_PROFIT_POOL):
-                skipped_low_velocity += 1
-                continue
-
-            rank = int(row["sales_rank"] or 0)
-            monthly_pool = round(vel * best_offer["net_profit"], 2)
-
-            notes = _build_verification_notes(
-                sku=best_offer["sku"],
-                match_type=best_offer["match_type"],
-                amz_pack=amz_pack,
-                cat_pack=best_offer["cat_pack"],
-                effective_unit_cost=best_offer["eff_unit"],
-                bundle_cogs=best_offer["bundle_cogs"],
-                net_profit=best_offer["net_profit"],
-                roi_pct=best_offer["roi_pct"],
-                sales_rank=rank,
-                gating_status=row["gating_status"],
+    def _init_and_prune(c: sqlite3.Cursor) -> None:
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS sheet_synced_leads (
+                asin TEXT PRIMARY KEY,
+                synced_at INTEGER
             )
+        """)
+        c.execute("""
+            UPDATE verified_deals
+            SET status = 'LOW_VELOCITY_PRUNED'
+            WHERE status IN ('ACTIVE', 'QUALIFIED', 'READY_TO_BUY', 'READY FOR ORDER')
+              AND (
+                  COALESCE(monthly_velocity, 0) < ?
+                  OR COALESCE(net_profit, 0) < ?
+                  OR (COALESCE(net_profit, 0) * (COALESCE(monthly_velocity, 0) / 3.0)) < ?
+              )
+        """, (int(MIN_MONTHLY_VELOCITY), float(MIN_UNIT_NET_PROFIT), float(MIN_MONTHLY_PROFIT_POOL)))
+        if reset_sync:
+            c.execute("DELETE FROM sheet_synced_leads")
 
-            cur.execute("""
-                INSERT INTO verified_deals (
-                    asin, title, brand, vendor, wholesale_cost, buy_box_price,
-                    net_profit, roi_pct, roi_percent, sales_rank, monthly_velocity,
-                    monthly_profit_pool, notes, direct_url, status, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?)
-                ON CONFLICT(asin) DO UPDATE SET
-                    title = excluded.title,
-                    brand = excluded.brand,
-                    vendor = excluded.vendor,
-                    wholesale_cost = excluded.wholesale_cost,
-                    buy_box_price = excluded.buy_box_price,
-                    net_profit = excluded.net_profit,
-                    roi_pct = excluded.roi_pct,
-                    roi_percent = excluded.roi_percent,
-                    sales_rank = COALESCE(NULLIF(excluded.sales_rank, 0), verified_deals.sales_rank),
-                    monthly_velocity = MAX(excluded.monthly_velocity, COALESCE(verified_deals.monthly_velocity, 0)),
-                    monthly_profit_pool = excluded.monthly_profit_pool,
-                    notes = excluded.notes,
-                    direct_url = COALESCE(NULLIF(excluded.direct_url, ''), verified_deals.direct_url),
-                    status = CASE WHEN verified_deals.status = 'REJECTED' THEN 'REJECTED' ELSE 'ACTIVE' END,
-                    updated_at = excluded.updated_at
-            """, (
-                asin,
-                title,
-                brand,
-                best_offer["sku"]["vendor"],
-                best_offer["bundle_cogs"],
-                bb,
-                best_offer["net_profit"],
-                best_offer["roi_pct"],
-                best_offer["roi_pct"],
-                rank,
-                vel,
-                monthly_pool,
-                notes,
-                best_offer["sku"]["direct_url"],
-                now_iso,
-            ))
+    execute_write_with_retry(conn, _init_and_prune)
 
-            if "matched_vendor" in cand_cols and "wholesale_cost" in cand_cols:
-                cur.execute("""
-                    UPDATE candidate_cache
-                    SET matched_vendor = ?, wholesale_cost = ?
-                    WHERE asin = ?
-                """, (best_offer["sku"]["vendor"], best_offer["bundle_cogs"], asin))
+    cur = conn.cursor()
+    already_synced: Set[str] = {
+        str(r[0]).strip().upper()
+        for r in cur.execute("SELECT asin FROM sheet_synced_leads").fetchall()
+        if r and r[0]
+    }
 
-            matched_updates += 1
+    leads_by_asin: Dict[str, Dict[str, Any]] = {}
 
-        conn.commit()
-        conn.close()
-        logger.info(
-            f"Cross-catalog match pass complete: {matched_updates:,} high-velocity matches upserted "
-            f"(skipped {skipped_low_velocity:,} below {MIN_MONTHLY_VELOCITY} u/mo or ${MIN_MONTHLY_PROFIT_POOL:.0f}/mo pool)."
+    vd_rows = cur.execute("SELECT * FROM verified_deals ORDER BY monthly_profit_pool DESC").fetchall()
+    vd_col_names = [d[0] for d in cur.description]
+
+    for raw_row in vd_rows:
+        r = dict(zip(vd_col_names, raw_row))
+        asin = str(r.get("asin") or "").strip().upper()
+        if len(asin) != 10 or asin in BLOCKED_ASINS:
+            continue
+        status_up = str(r.get("status") or "").strip().upper()
+        if status_up not in ("QUALIFIED", "ACTIVE", "READY_TO_BUY", "READY FOR ORDER", "VERIFY_GRAINGER_CART"):
+            continue
+        brand = str(r.get("brand") or "").strip()
+        if not brand or brand.upper() in blocked_brands:
+            continue
+        title = str(r.get("title") or "").strip()
+        if not title or any(term in title.lower() for term in BLOCKED_TITLE_TERMS):
+            continue
+
+        vel = int(r.get("monthly_velocity") or 0)
+        net = float(r.get("net_profit") or 0.0)
+        comp_fba = int(r.get("competitive_fba") or 0)
+        our_share = int(r.get("our_share_velocity") or max(1, round(vel / float(max(2, comp_fba + 1)))))
+        your_monthly_pool = round(our_share * net, 2)
+
+        if vel < int(MIN_MONTHLY_VELOCITY) or net < float(MIN_UNIT_NET_PROFIT) or your_monthly_pool < float(MIN_MONTHLY_PROFIT_POOL):
+            continue
+
+        vendor = normalize_vendor_name(str(r.get("vendor") or ""))
+        if not is_verified_vendor(vendor):
+            vendor = "Unmapped (Needs Catalog Match)"
+
+        bb = float(r.get("buy_box_price") or 0.0)
+        cogs = float(r.get("wholesale_cost") or 0.0)
+        roi = float(r.get("roi_percent") or r.get("roi_pct") or 0.0)
+        pool = float(r.get("monthly_profit_pool") or round(vel * net, 2))
+        bsr = int(r.get("sales_rank") or 0)
+        mpn = str(r.get("mpn") or "").strip()
+        upc = str(r.get("upc") or "").strip()
+        direct_url = build_direct_vendor_url(vendor, mpn, upc, title, str(r.get("direct_url") or ""))
+
+        leads_by_asin[asin] = {
+            "asin": asin,
+            "title": title,
+            "brand": brand,
+            "confidence_tier": str(r.get("confidence_tier") or "[VERIFIED WHOLESALE]"),
+            "vendor": vendor,
+            "sales_rank": bsr,
+            "monthly_velocity": vel,
+            "competitive_fba": comp_fba,
+            "total_sellers": int(r.get("total_sellers") or 2),
+            "our_share_velocity": our_share,
+            "pack_count": int(r.get("pack_count") or 1),
+            "buy_box_price": round(bb, 2),
+            "wholesale_cost": round(cogs, 2),
+            "net_profit": round(net, 2),
+            "roi_percent": round(roi, 1),
+            "monthly_profit_pool": round(pool, 2),
+            "suggested_order_size": max(10, int(r.get("suggested_order_size") or round(our_share * 0.75))),
+            "order_url": f"https://www.amazon.com/dp/{asin}",
+            "direct_url": direct_url,
+            "seller_check_url": f"https://sellercentral.amazon.com/product-search/search?q={asin}",
+            "seller_approval_url": f"https://sellercentral.amazon.com/hz/approvalrequest/restrictions/approve?asin={asin}",
+            "notes": str(r.get("notes") or f"Your Pool: ${your_monthly_pool:.2f}/mo | Vendor: {vendor}"),
+            "status": "Ready for Order" if is_verified_vendor(vendor) else "Candidate Cache Target",
+            "_priority": 0 if vendor.upper() in PRIORITY_NEW_VENDORS else 1,
+        }
+
+    if len(leads_by_asin) < max_modeled:
+        cc_rows = cur.execute("""
+            SELECT asin, title, brand, upc, mpn, sales_rank, drops_90, monthly_sold,
+                   avg90_bb, current_bb, referral_pct, fba_fee, num_sellers,
+                   amazon_pack_qty, wholesale_cost, matched_vendor, status
+            FROM candidate_cache
+            WHERE COALESCE(current_bb, avg90_bb, 0) >= 13.50
+              AND COALESCE(num_sellers, 0) >= 2
+              AND (COALESCE(monthly_sold, 0) >= ? OR COALESCE(drops_90, 0) >= ?)
+            ORDER BY COALESCE(monthly_sold, drops_90, 0) DESC
+            LIMIT ?
+        """, (int(MIN_MONTHLY_VELOCITY), int(MIN_MONTHLY_VELOCITY * 3), max_modeled * 3)).fetchall()
+
+        for row in cc_rows:
+            if len(leads_by_asin) >= max_modeled:
+                break
+            (
+                asin, title, brand, upc, mpn, bsr, d90, msold,
+                avg90, curr_bb, ref_pct, fba_fee, sellers,
+                pack_qty, w_cost, m_vendor, c_status
+            ) = row
+            asin = str(asin or "").strip().upper()
+            if len(asin) != 10 or asin in leads_by_asin or asin in BLOCKED_ASINS:
+                continue
+            status_up = str(c_status or "").upper()
+            if status_up in ("BLOCKED_IP_BRAND", "REJECTED_IP", "OVERWEIGHT", "POOR_REVIEWS", "HIGH_RETURN_CATEGORY", "PRIVATE_LABEL_TRAP"):
+                continue
+            brand = str(brand or "").strip()
+            if not brand or brand.upper() in blocked_brands:
+                continue
+            title = str(title or "").strip()
+            if not title or any(term in title.lower() for term in BLOCKED_TITLE_TERMS):
+                continue
+
+            bb = round(min(float(curr_bb or avg90 or 0), float(avg90 or curr_bb or 0)), 2)
+            if bb < 13.50:
+                continue
+
+            vel = int(msold or 0) or max(1, round((int(d90 or 0) / 3.0) * 1.15))
+            if vel < int(MIN_MONTHLY_VELOCITY):
+                continue
+
+            sellers = max(2, int(sellers or 2))
+            our_share = round(vel / float(sellers + 1), 1)
+            if our_share < 15.0:
+                continue
+
+            ref = round(bb * float(ref_pct or 0.15), 2)
+            fba = round(float(fba_fee or 4.15), 2)
+            vendor = normalize_vendor_name(str(m_vendor or ""))
+            has_vendor = is_verified_vendor(vendor)
+            cogs = round(float(w_cost), 2) if (has_vendor and w_cost and float(w_cost) > 0.25) else round(bb * 0.42, 2)
+            net = round(bb - ref - fba - cogs, 2)
+            if net < float(MIN_UNIT_NET_PROFIT):
+                continue
+
+            roi = round((net / max(0.01, cogs)) * 100.0, 1)
+            if roi < 18.0:
+                continue
+
+            pool = round(vel * net, 2)
+            our_monthly_profit = round(our_share * net, 2)
+            if our_monthly_profit < float(MIN_MONTHLY_PROFIT_POOL):
+                continue
+
+            vendor_label = vendor if has_vendor else "Unmapped (Needs Catalog Match)"
+            direct_url = build_direct_vendor_url(vendor_label, str(mpn or ""), str(upc or ""), title)
+
+            leads_by_asin[asin] = {
+                "asin": asin,
+                "title": title,
+                "brand": brand,
+                "confidence_tier": "[VERIFIED WHOLESALE]" if has_vendor else "[UNMAPPED CANDIDATE]",
+                "vendor": vendor_label,
+                "sales_rank": int(bsr or 0),
+                "monthly_velocity": vel,
+                "competitive_fba": max(0, sellers - 1),
+                "total_sellers": sellers,
+                "our_share_velocity": max(1, int(round(our_share))),
+                "pack_count": int(pack_qty or 1),
+                "buy_box_price": bb,
+                "wholesale_cost": cogs,
+                "net_profit": net,
+                "roi_percent": roi,
+                "monthly_profit_pool": pool,
+                "suggested_order_size": max(10, int(round(our_share * 0.75))),
+                "order_url": f"https://www.amazon.com/dp/{asin}",
+                "direct_url": direct_url,
+                "seller_check_url": f"https://sellercentral.amazon.com/product-search/search?q={asin}",
+                "seller_approval_url": f"https://sellercentral.amazon.com/hz/approvalrequest/restrictions/approve?asin={asin}",
+                "notes": f"Your Pool: ${our_monthly_profit:.2f}/mo | Share: {our_share:.1f}/mo | UPC: {upc or 'N/A'} | MPN: {mpn or 'N/A'}",
+                "status": "Ready for Order" if has_vendor else "Candidate Cache Target",
+                "_priority": 0 if vendor_label.upper() in PRIORITY_NEW_VENDORS else (1 if has_vendor else 2),
+            }
+
+    all_leads = sorted(
+        leads_by_asin.values(),
+        key=lambda x: (x["_priority"], -x["monthly_profit_pool"]),
+    )
+    for item in all_leads:
+        item.pop("_priority", None)
+
+    if not reset_sync and already_synced:
+        return [
+            l for l in all_leads
+            if l["asin"] not in already_synced or is_verified_vendor(l["vendor"])
+        ]
+
+    return all_leads
+
+
+def post_batch_with_retry(
+    leads: List[Dict[str, Any]],
+    is_last: bool,
+    replace_existing: bool = False,
+    max_retries: int = 8,
+) -> bool:
+    payload = {
+        "action": "RESET_SYNC" if replace_existing else "APPEND_LEADS",
+        "replace_existing": replace_existing,
+        "clear_existing": replace_existing,
+        "preserve_formulas": True,
+        "preserve_tab_order": True,
+        "sort_ungated_roi": True,
+        "leads": leads,
+        "skip_sync": not is_last,
+    }
+    for attempt in range(1, max_retries + 1):
+        try:
+            resp = requests.post(WEBHOOK_URL, json=payload, timeout=180, allow_redirects=True)
+            txt = (resp.text or "").strip()
+            if resp.status_code == 200 and txt.startswith("{"):
+                data = resp.json()
+                if data.get("status") in ("ok", "success", "online"):
+                    return True
+            wait_s = min(60, 8 * attempt)
+            print(f"  [WARN] Apps Script rate-limit/HTML response (attempt {attempt}/{max_retries}); retrying in {wait_s}s...", flush=True)
+            time.sleep(wait_s)
+        except Exception as exc:
+            wait_s = min(60, 8 * attempt)
+            print(f"  [WARN] Webhook POST error ({exc}) (attempt {attempt}/{max_retries}); retrying in {wait_s}s...", flush=True)
+            time.sleep(wait_s)
+    return False
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Push full qualified & modeled backlog to Google Sheets (v20.73)")
+    parser.add_argument("--batch-size", type=int, default=75, help="Rows per Apps Script webhook batch (capped at 75)")
+    parser.add_argument("--max-modeled", type=int, default=10500, help="Maximum total leads to collect and push")
+    parser.add_argument("--max-leads", type=int, default=None, help="Alias for --max-modeled from legacy callers")
+    parser.add_argument("--skip-first", type=int, default=0, help="Skip first N leads when resuming")
+    parser.add_argument("--reset-sync", action="store_true", help="Clear sheet_synced_leads and force full re-sync")
+    parser.add_argument("--purge-sheet", action="store_true", help="Wipe old low-velocity rows from Google Sheet on Batch 1")
+    args = parser.parse_args()
+
+    proc_lock = open(PROCESS_LOCK, "w")
+    try:
+        fcntl.flock(proc_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("[INFO] Another push_full_backlog_to_sheet.py instance is already running; exiting.", flush=True)
+        proc_lock.close()
+        return
+
+    try:
+        safe_batch_size = min(75, max(1, args.batch_size))
+        effective_max = args.max_leads if args.max_leads is not None else args.max_modeled
+        force_reset = args.reset_sync or args.purge_sheet
+
+        if not WEBHOOK_URL:
+            print("[ERROR] SHEET_WEBHOOK_URL / BUY_LIST_WEBHOOK_URL not configured.", flush=True)
+            sys.exit(1)
+
+        conn = get_db_connection()
+        leads = collect_backlog_leads(conn, max_modeled=effective_max, reset_sync=force_reset)
+        if args.skip_first > 0:
+            leads = leads[args.skip_first:]
+
+        total = len(leads)
+        print(
+            f"[INFO] Collected {total:,} high-velocity leads (>={MIN_MONTHLY_VELOCITY} u/mo & >=${MIN_MONTHLY_PROFIT_POOL:.0f}/mo pool). "
+            f"Pushing in batches of {safe_batch_size} (purge_sheet={args.purge_sheet})...",
+            flush=True,
         )
-        return matched_updates
+        if total == 0:
+            conn.close()
+            return
+
+        lock_fp = open(WEBHOOK_LOCK, "w")
+        fcntl.flock(lock_fp, fcntl.LOCK_EX)
+        pushed = 0
+        try:
+            now_ts = int(time.time())
+            for i in range(0, total, safe_batch_size):
+                batch = leads[i : i + safe_batch_size]
+                is_first = (i == 0)
+                is_last = (i + safe_batch_size) >= total
+                batch_num = (i // safe_batch_size) + 1
+                total_batches = math.ceil(total / safe_batch_size)
+
+                ok = post_batch_with_retry(
+                    batch,
+                    is_last=is_last,
+                    replace_existing=(args.purge_sheet and is_first),
+                )
+                if ok:
+                    rows_to_mark = [(item["asin"], now_ts) for item in batch]
+                    execute_write_with_retry(
+                        conn,
+                        lambda c: c.executemany(
+                            "INSERT OR REPLACE INTO sheet_synced_leads (asin, synced_at) VALUES (?, ?)",
+                            rows_to_mark,
+                        ),
+                    )
+                    pushed += len(batch)
+                    print(f"  [OK] Batch {batch_num}/{total_batches} synced ({pushed:,}/{total:,} leads)", flush=True)
+                else:
+                    print(f"  [ERR] Batch {batch_num}/{total_batches} failed after retries.", flush=True)
+                time.sleep(2.5)
+        finally:
+            try:
+                fcntl.flock(lock_fp, fcntl.LOCK_UN)
+                lock_fp.close()
+            except Exception:
+                pass
+            conn.close()
+
+        print(f"[DONE] Backlog push complete: {pushed:,}/{total:,} leads synced to Google Sheet.", flush=True)
     finally:
         try:
-            fcntl.flock(lock_fp, fcntl.LOCK_UN)
-            lock_fp.close()
+            fcntl.flock(proc_lock, fcntl.LOCK_UN)
+            proc_lock.close()
         except Exception:
             pass
 
 
-def run_daemon(interval_seconds: int = 1800) -> None:
-    logger.info(f"Auto Cross-Catalog Matcher Daemon v2.7 ACTIVE (interval: {interval_seconds}s)...")
-    while True:
-        try:
-            run_cross_catalog_match()
-            time.sleep(interval_seconds)
-        except KeyboardInterrupt:
-            break
-        except Exception as e:
-            logger.error(f"Cross-catalog matcher error: {e}")
-            time.sleep(30)
-
-
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Universal Cross-Catalog Matcher Daemon")
-    parser.add_argument("--run-once", action="store_true", help="Run a single match pass and exit")
-    parser.add_argument("--interval", type=int, default=1800, help="Loop interval in seconds")
-    args = parser.parse_args()
-
-    if args.run_once:
-        run_cross_catalog_match()
-    else:
-        run_daemon(interval_seconds=args.interval)
+    main()
