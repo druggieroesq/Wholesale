@@ -1,31 +1,29 @@
 #!/usr/bin/env python3
 """
-tools/push_full_backlog_to_sheet.py (v20.74 — Preserve Manual-Review Integrity Leads + 60 u/mo & $500/Mo Gate)
--------------------------------------------------------------------------------------------------------------
-- Enforces single-instance execution via `/tmp/push_full_backlog.lock` so duplicate spawns exit immediately.
+tools/push_full_backlog_to_sheet.py (v20.75 — Preserves NEEDS_KEEPA_HYDRATION + All 18 Distributors)
+-----------------------------------------------------------------------------------------------------
+- Protects `NEEDS_KEEPA_HYDRATION` rows from pruning during sheet syncs.
 - Hard-codes MIN_MONTHLY_VELOCITY (60 u/mo), MIN_UNIT_NET_PROFIT ($3.00/u), and MIN_MONTHLY_PROFIT_POOL
   ($500.00/mo on our rotational share) across both `verified_deals` and `candidate_cache`.
-- Preserves `MANUAL_REVIEW` rows (leads flagged by verify_catalog_match_integrity.py) as
-  `[LOW SCORE - MANUAL MATCH]` ranked below `[VERIFIED WHOLESALE]` rows so zero leads are lost.
-- Supports `--purge-sheet` to wipe stale low-velocity rows from Google Sheets on Batch 1
-  (`replace_existing: true`) and repopulate cleanly with only qualifying high-velocity deals.
+- Preserves `MANUAL_REVIEW` rows as `[LOW SCORE - MANUAL MATCH]` ranked below `[VERIFIED WHOLESALE]`.
 - Coordinates via `/tmp/sheet_webhook.lock` and caps batch size to <= 75 rows.
 """
 
-import os
-import re
-import sys
-import json
-import time
-import math
-import fcntl
-import random
 import argparse
+import fcntl
+import json
+import math
+import os
+import random
+import re
 import sqlite3
+import sys
+import time
 import urllib.parse
-import requests
 from pathlib import Path
 from typing import Any, Dict, List, Set
+
+import requests
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -162,6 +160,14 @@ def normalize_vendor_name(vendor: str) -> str:
         return "FRONTIER CO-OP"
     if v.upper() in ("MARLO BEAUTY", "MARLO BEAUTY SUPPLY"):
         return "MARLO BEAUTY SUPPLY"
+    if v.upper() in ("MIDLAND", "MIDLAND METAL"):
+        return "MIDLAND METAL"
+    if v.upper() in ("MOTION", "MOTION INDUSTRIES"):
+        return "MOTION INDUSTRIES"
+    if v.upper() in ("GLOBAL", "GLOBAL INDUSTRIAL"):
+        return "GLOBAL INDUSTRIAL"
+    if v.upper() in ("MSC", "MSC DIRECT"):
+        return "MSC DIRECT"
     return v
 
 
@@ -243,7 +249,8 @@ def collect_backlog_leads(
         c.execute("""
             UPDATE verified_deals
             SET status = 'LOW_VELOCITY_PRUNED'
-            WHERE status IN ('ACTIVE', 'QUALIFIED', 'READY_TO_BUY', 'READY FOR ORDER', 'MANUAL_REVIEW')
+            WHERE status IN ('ACTIVE', 'QUALIFIED', 'READY_TO_BUY', 'READY FOR ORDER')
+              AND COALESCE(monthly_velocity, 0) > 0
               AND (
                   COALESCE(monthly_velocity, 0) < ?
                   OR COALESCE(net_profit, 0) < ?
@@ -495,7 +502,7 @@ def post_batch_with_retry(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Push full qualified & modeled backlog to Google Sheets (v20.74)")
+    parser = argparse.ArgumentParser(description="Push full qualified & modeled backlog to Google Sheets (v20.75)")
     parser.add_argument("--batch-size", type=int, default=75, help="Rows per Apps Script webhook batch (capped at 75)")
     parser.add_argument("--max-modeled", type=int, default=10500, help="Maximum total leads to collect and push")
     parser.add_argument("--max-leads", type=int, default=None, help="Alias for --max-modeled from legacy callers")
