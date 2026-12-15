@@ -2,26 +2,26 @@
 """
 config.py
 ---------
-Master Wholesale MRO & Beauty Sourcing Configuration (v17.0 Proximity Sourcing Master).
+Master Wholesale MRO & Beauty Sourcing Configuration (v18.0 High-Velocity & $500/Mo Hard Hurdle).
 Enforces:
 1. Strict Distributor-to-FC Proximity Routing (`get_logistics_profile`):
-   * BCI -> Makki Prep (Harrisburg, PA) [Northeast Corridor - MDT1/PHL7]
-   * Marlo Beauty & JB Tools -> Detroit Area 3PL Partner (Southeast MI) [Midwest - DET1/DET2]
-   * Grainger & Ferguson -> South FL Local Hub (Fort Lauderdale / Pompano Beach, FL) [South FL - MIA1/FLL1]
-   * Unmatched / Target Acquisitions -> Direct Manufacturer / Local Hub (Proximity Matching Required)
+  - BCI -> Makki Prep (Harrisburg, PA) [Northeast Corridor - MDT1/PHL7]
+  - Marlo Beauty & JB Tools -> Detroit Area 3PL Partner (Southeast MI) [Midwest - DET1/DET2]
+  - Grainger & Ferguson -> South FL Local Hub (Fort Lauderdale / Pompano Beach, FL) [South FL - MIA1/FLL1]
+  - Unmatched / Target Acquisitions -> Direct Manufacturer / Local Hub (Proximity Matching Required)
 2. Continuous Velocity Engine (`calculate_continuous_velocity`):
-   Blends graph activity (Keepa drops) with power-law BSR curves to prevent flat plateaus.
-3. Dynamic Velocity-Tiered Profit Hurdle (`get_dynamic_profit_hurdle`):
-   * High Velocity (>= 100 units/mo): $350.00/mo minimum net profit pool.
-   * Mid Velocity (50-99 units/mo): $500.00/mo minimum net profit pool.
-   * Low Velocity (< 50 units/mo): $750.00/mo minimum net profit pool.
+   Blends graph activity (Keepa drops) with power-law BSR curves; hard minimum 60 units/mo.
+3. Hard-Coded Velocity & Profit Pool Floor (`get_dynamic_profit_hurdle`):
+  - Rejects any SKU with total monthly velocity < 60 units/mo.
+  - Enforces a strict $500.00/mo minimum net profit pool across all qualifying tiers.
+  - Enforces MIN_UNIT_NET_PROFIT = $3.00/unit minimum net profit.
 4. Rotational Velocity Allocation (`validate_fba_competition`):
-   * 0 Competitors: 100% Buy Box share.
-   * 1 Competitor: 50% Rotational split (Velocity / 2).
-   * 2 to 5 Competitors: Velocity / (comp + 1).
-   * Max 5 FBA sellers allowed.
+  - 0 Competitors: 100% Buy Box share.
+  - 1 Competitor: 50% Rotational split (Velocity / 2).
+  - 2 to 5 Competitors: Velocity / (comp + 1).
+  - Max 5 FBA sellers allowed; hard minimum 60 total units/mo.
 5. Turnaround Ceiling:
-   * Hard Ceiling: MAX_DAYS_TO_FBA = 20 days.
+  - Hard Ceiling: MAX_DAYS_TO_FBA = 20 days.
 """
 
 import os
@@ -32,6 +32,7 @@ FALLBACK_WEBHOOK_URL = (
     "https://script.google.com/macros/s/"
     "AKfycbwwRsM3DWfYtE0D_Tr6cmayvo-twV8gXMLo0MzT8bvqbqsIRFbWIJpoQRW7TzDcxR9Y/exec"
 )
+
 
 def get_verified_webhook_url() -> str:
     url = (
@@ -44,8 +45,10 @@ def get_verified_webhook_url() -> str:
     return url
 
 
-# CORE GLOBAL HURDLES & LOGISTICS LIMITS
-MIN_MONTHLY_PROFIT_POOL = 750.00
+# CORE GLOBAL HURDLES & LOGISTICS LIMITS (HARD-CODED HIGH-VELOCITY / $500+ POOL GATE)
+MIN_MONTHLY_VELOCITY = 60
+MIN_MONTHLY_PROFIT_POOL = 500.00
+MIN_UNIT_NET_PROFIT = 3.00
 MAX_DAYS_TO_FBA = 20
 MAX_COMPETITIVE_FBA = 5
 
@@ -143,9 +146,10 @@ def estimate_days_to_fba(vendor_name: str, is_hazmat: bool = False, pack_qty: in
 def calculate_continuous_velocity(sales_rank: int, drops_30: int = 0, drops_90: int = 0, monthly_sold: int = 0) -> int:
     """
     Computes natural, realistic sales velocity using continuous power-law modeling
-    blended with BSR drop frequency. Avoids discrete plateau steps (e.g., flat 1200).
+    blended with BSR drop frequency. Returns actual calculated units without inflating
+    slow movers above the 60 u/mo hard gate.
     """
-    if monthly_sold and monthly_sold >= 30 and monthly_sold != 1200:
+    if monthly_sold and monthly_sold >= 1 and monthly_sold != 1200:
         return int(monthly_sold)
 
     d30 = max(0, int(drops_30 or 0))
@@ -166,37 +170,37 @@ def calculate_continuous_velocity(sales_rank: int, drops_30: int = 0, drops_90: 
         rank_est = min(rank_est, activity_units * 1.5)
 
     blended = (activity_units * 0.55) + (rank_est * 0.45)
-    return max(30, int(round(blended)))
+    return max(1, int(round(blended)))
 
 
 def get_dynamic_profit_hurdle(total_velocity: float) -> float:
     """
-    Tiered minimum net profit pool:
-    - >= 100 units/mo: $350.00/mo minimum net profit pool
-    - 50-99 units/mo: $500.00/mo minimum net profit pool
-    - < 50 units/mo: $750.00/mo minimum net profit pool
+    Hard-coded minimum net profit pool:
+    - Rejects < 60 units/mo (returns unreachable sentinel $999,999.00)
+    - 60-99 units/mo: $650.00/mo minimum net profit pool
+    - >= 100 units/mo: $500.00/mo minimum net profit pool
     """
     v = float(total_velocity or 0.0)
-    if v >= 100.0:
-        return 350.00
-    elif v >= 50.0:
-        return 500.00
-    return 750.00
+    if v < float(MIN_MONTHLY_VELOCITY):
+        return 999999.00
+    if v < 100.0:
+        return 650.00
+    return float(MIN_MONTHLY_PROFIT_POOL)
 
 
 def calculate_sliding_profit_floor(velocity: float) -> Tuple[float, float]:
     """
     Dynamic profit and ROI hurdles:
-    - Velocity <= 50 units/mo: $8.00 floor, 55.0% min ROI
+    - Velocity <= 60 units/mo: $8.00 floor, 55.0% min ROI
     - Velocity >= 500 units/mo: $4.50 floor, 40.0% min ROI
     """
     v = float(velocity or 0.0)
-    if v <= 50.0:
+    if v <= 60.0:
         return 8.00, 55.0
     elif v >= 500.0:
         return 4.50, 40.0
 
-    steps = int((v - 50.0) // 50.0)
+    steps = int((v - 60.0) // 50.0)
     profit_floor = max(4.50, 8.00 - (steps * 0.40))
 
     if v <= 300.0:
@@ -209,11 +213,11 @@ def calculate_sliding_profit_floor(velocity: float) -> Tuple[float, float]:
 
 def validate_fba_competition(monthly_sales: int, competitive_fba: int) -> Tuple[bool, str, float]:
     """
-    Rotational sales validation:
+    Rotational sales validation with hard 60 u/mo minimum velocity floor:
     - 0 Competitors: 100% share (Total Velocity / 1)
     - 1 Competitor: 50% split (Total Velocity / 2)
     - 2-5 Competitors: Total Velocity / (comp + 1)
-    - Rejects anything > 5 competitors or total monthly sales < 30 units/mo.
+    - Rejects anything > 5 competitors or total monthly sales < 60 units/mo.
     """
     comp = max(0, int(competitive_fba or 0))
     sales = int(monthly_sales or 0)
@@ -224,8 +228,8 @@ def validate_fba_competition(monthly_sales: int, competitive_fba: int) -> Tuple[
     total_rotation = comp + 1
     our_share = round(sales / total_rotation, 1)
 
-    if sales < 30:
-        return False, f"Monthly velocity {sales} below absolute 30 u/mo minimum", 0.0
+    if sales < MIN_MONTHLY_VELOCITY:
+        return False, f"Monthly velocity {sales} below hard {MIN_MONTHLY_VELOCITY} u/mo minimum", 0.0
 
     if sales <= 249:
         if comp > 3:
