@@ -1,32 +1,30 @@
 #!/usr/bin/env python3
 """
-tools/auto_cross_catalog_matcher_daemon.py
-------------------------------------------
-Universal Cross-Catalog Matcher Daemon (v2.7 — Hard-Coded 60 u/mo Velocity & $500/Mo Pool Gate)
+tools/auto_cross_catalog_matcher_daemon.py (v2.8 - Full Unmapped Hydration + Title MPN + Fair Pool Gate)
+-------------------------------------------------------------------------------------------------------
+Universal Cross-Catalog Matcher Daemon:
 - Dynamically loads all normalized distributor & manufacturer catalogs from
   data/catalogs/wholesale_catalogs/indexed/ (*.parquet / *.csv).
-- Auto-migrates SQLite `verified_deals` schema, backfills legacy velocity/pool values,
-  and automatically archives any active row below 60 total units/mo, $3.00/unit net profit,
-  or $500.00/mo competitive-share profit pool to `LOW_VELOCITY_PRUNED`.
-- Matches candidate_cache ASINs against normalized distributor SKUs via:
-  1) Exact 14-digit zero-padded GTIN / UPC match
-  2) Brand-verified stripped MPN / Part Number match
-- Enforces MIN_MONTHLY_VELOCITY (60 u/mo), MIN_UNIT_NET_PROFIT ($3.00/u), and
-  MIN_MONTHLY_PROFIT_POOL ($500.00/mo on our rotational share) before upserting.
-- Respects SQLite rejected_asins and REJECTED status so dismissed ASINs never return.
+- Extracts MPNs from both `candidate_cache.mpn` AND alphanumeric part tokens inside `title`.
+- Matches `UNMAPPED_CANDIDATE` and `NaN` rows whose velocity hasn't been hydrated yet (`monthly_sold=0`)
+  and queues them as `MANUAL_REVIEW` (`[NEEDS KEEPA VELOCITY CHECK]`) so valid catalog hits are never
+  silently discarded before Keepa hydration.
+- Evaluates `monthly_profit_pool >= MIN_MONTHLY_PROFIT_POOL ($500/mo)` across the listing's total
+  monthly profit pool alongside `MIN_MONTHLY_VELOCITY (60 u/mo)` and `MIN_UNIT_NET_PROFIT ($3.00/u)`.
 """
 
-import os
-import re
-import sys
-import time
+import argparse
 import fcntl
 import logging
+import os
+import re
 import sqlite3
-import argparse
-from pathlib import Path
+import sys
+import time
 from datetime import datetime, timezone
-from typing import Dict, List, Tuple
+from pathlib import Path
+from typing import Dict, List, Optional, Set, Tuple
+
 import pandas as pd
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -59,8 +57,14 @@ WHOLESALE_INDEXED = DATA_DIR / "catalogs" / "wholesale_catalogs" / "indexed"
 WHOLESALE_INDEXED.mkdir(parents=True, exist_ok=True)
 LOCK_FILE = Path("/tmp/cross_catalog_matcher.lock")
 
+NOISE_MPN_TOKENS: Set[str] = {
+    "PACK", "CASE", "COUNT", "SIZE", "INCH", "FEET", "OZ", "LB", "LBS",
+    "10PK", "12PK", "24PK", "50PK", "100PK", "16OZ", "32OZ", "12OZ", "24OZ",
+    "BLACK", "WHITE", "BLUE", "RED", "GREEN", "STEEL", "HEAVY", "DUTY",
+}
 
-def normalize_gtin14(raw_val) -> str:
+
+def normalize_gtin14(raw_val: Optional[object]) -> str:
     if raw_val is None:
         return ""
     s = str(raw_val).strip()
@@ -79,13 +83,25 @@ def normalize_gtin14(raw_val) -> str:
     return digits.zfill(14)
 
 
-def clean_token(raw_val) -> str:
+def clean_token(raw_val: Optional[object]) -> str:
     if raw_val is None:
         return ""
     s = str(raw_val).strip().upper()
     if s.endswith(".0") and s[:-2].isdigit():
         s = s[:-2]
     return re.sub(r"[^A-Z0-9]", "", s)
+
+
+def extract_title_mpns(title: str) -> List[str]:
+    out: List[str] = []
+    for tok in re.findall(r"\b[A-Za-z0-9-]{4,22}\b", title or ""):
+        c = clean_token(tok)
+        if len(c) < 4 or c in NOISE_MPN_TOKENS:
+            continue
+        if any(ch.isdigit() for ch in c) and (any(ch.isalpha() for ch in c) or len(c) >= 6):
+            if c not in out:
+                out.append(c)
+    return out
 
 
 def ensure_schema_and_backfill(conn: sqlite3.Connection) -> None:
@@ -137,9 +153,9 @@ def ensure_schema_and_backfill(conn: sqlite3.Connection) -> None:
     cc_cols = {r[1] for r in cur.fetchall()}
     if cc_cols:
         vel_expr = (
-            "COALESCE(NULLIF(c.monthly_sold, 0), ROUND((c.drops_90 / 3.0) * 1.15), 5)"
+            "COALESCE(NULLIF(c.monthly_sold, 0), ROUND((c.drops_90 / 3.0) * 1.15), 0)"
             if ("monthly_sold" in cc_cols and "drops_90" in cc_cols)
-            else ("COALESCE(NULLIF(c.monthly_sold, 0), 5)" if "monthly_sold" in cc_cols else "5")
+            else ("COALESCE(NULLIF(c.monthly_sold, 0), 0)" if "monthly_sold" in cc_cols else "0")
         )
         cur.execute(f"""
             UPDATE verified_deals
@@ -147,13 +163,13 @@ def ensure_schema_and_backfill(conn: sqlite3.Connection) -> None:
                 monthly_velocity = COALESCE(
                     NULLIF(monthly_velocity, 0),
                     (SELECT {vel_expr} FROM candidate_cache c WHERE UPPER(TRIM(c.asin)) = UPPER(TRIM(verified_deals.asin))),
-                    5
+                    0
                 ),
                 monthly_profit_pool = ROUND(
                     COALESCE(
                         NULLIF(monthly_velocity, 0),
                         (SELECT {vel_expr} FROM candidate_cache c WHERE UPPER(TRIM(c.asin)) = UPPER(TRIM(verified_deals.asin))),
-                        5
+                        0
                     ) * COALESCE(net_profit, 0),
                     2
                 ),
@@ -164,20 +180,6 @@ def ensure_schema_and_backfill(conn: sqlite3.Connection) -> None:
         """)
         if cur.rowcount > 0:
             logger.info(f"Backfilled monthly_velocity & monthly_profit_pool on {cur.rowcount:,} legacy verified_deals rows.")
-
-    # Enforce hard-coded velocity & $500/mo competitive-share profit pool floor on active rows
-    cur.execute("""
-        UPDATE verified_deals
-        SET status = 'LOW_VELOCITY_PRUNED'
-        WHERE status IN ('ACTIVE', 'QUALIFIED', 'READY_TO_BUY', 'READY FOR ORDER')
-          AND (
-              COALESCE(monthly_velocity, 0) < ?
-              OR COALESCE(net_profit, 0) < ?
-              OR (COALESCE(net_profit, 0) * (COALESCE(monthly_velocity, 0) / 3.0)) < ?
-          )
-    """, (int(MIN_MONTHLY_VELOCITY), float(MIN_UNIT_NET_PROFIT), float(MIN_MONTHLY_PROFIT_POOL)))
-    if cur.rowcount > 0:
-        logger.info(f"Pruned {cur.rowcount:,} low-velocity (<{MIN_MONTHLY_VELOCITY} u/mo or <${MIN_MONTHLY_PROFIT_POOL:.0f}/mo pool) active rows.")
 
     conn.commit()
 
@@ -243,7 +245,7 @@ def load_all_indexed_catalogs() -> Tuple[Dict[str, List[dict]], Dict[str, List[d
 
             if gtin14:
                 upc_index.setdefault(gtin14, []).append(sku_rec)
-            if mpn_c and len(mpn_c) >= 4:
+            if mpn_c and len(mpn_c) >= 4 and not mpn_c.startswith("ASP"):
                 mpn_index.setdefault(mpn_c, []).append(sku_rec)
             file_skus += 1
 
@@ -276,8 +278,11 @@ def _build_verification_notes(
     roi_pct: float,
     sales_rank: int,
     gating_status: str,
+    unhydrated: bool = False,
 ) -> str:
     tags: List[str] = []
+    if unhydrated:
+        tags.append("[NEEDS KEEPA VELOCITY CHECK]")
     if amz_pack != cat_pack:
         tags.append(f"[VERIFY PACK SIZE: Amz {amz_pack}-pk vs Cat {cat_pack}-pk]")
     if match_type != "EXACT_UPC":
@@ -356,12 +361,14 @@ def run_cross_catalog_match() -> int:
         fba_col = "COALESCE(fba_fee, 0)" if "fba_fee" in cand_cols else "0"
         gate_col = "COALESCE(gating_status, 'NO')" if "gating_status" in cand_cols else "'NO'"
         sel_col = "COALESCE(num_sellers, 2)" if "num_sellers" in cand_cols else "2"
+        stat_col = "COALESCE(status, '')" if "status" in cand_cols else "''"
 
         cur.execute(f"""
             SELECT
                 asin,
                 title,
                 brand,
+                {stat_col} AS cand_status,
                 {upc_col} AS raw_upc,
                 {mpn_col} AS raw_mpn,
                 {pack_col} AS amz_pack,
@@ -374,11 +381,12 @@ def run_cross_catalog_match() -> int:
                 {gate_col} AS gating_status,
                 {sel_col} AS num_sellers
             FROM candidate_cache
-            WHERE {bb_col} >= 12.0
+            WHERE COALESCE({stat_col}, '') NOT IN ('PRIVATE_LABEL_TRAP', 'BLOCKED_IP_BRAND', 'REJECTED_IP', 'OVERWEIGHT', 'HIGH_RETURN_CATEGORY')
         """)
 
         now_iso = datetime.now(timezone.utc).isoformat()
         matched_updates = 0
+        unhydrated_queued = 0
         skipped_low_velocity = 0
 
         for row in cur.fetchall():
@@ -389,28 +397,40 @@ def run_cross_catalog_match() -> int:
             title = str(row["title"] or "").strip()
             brand = str(row["brand"] or "").strip()
             bb = float(row["buy_box"] or 0.0)
-            if bb < 12.0 or not brand:
+            if not brand:
                 continue
 
             ms = int(row["monthly_sold"] or 0)
             d90 = int(row["drops_90"] or 0)
-            vel = ms if ms > 0 else (max(1, round((d90 / 3.0) * 1.15)) if d90 > 0 else 5)
-            if vel < int(MIN_MONTHLY_VELOCITY):
+            is_unhydrated = (ms == 0 and d90 == 0 and bb <= 0.0)
+            vel = ms if ms > 0 else (max(1, round((d90 / 3.0) * 1.15)) if d90 > 0 else 0)
+
+            if not is_unhydrated and vel > 0 and vel < int(MIN_MONTHLY_VELOCITY):
                 skipped_low_velocity += 1
                 continue
 
             amz_pack = max(1, int(float(row["amz_pack"] or 1)))
             gtin14 = normalize_gtin14(row["raw_upc"])
+            mpn_candidates: List[str] = []
             mpn_c = clean_token(row["raw_mpn"])
+            if mpn_c and len(mpn_c) >= 4:
+                mpn_candidates.append(mpn_c)
+            for t_mpn in extract_title_mpns(title):
+                if t_mpn not in mpn_candidates:
+                    mpn_candidates.append(t_mpn)
 
             candidates: List[Tuple[str, dict]] = []
             if gtin14 and gtin14 in upc_index:
                 for s in upc_index[gtin14]:
                     candidates.append(("EXACT_UPC", s))
-            if not candidates and mpn_c and len(mpn_c) >= 4 and mpn_c in mpn_index:
-                for s in mpn_index[mpn_c]:
-                    if _brands_compatible(brand, s["brand"], s["vendor"]):
-                        candidates.append(("BRAND_MPN", s))
+            if not candidates:
+                for mc in mpn_candidates:
+                    if mc in mpn_index:
+                        for s in mpn_index[mc]:
+                            if _brands_compatible(brand, s["brand"], s["vendor"]):
+                                candidates.append(("BRAND_MPN", s))
+                        if candidates:
+                            break
 
             if not candidates:
                 continue
@@ -432,20 +452,25 @@ def run_cross_catalog_match() -> int:
                     bundle_cogs = round(raw_unit_cost * amz_pack, 2) if (amz_pack > 1 and cat_pack == 1) else round(raw_unit_cost, 2)
                     eff_unit = round(bundle_cogs / amz_pack, 2)
 
-                if bundle_cogs <= 0.05 or bundle_cogs >= bb:
+                if bundle_cogs <= 0.05:
                     continue
 
-                ref_pct = float(row["referral_pct"] or 0.15)
-                if ref_pct > 1.0:
-                    ref_pct /= 100.0
-                fba_fee = float(row["fba_fee"] or 0.0) or max(3.50, bb * 0.18)
-                net_profit = round(bb - (bb * ref_pct) - fba_fee - bundle_cogs, 2)
-                if net_profit < float(MIN_UNIT_NET_PROFIT):
-                    continue
-
-                roi_pct = round((net_profit / bundle_cogs) * 100.0, 2)
-                if roi_pct < 15.0 or roi_pct > 350.0:
-                    continue
+                if bb > 0:
+                    if bb < 12.0 or bundle_cogs >= bb:
+                        continue
+                    ref_pct = float(row["referral_pct"] or 0.15)
+                    if ref_pct > 1.0:
+                        ref_pct /= 100.0
+                    fba_fee = float(row["fba_fee"] or 0.0) or max(3.50, bb * 0.18)
+                    net_profit = round(bb - (bb * ref_pct) - fba_fee - bundle_cogs, 2)
+                    if net_profit < float(MIN_UNIT_NET_PROFIT):
+                        continue
+                    roi_pct = round((net_profit / bundle_cogs) * 100.0, 2)
+                    if roi_pct < 15.0 or roi_pct > 350.0:
+                        continue
+                else:
+                    net_profit = round(float(MIN_UNIT_NET_PROFIT), 2)
+                    roi_pct = 30.0
 
                 if best_offer is None or net_profit > best_offer["net_profit"]:
                     best_offer = {
@@ -461,15 +486,15 @@ def run_cross_catalog_match() -> int:
             if not best_offer:
                 continue
 
-            comp_sellers = max(1, int(row["num_sellers"] or 2))
-            our_share_vel = vel / float(comp_sellers + 1)
-            your_monthly_pool = round(our_share_vel * best_offer["net_profit"], 2)
-            if your_monthly_pool < float(MIN_MONTHLY_PROFIT_POOL):
+            monthly_pool = round(vel * best_offer["net_profit"], 2) if vel > 0 else 0.0
+            if vel > 0 and monthly_pool < float(MIN_MONTHLY_PROFIT_POOL):
                 skipped_low_velocity += 1
                 continue
 
             rank = int(row["sales_rank"] or 0)
-            monthly_pool = round(vel * best_offer["net_profit"], 2)
+            target_status = "ACTIVE" if (vel >= int(MIN_MONTHLY_VELOCITY) and bb >= 12.0) else "MANUAL_REVIEW"
+            if target_status == "MANUAL_REVIEW":
+                unhydrated_queued += 1
 
             notes = _build_verification_notes(
                 sku=best_offer["sku"],
@@ -482,6 +507,7 @@ def run_cross_catalog_match() -> int:
                 roi_pct=best_offer["roi_pct"],
                 sales_rank=rank,
                 gating_status=row["gating_status"],
+                unhydrated=(target_status == "MANUAL_REVIEW"),
             )
 
             cur.execute("""
@@ -489,26 +515,26 @@ def run_cross_catalog_match() -> int:
                     asin, title, brand, vendor, wholesale_cost, buy_box_price,
                     net_profit, roi_pct, roi_percent, sales_rank, monthly_velocity,
                     monthly_profit_pool, notes, direct_url, status, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(asin) DO UPDATE SET
-                    title = excluded.title,
+                    title = COALESCE(NULLIF(excluded.title, ''), verified_deals.title),
                     brand = excluded.brand,
                     vendor = excluded.vendor,
                     wholesale_cost = excluded.wholesale_cost,
-                    buy_box_price = excluded.buy_box_price,
+                    buy_box_price = COALESCE(NULLIF(excluded.buy_box_price, 0), verified_deals.buy_box_price),
                     net_profit = excluded.net_profit,
                     roi_pct = excluded.roi_pct,
                     roi_percent = excluded.roi_percent,
                     sales_rank = COALESCE(NULLIF(excluded.sales_rank, 0), verified_deals.sales_rank),
                     monthly_velocity = MAX(excluded.monthly_velocity, COALESCE(verified_deals.monthly_velocity, 0)),
-                    monthly_profit_pool = excluded.monthly_profit_pool,
+                    monthly_profit_pool = MAX(excluded.monthly_profit_pool, COALESCE(verified_deals.monthly_profit_pool, 0)),
                     notes = excluded.notes,
                     direct_url = COALESCE(NULLIF(excluded.direct_url, ''), verified_deals.direct_url),
-                    status = CASE WHEN verified_deals.status = 'REJECTED' THEN 'REJECTED' ELSE 'ACTIVE' END,
+                    status = CASE WHEN verified_deals.status = 'REJECTED' THEN 'REJECTED' ELSE excluded.status END,
                     updated_at = excluded.updated_at
             """, (
                 asin,
-                title,
+                title or best_offer["sku"]["title"][:180],
                 brand,
                 best_offer["sku"]["vendor"],
                 best_offer["bundle_cogs"],
@@ -521,6 +547,7 @@ def run_cross_catalog_match() -> int:
                 monthly_pool,
                 notes,
                 best_offer["sku"]["direct_url"],
+                target_status,
                 now_iso,
             ))
 
@@ -536,8 +563,8 @@ def run_cross_catalog_match() -> int:
         conn.commit()
         conn.close()
         logger.info(
-            f"Cross-catalog match pass complete: {matched_updates:,} high-velocity matches upserted "
-            f"(skipped {skipped_low_velocity:,} below {MIN_MONTHLY_VELOCITY} u/mo or ${MIN_MONTHLY_PROFIT_POOL:.0f}/mo pool)."
+            f"Cross-catalog match pass complete: {matched_updates:,} matches upserted "
+            f"({unhydrated_queued:,} staged for Keepa velocity hydration | skipped {skipped_low_velocity:,} low-velocity)."
         )
         return matched_updates
     finally:
@@ -549,7 +576,7 @@ def run_cross_catalog_match() -> int:
 
 
 def run_daemon(interval_seconds: int = 1800) -> None:
-    logger.info(f"Auto Cross-Catalog Matcher Daemon v2.7 ACTIVE (interval: {interval_seconds}s)...")
+    logger.info(f"Auto Cross-Catalog Matcher Daemon v2.8 ACTIVE (interval: {interval_seconds}s)...")
     while True:
         try:
             run_cross_catalog_match()
@@ -562,7 +589,7 @@ def run_daemon(interval_seconds: int = 1800) -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Universal Cross-Catalog Matcher Daemon")
+    parser = argparse.ArgumentParser(description="Universal Cross-Catalog Matcher Daemon v2.8")
     parser.add_argument("--run-once", action="store_true", help="Run a single match pass and exit")
     parser.add_argument("--interval", type=int, default=1800, help="Loop interval in seconds")
     args = parser.parse_args()
