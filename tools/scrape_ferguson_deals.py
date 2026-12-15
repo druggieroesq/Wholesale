@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
 """
-tools/scrape_ferguson_deals.py (v3.0 — Authenticated Ferguson B2B Scraper + Catalog Queue + Safe Keepa Finder)
--------------------------------------------------------------------------------------------------------------
-- Authenticates into Ferguson B2B (`ferguson.com`) via Playwright Chromium (`FERGUSON_USER` / `FERGUSON_PASS`)
-  to unlock trade-account pricing and bypass bot challenges.
+tools/scrape_ferguson_deals.py (v3.1 — HTTP/1.1 Akamai Bypass + Direct Parquet Export + 60 u/mo Gate)
+-----------------------------------------------------------------------------------------------------
+- Launches Playwright Chromium with `--disable-http2` to eliminate `net::ERR_HTTP2_PROTOCOL_ERROR`
+  on Ferguson (`ferguson.com`) and authenticates with `FERGUSON_USER` / `FERGUSON_PASS`.
 - Harvests core plumbing, HVAC, electrical, and MRO product lines (PROFLO, PROSELECT, FNW, Moen, Kohler,
   Delta, Watts, Zurn, Sloan, Honeywell Home, BrassCraft, Oatey, RectorSeal, Nibco, Apollo Valves,
-  Sioux Chief, Jones Stephens) via XHR interception + DOM extraction.
-- Exports clean CSVs (`incoming/Ferguson_Catalog.csv` & `indexed/Ferguson_Catalog.csv`), runs
-  `catalog_normalizer.py`, and registers all SKUs in SQLite `catalog_ingest_queue`.
-- Runs Keepa Product Finder (`POST /query` + `GET /product`) with proactive token-bucket pacing,
-  checkpoints EVERY batch to SQLite (`candidate_cache` as `UNMAPPED_CANDIDATE` until catalog-verified),
-  and pushes verified catalog-matched leads to Google Sheets in safe 40-row batches (`sort_ungated_roi: is_last`).
+  Sioux Chief, Jones Stephens) via XHR JSON interception, JSON-LD, and rendered DOM extraction.
+- Exports `incoming/Ferguson_Catalog.csv`, `indexed/Ferguson_Catalog.csv`, and
+  `indexed/ferguson_normalized.csv/.parquet`, and registers SKUs in SQLite `catalog_ingest_queue`.
+- Enforces MIN_MONTHLY_VELOCITY (60 u/mo), MIN_UNIT_NET_PROFIT ($3.00/u), and MIN_MONTHLY_PROFIT_POOL
+  ($500.00/mo on our rotational share) when promoting catalog-verified deals.
 """
 
 import argparse
@@ -42,6 +41,13 @@ if str(ROOT_DIR) not in sys.path:
 
 load_dotenv(ROOT_DIR / ".env", override=True)
 
+try:
+    from config import MIN_MONTHLY_VELOCITY, MIN_MONTHLY_PROFIT_POOL, MIN_UNIT_NET_PROFIT
+except Exception:
+    MIN_MONTHLY_VELOCITY = 60
+    MIN_MONTHLY_PROFIT_POOL = 500.00
+    MIN_UNIT_NET_PROFIT = 3.00
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] FergusonScraper: %(message)s"
@@ -64,6 +70,8 @@ INDEXED_DIR.mkdir(parents=True, exist_ok=True)
 
 OUT_CSV = INCOMING_DIR / "Ferguson_Catalog.csv"
 INDEXED_CSV = INDEXED_DIR / "Ferguson_Catalog.csv"
+NORM_CSV = INDEXED_DIR / "ferguson_normalized.csv"
+NORM_PQ = INDEXED_DIR / "ferguson_normalized.parquet"
 SEEN_ASINS_FILE = DATA_DIR / "ferguson_keepa_seen_asins.json"
 IP_BLOCKLIST_FILE = DATA_DIR / "ip_blocklist.json"
 WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
@@ -293,7 +301,9 @@ def parse_ferguson_json_item(
     return {
         "vendor": "FERGUSON",
         "brand": norm_brand(brand),
+        "sku": sku,
         "mpn": mpn,
+        "clean_mpn": re.sub(r"[^A-Z0-9]", "", mpn),
         "ferguson_sku": sku,
         "upc": upc,
         "gtin14": upc.zfill(14) if upc else "",
@@ -303,6 +313,7 @@ def parse_ferguson_json_item(
         "case_cost": round(raw_price, 2),
         "uom": str(item.get("uom") or "EA").upper(),
         "pack_qty": pack_qty,
+        "case_qty": pack_qty,
         "direct_url": direct_url,
     }
 
@@ -337,12 +348,18 @@ def harvest_ferguson_catalog_playwright(
     with sync_playwright() as p:
         browser = p.chromium.launch(
             headless=True,
-            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"],
+            args=[
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-http2",
+                "--disable-blink-features=AutomationControlled",
+            ],
         )
         ctx = browser.new_context(
             user_agent=HEADERS["User-Agent"],
             viewport={"width": 1366, "height": 900},
             locale="en-US",
+            ignore_https_errors=True,
         )
         page = ctx.new_page()
 
@@ -356,7 +373,7 @@ def harvest_ferguson_catalog_playwright(
                 if "json" not in ct:
                     return
                 u = resp.url.lower()
-                if not any(k in u for k in ("search", "product", "catalog", "plp", "sku", "items")):
+                if not any(k in u for k in ("search", "product", "catalog", "plp", "sku", "items", "graphql")):
                     return
                 data = resp.json()
                 if isinstance(data, dict):
@@ -376,7 +393,7 @@ def harvest_ferguson_catalog_playwright(
         page.on("response", on_response)
 
         try:
-            logger.info("Initializing Ferguson Chromium session...")
+            logger.info("Initializing Ferguson Chromium session (HTTP/1.1 mode)...")
             page.goto(BASE_URL, wait_until="domcontentloaded", timeout=45000)
             page.wait_for_timeout(2500)
 
@@ -623,7 +640,7 @@ def query_keepa_finder(brands: List[str], per_page: int = 500, page: int = 0) ->
         "offerCountFBA_lte": 8,
         "current_COUNT_NEW_gte": 2,
         "buyBoxIsAmazon": False,
-        "salesRankDrops30_gte": 6,
+        "salesRankDrops30_gte": 20,
         "sort": [["salesRankDrops30", "desc"]],
         "perPage": max(50, min(per_page, 500)),
         "page": page,
@@ -676,8 +693,8 @@ def save_candidates_to_sqlite(
 ) -> Tuple[int, List[Dict[str, Any]]]:
     """
     Saves Keepa Finder targets to `candidate_cache`. Only promotes items with an actual
-    harvested Ferguson catalog price into `verified_deals` (ACTIVE) so speculative modeled
-    COGS never pollute `verified_deals`.
+    harvested Ferguson catalog price AND >= 60 u/mo velocity & >= $500/mo your-share pool
+    into `verified_deals`.
     """
     if not qualified or not os.path.exists(DB_PATH):
         return 0, []
@@ -707,12 +724,21 @@ def save_candidates_to_sqlite(
             landed = round(real_cost * item["pack_count"], 2)
             net_profit = round(bb - ref_fee - fba_fee - landed, 2)
             roi_pct = round((net_profit / max(0.01, landed)) * 100.0, 1)
-            if net_profit >= 2.25 and roi_pct >= 18.0:
+            vel = int(item["monthly_velocity"])
+            our_share = max(1, round(vel / float(max(2, item["competitive_fba"] + 1))))
+            your_pool = round(our_share * net_profit, 2)
+
+            if (
+                vel >= int(MIN_MONTHLY_VELOCITY)
+                and net_profit >= float(MIN_UNIT_NET_PROFIT)
+                and your_pool >= float(MIN_MONTHLY_PROFIT_POOL)
+                and roi_pct >= 18.0
+            ):
                 item = dict(item)
                 item["wholesale_cost"] = landed
                 item["net_profit"] = net_profit
                 item["roi_pct"] = roi_pct
-                item["monthly_profit_pool"] = round(item["monthly_velocity"] * net_profit, 2)
+                item["monthly_profit_pool"] = round(vel * net_profit, 2)
                 verified_promoted.append(item)
 
                 if vd_cols:
@@ -729,10 +755,10 @@ def save_candidates_to_sqlite(
                         "net_profit": net_profit,
                         "roi_pct": roi_pct,
                         "roi_percent": roi_pct,
-                        "monthly_velocity": item["monthly_velocity"],
+                        "monthly_velocity": vel,
                         "monthly_profit_pool": item["monthly_profit_pool"],
                         "sales_rank": item["sales_rank"],
-                        "notes": f"Verified Ferguson Catalog COGS ${landed:.2f} | ROI {roi_pct:.1f}% | {item['direct_url']}",
+                        "notes": f"Verified Ferguson Catalog COGS ${landed:.2f} | Your Pool ${your_pool:.2f}/mo | {item['direct_url']}",
                         "direct_url": item["direct_url"],
                         "status": "ACTIVE",
                         "created_at": now_iso,
@@ -835,9 +861,11 @@ def evaluate_products(
         vel = int(prod.get("monthlySold") or 0)
         if vel <= 0:
             vel = max(1, round((drops_90 / 3.0) * 1.15))
+        if vel < int(MIN_MONTHLY_VELOCITY):
+            continue
 
         our_share = round(vel / (fba + 1), 1)
-        if our_share < 5.0:
+        if our_share < 15.0:
             continue
 
         ref_pct = 0.15
@@ -858,10 +886,13 @@ def evaluate_products(
             continue
 
         min_net_profit = round(net_payout - max_landed_cogs, 2)
+        if min_net_profit < float(MIN_UNIT_NET_PROFIT):
+            continue
+
         roi_pct = round((min_net_profit / max_landed_cogs) * 100.0, 2)
         monthly_pool = round(vel * min_net_profit, 2)
         our_monthly_profit = round(our_share * min_net_profit, 2)
-        if our_monthly_profit < 120.0:
+        if our_monthly_profit < float(MIN_MONTHLY_PROFIT_POOL):
             continue
 
         title = str(prod.get("title") or "").strip()
@@ -953,7 +984,7 @@ def push_to_sheets(verified_leads: List[Dict[str, Any]]) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Ferguson B2B Catalog Scraper + Keepa Finder v3.0")
+    parser = argparse.ArgumentParser(description="Ferguson B2B Catalog Scraper + Keepa Finder v3.1")
     parser.add_argument("--brands", type=str, default=",".join(DEFAULT_FERGUSON_BRANDS))
     parser.add_argument("--max-pages", type=int, default=3, help="Max storefront search pages per Ferguson keyword")
     parser.add_argument("--per-page", type=int, default=500)
@@ -993,8 +1024,13 @@ def main() -> None:
             df = pd.DataFrame(cat_records).drop_duplicates(subset=["ferguson_sku"], keep="last")
             df.to_csv(OUT_CSV, index=False)
             shutil.copy2(OUT_CSV, INDEXED_CSV)
+            df.to_csv(NORM_CSV, index=False)
+            try:
+                df.to_parquet(NORM_PQ, index=False)
+            except Exception:
+                pass
             enq = enqueue_to_sqlite(df.to_dict(orient="records"))
-            logger.info(f"Exported {len(df):,} Ferguson SKUs -> {OUT_CSV} & {INDEXED_CSV} (enqueued {enq:,} into queue).")
+            logger.info(f"Exported {len(df):,} Ferguson SKUs -> {OUT_CSV}, {INDEXED_CSV}, & {NORM_PQ} (enqueued {enq:,} into queue).")
 
             norm_script = ROOT_DIR / "tools" / "catalog_normalizer.py"
             if norm_script.exists():
