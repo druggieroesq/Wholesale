@@ -71,16 +71,39 @@ WEBHOOK_URL = os.getenv(
 ).strip()
 
 SEARCH_TERMS = [
-    "storage bins", "casters wheels", "janitorial supplies", "safety equipment",
-    "packaging shipping supplies", "hvac fans heaters", "plumbing hardware",
-    "electrical supplies", "hand tools", "material handling",
+    "storage bins",
+    "casters wheels",
+    "janitorial supplies",
+    "safety equipment",
+    "packaging shipping supplies",
+    "hvac fans heaters",
+    "plumbing hardware",
+    "electrical supplies",
+    "hand tools",
+    "material handling",
 ]
 
 GLOBAL_MRO_BRANDS = [
-    "Rubbermaid Commercial", "Akro-Mils", "Durham", "Vestil", "Justrite",
-    "Eagle", "Toter", "simplehuman", "New Pig", "3M", "Brady", "Zebra",
-    "GOJO", "Kimberly-Clark", "Tork", "Georgia-Pacific", "Honeywell",
-    "MSA", "Ridgid", "Werner",
+    "Rubbermaid Commercial",
+    "Akro-Mils",
+    "Durham",
+    "Vestil",
+    "Justrite",
+    "Eagle",
+    "Toter",
+    "simplehuman",
+    "New Pig",
+    "3M",
+    "Brady",
+    "Zebra",
+    "GOJO",
+    "Kimberly-Clark",
+    "Tork",
+    "Georgia-Pacific",
+    "Honeywell",
+    "MSA",
+    "Ridgid",
+    "Werner",
 ]
 
 USER_AGENT = (
@@ -166,21 +189,43 @@ def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[D
             return
 
         sku_raw = node.get("sku") or node.get("itemKey") or node.get("productKey") or node.get("partNumber")
-        mpn_raw = node.get("modelNumber") or node.get("mfrPartNumber") or node.get("manufacturerPartNumber") or node.get("mpn") or sku_raw
+        mpn_raw = (
+            node.get("modelNumber")
+            or node.get("mfrPartNumber")
+            or node.get("manufacturerPartNumber")
+            or node.get("mpn")
+            or sku_raw
+        )
         title_raw = node.get("title") or node.get("productTitle") or node.get("name") or node.get("description")
-        price_raw = node.get("customerPrice") or node.get("yourPrice") or node.get("salePrice") or node.get("price") or node.get("listPrice") or node.get("pricing")
+        price_raw = (
+            node.get("customerPrice")
+            or node.get("yourPrice")
+            or node.get("salePrice")
+            or node.get("price")
+            or node.get("listPrice")
+            or node.get("pricing")
+        )
 
         if sku_raw and title_raw and price_raw is not None:
             sku = str(sku_raw).strip().upper()
             mpn = str(mpn_raw or sku).strip().upper()
             title = re.sub(r"\s+", " ", str(title_raw)).strip()
-            brand = str(node.get("brand") or node.get("brandName") or node.get("manufacturer") or node.get("manufacturerName") or (title.split()[0] if title else "")).strip()
+            brand = str(
+                node.get("brand")
+                or node.get("brandName")
+                or node.get("manufacturer")
+                or node.get("manufacturerName")
+                or (title.split()[0] if title else "")
+            ).strip()
             price = parse_price(price_raw)
 
             if len(sku) >= 3 and len(title) >= 5 and 1.0 <= price <= 500.0 and not is_blocked(brand, title, blocked):
                 upc = normalize_upc(node.get("upc") or node.get("gtin") or "")
                 try:
-                    case_qty = max(1, int(float(node.get("packageQuantity") or node.get("pkgQty") or node.get("caseQty") or parse_pack_qty(title))))
+                    case_qty = max(
+                        1,
+                        int(float(node.get("packageQuantity") or node.get("pkgQty") or node.get("caseQty") or parse_pack_qty(title))),
+                    )
                 except Exception:
                     case_qty = parse_pack_qty(title)
                 unit_cost = round(price / case_qty, 4) if case_qty > 1 else round(price, 4)
