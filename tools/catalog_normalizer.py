@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
 """
-tools/catalog_normalizer.py
----------------------------
-Universal Multi-Tab Distributor & Manufacturer Catalog Normalizer (v7.2)
+tools/catalog_normalizer.py (v7.3 - Embedded UPC Extraction + Priority Cost Aliases)
+------------------------------------------------------------------------------------
+Universal Multi-Tab Distributor & Manufacturer Catalog Normalizer:
 - Reads ALL tabs of multi-sheet .xlsx / .xls workbooks (plus .csv / .tsv).
 - Auto-detects header rows (up to row 30) across messy distributor price lists.
-- Normalizes UPC/EAN/GTIN into canonical 14-digit GTINs (preventing scientific notation
-  and missing leading zeros), extracts clean root MPNs, detects pack/case quantities,
-  and outputs <vendor>_normalized.parquet + <vendor>_normalized.csv into
-  data/catalogs/wholesale_catalogs/indexed/.
+- Prioritizes net/wholesale cost columns over retail/list price, extracts 12/13-digit UPCs
+  from both dedicated columns and product titles/SKUs, and outputs `<vendor>_normalized.parquet`
+  and `<vendor>_normalized.csv` into `data/catalogs/wholesale_catalogs/indexed/`.
 """
 
+import logging
 import os
 import re
 import sys
-import logging
 from pathlib import Path
-from typing import Optional, List, Dict
+from typing import Dict, List, Optional
+
 import pandas as pd
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -40,7 +40,7 @@ COLUMN_ALIASES = {
     "upc": [
         "upc", "upc code", "upc #", "upc-a", "upc_a", "ean", "ean-13", "ean13",
         "gtin", "gtin-14", "gtin14", "barcode", "upc/ean", "upc / ean", "item upc",
-        "unit upc", "each upc", "sell upc"
+        "unit upc", "each upc", "sell upc", "case upc"
     ],
     "title": [
         "title", "description", "item description", "product description",
@@ -52,24 +52,24 @@ COLUMN_ALIASES = {
         "vendor", "line", "product line", "make", "supplier"
     ],
     "unit_cost": [
-        "unit cost", "cost", "your cost", "net cost", "net price", "wholesale",
-        "wholesale price", "wholesale cost", "dealer cost", "dealer price",
-        "distributor cost", "price", "each price", "unit price", "sell price",
-        "customer price", "contract price", "ext price", "list price", "jobber"
+        "unit cost", "unit_cost", "wholesale cost", "wholesale_cost", "wholesale price",
+        "net cost", "net price", "your cost", "dealer cost", "dealer price",
+        "distributor cost", "contract price", "each price", "unit price", "cost",
+        "sale price", "promo price", "price", "wholesale", "sell price", "jobber", "list price"
     ],
     "pack_qty": [
-        "pack", "pack qty", "pack size", "case qty", "case pack", "qty per pack",
-        "uom qty", "sell qty", "min qty", "moq", "unit qty", "std pack", "box qty"
+        "pack", "pack qty", "pack_qty", "pack size", "case qty", "case_qty", "case pack",
+        "qty per pack", "uom qty", "sell qty", "min qty", "moq", "unit qty", "std pack", "box qty"
     ],
     "uom": [
         "uom", "unit of measure", "unit", "selling unit", "order unit", "pkg"
     ],
     "in_stock": [
-        "stock", "in stock", "qty available", "available", "avail", "inventory",
+        "stock", "in stock", "in_stock", "qty available", "available", "avail", "inventory",
         "on hand", "status", "availability", "stock status"
     ],
     "direct_url": [
-        "url", "link", "product url", "item url", "direct url", "web link", "href"
+        "url", "link", "product url", "item url", "direct url", "direct_url", "web link", "href"
     ]
 }
 
@@ -93,11 +93,19 @@ def normalize_gtin14(raw_val) -> str:
     if s.endswith(".0"):
         s = s[:-2]
     digits = re.sub(r"\D", "", s)
-    if len(digits) < 8 or len(digits) > 14:
-        return ""
-    if len(set(digits)) == 1:
+    if len(digits) < 8 or len(digits) > 14 or len(set(digits)) == 1:
         return ""
     return digits.zfill(14)
+
+
+def extract_embedded_gtin14(text: str) -> str:
+    if not text:
+        return ""
+    for m in re.findall(r"\b\d{12,14}\b", str(text)):
+        g = normalize_gtin14(m)
+        if g:
+            return g
+    return ""
 
 
 def clean_mpn(raw_val) -> str:
@@ -125,7 +133,7 @@ def parse_price(raw_val) -> float:
         return 0.0
 
 
-def parse_pack_qty(raw_pack, raw_uom="") -> int:
+def parse_pack_qty(raw_pack, raw_uom="", title: str = "") -> int:
     for val in (raw_pack, raw_uom):
         if val is None or (isinstance(val, float) and pd.isna(val)):
             continue
@@ -136,6 +144,12 @@ def parse_pack_qty(raw_pack, raw_uom="") -> int:
         if m:
             q = int(m.group(1))
             if 1 <= q <= 500:
+                return q
+    if title:
+        m = re.search(r"(?:pack\s*of|case\s*of|box\s*of)\s*(\d+)|(\d+)\s*[- ]*(?:pack|pk|ct|count|pcs)\b", title, re.I)
+        if m:
+            q = int(m.group(1) or m.group(2) or 1)
+            if 2 <= q <= 500:
                 return q
     return 1
 
@@ -148,7 +162,7 @@ def _score_header_row(row_values: List[str]) -> int:
         if not c or len(c) > 45:
             continue
         for field, aliases in COLUMN_ALIASES.items():
-            if c in aliases or any(c == a for a in aliases):
+            if c in aliases:
                 if field not in matched_fields:
                     matched_fields.add(field)
                     score += 3 if field in ("mpn", "upc", "unit_cost", "title") else 2
@@ -218,26 +232,26 @@ def _normalize_dataframe(df_raw: pd.DataFrame, vendor_name: str, tab_name: str =
         raw_stock = row[col_map["in_stock"]] if "in_stock" in col_map else "YES"
         raw_url = row[col_map["direct_url"]] if "direct_url" in col_map else ""
 
+        title = str(raw_title).strip() if not pd.isna(raw_title) else ""
         mpn_raw_str = str(raw_mpn).strip() if not pd.isna(raw_mpn) else ""
         if mpn_raw_str.endswith(".0") and mpn_raw_str[:-2].isdigit():
             mpn_raw_str = mpn_raw_str[:-2]
         mpn_clean = clean_mpn(mpn_raw_str)
-        gtin14 = normalize_gtin14(raw_upc)
+        gtin14 = normalize_gtin14(raw_upc) or extract_embedded_gtin14(mpn_raw_str) or extract_embedded_gtin14(title)
         unit_cost = parse_price(raw_cost)
 
         if unit_cost <= 0.01:
             continue
-        if not mpn_clean and not gtin14:
+        if not mpn_clean and not gtin14 and len(title) < 6:
             continue
 
-        title = str(raw_title).strip() if not pd.isna(raw_title) else ""
         brand = str(raw_brand).strip() if not pd.isna(raw_brand) else vendor_name
         if not brand or brand.lower() in ("nan", "none", "n/a"):
             brand = vendor_name
 
-        pack_qty = parse_pack_qty(raw_pack, raw_uom)
+        pack_qty = parse_pack_qty(raw_pack, raw_uom, title=title)
         stock_str = str(raw_stock).strip().upper() if not pd.isna(raw_stock) else "YES"
-        in_stock = "NO" if any(k in stock_str for k in ("OUT", "BACKORDER", "DISCONT", "0", "NO")) and stock_str not in ("10", "20", "30", "40", "50", "100") else "YES"
+        in_stock = "NO" if any(k in stock_str for k in ("OUT", "BACKORDER", "DISCONT", "NO")) else "YES"
         direct_url = str(raw_url).strip() if not pd.isna(raw_url) and str(raw_url).startswith("http") else ""
 
         records.append({
@@ -306,7 +320,7 @@ def normalize_catalog(input_path: Path, output_dir: Path, vendor_override: str =
 
     combined = pd.concat(frames, ignore_index=True)
     combined = combined.sort_values(by=["unit_cost"], ascending=True)
-    combined = combined.drop_duplicates(subset=["vendor", "mpn_clean", "upc_gtin14", "pack_qty"], keep="first")
+    combined = combined.drop_duplicates(subset=["vendor", "mpn_clean", "upc_gtin14", "title", "pack_qty"], keep="first")
 
     out_parquet = output_dir / f"{slug}_normalized.parquet"
     out_csv = output_dir / f"{slug}_normalized.csv"
