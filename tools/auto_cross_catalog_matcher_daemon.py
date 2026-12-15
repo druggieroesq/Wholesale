@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
 """
-tools/auto_cross_catalog_matcher_daemon.py (v2.9 - Protected NEEDS_KEEPA_HYDRATION Staging)
+tools/auto_cross_catalog_matcher_daemon.py (v2.9 — Protected NEEDS_KEEPA_HYDRATION Staging)
 ------------------------------------------------------------------------------------------
 Universal Cross-Catalog Matcher Daemon:
 - Dynamically loads all normalized distributor & manufacturer catalogs from
   data/catalogs/wholesale_catalogs/indexed/ (*.parquet / *.csv).
+- Falls back across `unit_cost` / `wholesale_cost` / `price` and `mpn_clean` / `mpn` / `sku` / `item_code`
+  so zero normalized catalogs load 0 SKUs due to column naming differences.
 - Extracts MPNs from both `candidate_cache.mpn` AND alphanumeric part tokens inside `title`.
-- Matches `UNMAPPED_CANDIDATE` and `NaN` rows whose velocity hasn't been hydrated yet (`monthly_sold=0`)
-  and stages them with protected status `NEEDS_KEEPA_HYDRATION` so `weekly_catalog_refresh.py` and
-  `push_full_backlog_to_sheet.py` never prune them before Keepa hydration runs.
-- Evaluates `monthly_profit_pool >= MIN_MONTHLY_PROFIT_POOL ($500/mo)` alongside
-  `MIN_MONTHLY_VELOCITY (60 u/mo)` and `MIN_UNIT_NET_PROFIT ($3.00/u)`.
+- Stages unhydrated catalog hits with protected status `NEEDS_KEEPA_HYDRATION` so startup
+  and sheet-push hygiene never prune them before Keepa hydration runs.
 """
 
 import argparse
@@ -211,17 +210,23 @@ def load_all_indexed_catalogs() -> Tuple[Dict[str, List[dict]], Dict[str, List[d
 
         file_skus = 0
         for _, r in df.iterrows():
-            try:
-                cost = float(r.get("unit_cost") or 0.0)
-            except Exception:
-                cost = 0.0
+            cost = 0.0
+            for c_col in ("unit_cost", "wholesale_cost", "promo_unit_cost", "cost", "price"):
+                if c_col in r and r[c_col] is not None:
+                    try:
+                        v = float(str(r[c_col]).replace("$", "").replace(",", "").strip())
+                        if v > 0.01:
+                            cost = v
+                            break
+                    except Exception:
+                        continue
             if cost <= 0.01:
                 continue
 
             vendor = str(r.get("vendor") or stem.replace("_normalized", "")).strip().upper()
             brand = str(r.get("brand") or vendor).strip()
             brand_clean = clean_token(brand)
-            mpn_raw = str(r.get("mpn") or "").strip()
+            mpn_raw = str(r.get("mpn") or r.get("sku") or r.get("item_code") or "").strip()
             mpn_c = clean_token(r.get("mpn_clean") or r.get("clean_mpn") or mpn_raw)
             gtin14 = normalize_gtin14(r.get("upc_gtin14") or r.get("gtin14") or r.get("upc") or "")
             try:
@@ -240,7 +245,7 @@ def load_all_indexed_catalogs() -> Tuple[Dict[str, List[dict]], Dict[str, List[d
                 "unit_cost": round(cost, 4),
                 "pack_qty": pack_qty,
                 "in_stock": str(r.get("in_stock") or "YES").strip().upper(),
-                "direct_url": str(r.get("direct_url") or "").strip(),
+                "direct_url": str(r.get("direct_url") or r.get("source_url") or "").strip(),
             }
 
             if gtin14:
