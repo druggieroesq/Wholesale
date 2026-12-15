@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
 """
-tools/catalog_normalizer.py (v7.3 - Embedded UPC Extraction + Priority Cost Aliases)
-------------------------------------------------------------------------------------
+tools/catalog_normalizer.py (v7.4 — Multi-Alias Cost/MPN Mapping + Embedded UPC Extraction)
+------------------------------------------------------------------------------------------
 Universal Multi-Tab Distributor & Manufacturer Catalog Normalizer:
-- Reads ALL tabs of multi-sheet .xlsx / .xls workbooks (plus .csv / .tsv).
+- Reads ALL tabs of multi-sheet .xlsx / .xls workbooks (plus .csv / .tsv / .parquet).
 - Auto-detects header rows (up to row 30) across messy distributor price lists.
-- Prioritizes net/wholesale cost columns over retail/list price, extracts 12/13-digit UPCs
-  from both dedicated columns and product titles/SKUs, and outputs `<vendor>_normalized.parquet`
-  and `<vendor>_normalized.csv` into `data/catalogs/wholesale_catalogs/indexed/`.
+- Prioritizes wholesale/net cost columns over list/retail price, maps all SKU/MPN/item_code
+  aliases cleanly into `mpn` and `mpn_clean`, extracts 12-14 digit UPCs from both dedicated
+  columns and product titles/SKUs, and outputs `<vendor>_normalized.parquet` and `.csv`.
 """
 
 import logging
-import os
 import re
 import sys
 from pathlib import Path
@@ -31,15 +30,15 @@ logger = logging.getLogger("CatalogNormalizer")
 
 COLUMN_ALIASES = {
     "mpn": [
-        "mpn", "mfg part", "mfg part #", "mfg part number", "manufacturer part",
-        "manufacturer part number", "part #", "part number", "part no", "part_no",
-        "item #", "item number", "item no", "item_no", "item", "sku", "vendor sku",
-        "distributor sku", "model", "model #", "model number", "catalog #", "catalog no",
-        "product code", "material", "material number", "article"
+        "mpn", "mpn_clean", "clean_mpn", "mfg part", "mfg part #", "mfg part number",
+        "manufacturer part", "manufacturer part number", "part #", "part number", "part no",
+        "part_no", "item #", "item number", "item no", "item_no", "item", "item_code",
+        "sku", "vendor sku", "distributor sku", "model", "model #", "model number",
+        "catalog #", "catalog no", "product code", "material", "material number", "article"
     ],
     "upc": [
-        "upc", "upc code", "upc #", "upc-a", "upc_a", "ean", "ean-13", "ean13",
-        "gtin", "gtin-14", "gtin14", "barcode", "upc/ean", "upc / ean", "item upc",
+        "upc", "upc_gtin14", "gtin14", "gtin-14", "gtin", "upc code", "upc #", "upc-a",
+        "upc_a", "ean", "ean-13", "ean13", "barcode", "upc/ean", "upc / ean", "item upc",
         "unit upc", "each upc", "sell upc", "case upc"
     ],
     "title": [
@@ -53,7 +52,7 @@ COLUMN_ALIASES = {
     ],
     "unit_cost": [
         "unit cost", "unit_cost", "wholesale cost", "wholesale_cost", "wholesale price",
-        "net cost", "net price", "your cost", "dealer cost", "dealer price",
+        "promo_unit_cost", "net cost", "net price", "your cost", "dealer cost", "dealer price",
         "distributor cost", "contract price", "each price", "unit price", "cost",
         "sale price", "promo price", "price", "wholesale", "sell price", "jobber", "list price"
     ],
@@ -69,7 +68,7 @@ COLUMN_ALIASES = {
         "on hand", "status", "availability", "stock status"
     ],
     "direct_url": [
-        "url", "link", "product url", "item url", "direct url", "direct_url", "web link", "href"
+        "url", "link", "product url", "item url", "direct url", "direct_url", "source_url", "web link", "href"
     ]
 }
 
@@ -305,6 +304,12 @@ def normalize_catalog(input_path: Path, output_dir: Path, vendor_override: str =
             sep = "\t" if suffix == ".tsv" else ","
             df_raw = pd.read_csv(input_path, sep=sep, header=None, dtype=str, on_bad_lines="skip")
             norm_df = _normalize_dataframe(df_raw, vendor_name=vendor_name, tab_name="CSV")
+            if not norm_df.empty:
+                frames.append(norm_df)
+        elif suffix == ".parquet":
+            df_in = pd.read_parquet(input_path)
+            raw_with_hdr = pd.concat([pd.DataFrame([list(df_in.columns)], columns=df_in.columns), df_in.astype(str)], ignore_index=True)
+            norm_df = _normalize_dataframe(raw_with_hdr, vendor_name=vendor_name, tab_name="PARQUET")
             if not norm_df.empty:
                 frames.append(norm_df)
         else:
