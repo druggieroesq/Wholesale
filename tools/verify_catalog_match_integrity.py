@@ -1,22 +1,21 @@
 #!/usr/bin/env python3
 """
-tools/verify_catalog_match_integrity.py (v2.2 — 150%+ ROI Verifier + Auto-Push Webhook Sync)
----------------------------------------------------------------------------------------------
+tools/verify_catalog_match_integrity.py (v2.3 — Non-Destructive Low-Score Manual Match Downgrade)
+-------------------------------------------------------------------------------------------------
 Actively verifies size, volume, weight, and pack count for ALL leads above 150% ROI AND
-automatically pushes both verified proofs and mismatch removals directly to Google Sheets:
+downgrades suspect matches to `MANUAL_REVIEW` (`[LOW SCORE - MANUAL MATCH]`) instead of deleting
+or purging them so zero leads are lost and a human can manually verify/match the MPN or pack size:
 1. Pulls structured SP-API `attributes` (`unit_count`, `net_content_volume`, `net_content_weight`, `size`)
    + `summaries` (`packageQuantity`) + `dimensions` (`package.weight`) for every ASIN with ROI > 150%
    (or COGS / Buy Box < 0.25).
 2. Compares against indexed distributor catalog specs AND fetches the live distributor page (`direct_url`)
    when catalog size text is missing to verify actual size/pack/weight wording on the vendor site.
 3. Stamps verified matches with `[SIZE VERIFIED: Amz ... == Dist ...]` or `[WEIGHT VERIFIED: ...]`,
-   purges confirmed size/weight mismatches, quarantines unverified sub-15% COGS outliers, and tags
-   remaining unverified >150% ROI leads with `[VERIFY SIZE/PACK]`.
-4. Automatically pushes updated rows and mismatch removals to Google Sheets via `GOOGLE_SHEETS_WEBHOOK_URL`
-   (and triggers `sync_verified_hits_to_sheets.py` if present) so zero manual pushes are required.
+   and downgrades size/weight mismatches, sub-15% COGS outliers, and unverified >150% ROI leads to
+   `status = 'MANUAL_REVIEW'` with `[LOW SCORE - MANUAL MATCH]` (never deleting rows or calling REJECT_LEADS).
+4. Automatically triggers `sync_verified_hits_to_sheets.py` so updated scores and tags sync to Google Sheets.
 """
 
-import json
 import logging
 import os
 import re
@@ -55,14 +54,9 @@ ROI_AUDIT_THRESHOLD = 150.0
 LWA_CLIENT_ID = (os.getenv("LWA_CLIENT_ID") or os.getenv("SP_API_CLIENT_ID") or "").strip()
 LWA_CLIENT_SECRET = (os.getenv("LWA_CLIENT_SECRET") or os.getenv("SP_API_CLIENT_SECRET") or "").strip()
 LWA_REFRESH_TOKEN = (os.getenv("LWA_REFRESH_TOKEN") or os.getenv("SP_API_REFRESH_TOKEN") or "").strip()
-WEBHOOK_URL = (os.getenv("GOOGLE_SHEETS_WEBHOOK_URL") or os.getenv("SHEETS_WEBHOOK_URL") or "").strip()
 
 SIZE_RE = re.compile(
     r"\b(\d+(?:\.\d+)?)\s*(fl\.?\s*oz|fluid\s*ounces?|ounces?|oz|gallons?|gal|quarts?|qt|pints?|pt|ml|milliliters?|liters?|l|pounds?|lbs?|lb|grams?|g|ct|count|tubes?|sticks?|pads?)\b",
-    re.IGNORECASE,
-)
-PACK_RE = re.compile(
-    r"(?:pack\s*of|pk\s*of|box\s*of|case\s*of|case\s*pack)\s*:?\s*(\d+)|\b(\d+)[-\s]?(?:pack|pk|ct|count|pcs|tubes|per\s*pack)\b",
     re.IGNORECASE,
 )
 STOPWORDS = {"FOR", "WITH", "AND", "THE", "PACK", "COUNT", "EACH", "DOG", "CAT", "PETS", "PET", "SIZE", "NEW"}
@@ -295,43 +289,34 @@ def fetch_live_distributor_snippet(direct_url: str) -> str:
     return ""
 
 
-def push_integrity_updates_to_sheet(rejected_asins: List[str], updated_asins: List[str]) -> None:
+def _strip_manual_tags(notes: str) -> str:
+    cleaned = notes or ""
+    for tag in (
+        "[LOW SCORE - MANUAL MATCH]",
+        "[VERIFY SIZE/PACK]",
+        "[QUARANTINED: UNVERIFIED SUB-15% COGS]",
+    ):
+        cleaned = cleaned.replace(tag, "")
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def push_integrity_updates_to_sheet(updated_asins: List[str]) -> None:
     """
-    Automatically syncs integrity audit changes to Google Sheets:
-    1) Sends `REJECT_LEADS` for purged/quarantined size-mismatch ASINs so they are removed/declined on the sheet.
-    2) Triggers `sync_verified_hits_to_sheets.py` (or pushes `APPEND_LEADS`) so `[SIZE VERIFIED]` / `[VERIFY SIZE/PACK]`
-       notes appear immediately in Google Sheets without manual intervention.
+    Syncs updated verification tags and `[LOW SCORE - MANUAL MATCH]` downgrades
+    to Google Sheets without removing or deleting any lead rows.
     """
-    if not (rejected_asins or updated_asins):
+    if not updated_asins:
         return
 
-    if WEBHOOK_URL and rejected_asins:
-        for i in range(0, len(rejected_asins), 40):
-            batch = rejected_asins[i : i + 40]
-            try:
-                requests.post(
-                    WEBHOOK_URL,
-                    json={
-                        "action": "REJECT_LEADS",
-                        "asins": batch,
-                        "reason": "SIZE_OR_PACK_MISMATCH (Auto-Integrity Verifier v2.2)",
-                    },
-                    timeout=30,
-                )
-                time.sleep(1.0)
-            except Exception as exc:
-                logger.warning("REJECT_LEADS webhook notice: %s", exc)
-        logger.info("Auto-pushed %d purged/quarantined mismatch ASINs to Google Sheets.", len(rejected_asins))
-
     sync_script = ROOT_DIR / "tools" / "sync_verified_hits_to_sheets.py"
-    if sync_script.exists() and updated_asins:
+    if sync_script.exists():
         try:
             subprocess.run(
                 [sys.executable, "-u", str(sync_script)],
                 check=False,
                 timeout=300,
             )
-            logger.info("Auto-synced %d updated verification notes to Google Sheets.", len(updated_asins))
+            logger.info("Auto-synced %d updated integrity/manual-review notes to Google Sheets.", len(updated_asins))
         except Exception as exc:
             logger.warning("Auto-sync verified hits notice: %s", exc)
 
@@ -353,10 +338,10 @@ def run_integrity_audit() -> None:
             cur.execute(f"ALTER TABLE verified_deals ADD COLUMN {col_name} TEXT")
 
     rows = cur.execute("""
-        SELECT asin, title, vendor, buy_box_price, wholesale_cost, net_profit, roi_percent, notes,
+        SELECT asin, title, vendor, buy_box_price, wholesale_cost, net_profit, roi_percent, notes, status,
                COALESCE(upc, '') AS upc, COALESCE(mpn, '') AS mpn, COALESCE(direct_url, '') AS direct_url
         FROM verified_deals
-        WHERE UPPER(COALESCE(status, 'ACTIVE')) IN ('ACTIVE', 'QUALIFIED', 'READY_TO_BUY')
+        WHERE UPPER(COALESCE(status, 'ACTIVE')) IN ('ACTIVE', 'QUALIFIED', 'READY_TO_BUY', 'MANUAL_REVIEW')
     """).fetchall()
 
     suspect_asins = [
@@ -368,11 +353,8 @@ def run_integrity_audit() -> None:
     token = get_spapi_token()
     spapi_specs = fetch_spapi_specs(suspect_asins, token) if suspect_asins else {}
 
-    purged = 0
-    quarantined = 0
+    downgraded = 0
     verified_ok = 0
-    flagged = 0
-    rejected_asins: List[str] = []
     updated_asins: List[str] = []
 
     for r in rows:
@@ -382,6 +364,7 @@ def run_integrity_audit() -> None:
         cogs = float(r["wholesale_cost"] or 0.0)
         roi = float(r["roi_percent"] or 0.0)
         notes = str(r["notes"] or "")
+        cur_status = str(r["status"] or "ACTIVE").upper()
         direct_url = str(r["direct_url"] or "")
         upc_digits = re.sub(r"\D", "", str(r["upc"] or ""))
         mpn_clean = re.sub(r"[^A-Z0-9]", "", str(r["mpn"] or "").upper())
@@ -407,18 +390,24 @@ def run_integrity_audit() -> None:
         if amz_meas and dist_meas and amz_meas[0] == dist_meas[0]:
             ratio = amz_meas[1] / max(0.001, dist_meas[1])
             if ratio > 1.20 or ratio < 0.80:
-                cur.execute("DELETE FROM verified_deals WHERE asin = ?", (asin,))
-                purged += 1
-                rejected_asins.append(asin)
-                logger.info(f"Purged size mismatch {asin}: Amz={amz_meas[2]} vs Dist={dist_meas[2]} ({amz_title[:45]})")
+                clean_notes = _strip_manual_tags(notes)
+                new_notes = f"[LOW SCORE - MANUAL MATCH: Size Amz {amz_meas[2]} vs Dist {dist_meas[2]}] {clean_notes}".strip()
+                if cur_status != "MANUAL_REVIEW" or new_notes != notes:
+                    cur.execute(
+                        "UPDATE verified_deals SET status = 'MANUAL_REVIEW', notes = ? WHERE asin = ?",
+                        (new_notes, asin),
+                    )
+                    downgraded += 1
+                    updated_asins.append(asin)
                 continue
             else:
                 proof = f"[SIZE VERIFIED: Amz {amz_meas[2]} == Dist {dist_meas[2]}]"
-                if proof not in notes:
-                    clean_notes = notes.replace("[VERIFY SIZE/PACK]", "").strip()
+                clean_notes = _strip_manual_tags(notes)
+                new_notes = f"{proof} {clean_notes}".strip() if proof not in clean_notes else clean_notes
+                if cur_status == "MANUAL_REVIEW" or new_notes != notes:
                     cur.execute(
-                        "UPDATE verified_deals SET notes = ? WHERE asin = ?",
-                        (f"{proof} {clean_notes}".strip(), asin),
+                        "UPDATE verified_deals SET status = 'ACTIVE', notes = ? WHERE asin = ?",
+                        (new_notes, asin),
                     )
                     verified_ok += 1
                     updated_asins.append(asin)
@@ -429,51 +418,62 @@ def run_integrity_audit() -> None:
         dist_wt = float(cat_rec.get("dist_weight_lbs") or 0.0) if cat_rec else 0.0
         if amz_wt > 0.5 and dist_wt > 0.05:
             if (amz_wt / dist_wt) > 2.5:
-                cur.execute("DELETE FROM verified_deals WHERE asin = ?", (asin,))
-                purged += 1
-                rejected_asins.append(asin)
-                logger.info(f"Purged weight mismatch {asin}: Amz {amz_wt}lb vs Dist {dist_wt}lb ({amz_title[:45]})")
+                clean_notes = _strip_manual_tags(notes)
+                new_notes = f"[LOW SCORE - MANUAL MATCH: Weight Amz {amz_wt}lb vs Dist {dist_wt}lb] {clean_notes}".strip()
+                if cur_status != "MANUAL_REVIEW" or new_notes != notes:
+                    cur.execute(
+                        "UPDATE verified_deals SET status = 'MANUAL_REVIEW', notes = ? WHERE asin = ?",
+                        (new_notes, asin),
+                    )
+                    downgraded += 1
+                    updated_asins.append(asin)
                 continue
             elif 0.65 <= (amz_wt / dist_wt) <= 1.35:
                 proof = f"[WEIGHT VERIFIED: Amz {amz_wt}lb == Dist {dist_wt}lb]"
-                if proof not in notes:
-                    clean_notes = notes.replace("[VERIFY SIZE/PACK]", "").strip()
+                clean_notes = _strip_manual_tags(notes)
+                new_notes = f"{proof} {clean_notes}".strip() if proof not in clean_notes else clean_notes
+                if cur_status == "MANUAL_REVIEW" or new_notes != notes:
                     cur.execute(
-                        "UPDATE verified_deals SET notes = ? WHERE asin = ?",
-                        (f"{proof} {clean_notes}".strip(), asin),
+                        "UPDATE verified_deals SET status = 'ACTIVE', notes = ? WHERE asin = ?",
+                        (new_notes, asin),
                     )
                     verified_ok += 1
                     updated_asins.append(asin)
                 continue
 
-        # 3) Quarantine unverified extreme sub-15% COGS outliers (>450% ROI) so they never pollute Ready for Purchase
+        # 3) Downgrade unverified extreme sub-15% COGS outliers (>450% ROI) to MANUAL_REVIEW instead of purging
         if bb > 0 and (cogs / bb) < 0.15:
-            cur.execute(
-                "UPDATE verified_deals SET status = 'SIZE_MISMATCH_REVIEW', notes = ? WHERE asin = ?",
-                (f"[QUARANTINED: UNVERIFIED SUB-15% COGS] {notes}".strip(), asin),
-            )
-            quarantined += 1
-            rejected_asins.append(asin)
+            clean_notes = _strip_manual_tags(notes)
+            new_notes = f"[LOW SCORE - MANUAL MATCH: Sub-15% COGS / Pack Check] {clean_notes}".strip()
+            if cur_status != "MANUAL_REVIEW" or new_notes != notes:
+                cur.execute(
+                    "UPDATE verified_deals SET status = 'MANUAL_REVIEW', notes = ? WHERE asin = ?",
+                    (new_notes, asin),
+                )
+                downgraded += 1
+                updated_asins.append(asin)
             continue
 
-        # 4) Tag any remaining unverified >150% ROI / sub-25% COGS outlier for quick human check
+        # 4) Downgrade any remaining unverified >150% ROI / sub-25% COGS outlier to MANUAL_REVIEW for manual check
         if is_high_roi:
-            if "[VERIFY SIZE/PACK]" not in notes:
+            clean_notes = _strip_manual_tags(notes)
+            new_notes = f"[LOW SCORE - MANUAL MATCH: Verify Size/Pack] {clean_notes}".strip()
+            if cur_status != "MANUAL_REVIEW" or new_notes != notes:
                 cur.execute(
-                    "UPDATE verified_deals SET notes = ? WHERE asin = ?",
-                    (f"[VERIFY SIZE/PACK] {notes}".strip(), asin),
+                    "UPDATE verified_deals SET status = 'MANUAL_REVIEW', notes = ? WHERE asin = ?",
+                    (new_notes, asin),
                 )
-                flagged += 1
+                downgraded += 1
                 updated_asins.append(asin)
 
     conn.commit()
     conn.close()
     logger.info(
-        f"Match Integrity Audit v2.2 (>150% ROI) complete: verified_ok={verified_ok}, purged={purged} mismatches, "
-        f"quarantined={quarantined} unverified sub-15% COGS, flagged={flagged} >150% ROI for human check."
+        f"Match Integrity Audit v2.3 (>150% ROI) complete: verified_ok={verified_ok}, "
+        f"downgraded_to_manual_review={downgraded} (0 leads deleted/lost)."
     )
 
-    push_integrity_updates_to_sheet(rejected_asins=rejected_asins, updated_asins=updated_asins)
+    push_integrity_updates_to_sheet(updated_asins=updated_asins)
 
 
 if __name__ == "__main__":
