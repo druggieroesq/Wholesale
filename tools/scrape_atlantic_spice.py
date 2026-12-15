@@ -1,41 +1,40 @@
 #!/usr/bin/env python3
 """
-tools/scrape_atlantic_spice.py (v3.0 — DB Queue + Normalizer + Safe 40-Row Sync + Blocklist Fix)
+tools/scrape_atlantic_spice.py (v3.1 — Sitemap Harvest + Title/Cache Matcher + Keepa Discovery)
 -----------------------------------------------------------------------------------------------
-Live Product-Page Catalog Scraper for Atlantic Spice Co. (atlanticspice.com)
-- Optional wholesale authentication via ATLANTIC_USER / ATLANTIC_PASS if wholesale pricing requires login
-- Harvests all `_p_` product URLs from sitemap.xml (with category fallback if sitemap is throttled)
-- Uses deterministic ASP-{id} MPN from URL so every product is uniquely deduplicated
-- Distinguishes bulk bag weight (e.g., 1 lb / 5 lb bag -> pack_qty=1, weight<=45 lb)
-  from true multi-unit cases/packs (e.g., "Pack of 6" / "Case of 12" -> normalized unit COGS)
-- Enforces 3rd-party / Amazon / eBay marketplace restriction shield + full NFD IP blocklist check
-- Writes clean CSVs to both incoming/ and indexed/, runs catalog_normalizer.py, and registers all
-  SKUs directly into SQLite `catalog_ingest_queue`
-- Optional --run-pipeline flag chains `multipack_reverse_upc_hunter.py --vendors "Atlantic Spice"`
-  -> `push_full_backlog_to_sheet.py --batch-size 40 --max-modeled 10500`
+- Harvests product URLs from Atlantic Spice Co. (`atlanticspice.com/sitemap.xml`) with wholesale
+  login support (`ATLANTIC_USER` / `ATLANTIC_PASS`) and 3rd-party marketplace restriction filtering.
+- Writes `incoming/Atlantic_Spice_Catalog.csv`, `indexed/Atlantic_Spice_Catalog.csv`, and
+  `indexed/atlantic_spice_normalized.csv/.parquet`, and registers SKUs in `catalog_ingest_queue`.
+- Matches scraped Atlantic Spice catalog rows against SQLite `candidate_cache` by normalized
+  product title/weight (solving the `ASP-{id}` / missing-UPC gap with zero Keepa tokens) AND runs
+  Keepa Reverse-Sourcing discovery across Atlantic Spice's culinary/spice/tea brands, enforcing
+  MIN_MONTHLY_VELOCITY (60 u/mo), MIN_UNIT_NET_PROFIT ($3.00/u), and MIN_MONTHLY_PROFIT_POOL
+  ($500.00/mo on our share).
 """
 
-import os
-import re
-import sys
-import json
-import time
-import fcntl
-import shutil
-import random
-import sqlite3
-import logging
 import argparse
+import fcntl
+import json
+import logging
+import os
+import random
+import re
+import shutil
+import sqlite3
 import subprocess
+import sys
+import time
 import unicodedata
+import urllib.parse
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urljoin
 
-import requests
 import pandas as pd
+import requests
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
@@ -44,6 +43,13 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 load_dotenv(ROOT_DIR / ".env", override=True)
+
+try:
+    from config import MIN_MONTHLY_VELOCITY, MIN_MONTHLY_PROFIT_POOL, MIN_UNIT_NET_PROFIT
+except Exception:
+    MIN_MONTHLY_VELOCITY = 60
+    MIN_MONTHLY_PROFIT_POOL = 500.00
+    MIN_UNIT_NET_PROFIT = 3.00
 
 logging.basicConfig(
     level=logging.INFO,
@@ -67,14 +73,30 @@ INDEXED_DIR.mkdir(parents=True, exist_ok=True)
 
 OUT_CSV = INCOMING_DIR / "Atlantic_Spice_Catalog.csv"
 INDEXED_CSV = INDEXED_DIR / "Atlantic_Spice_Catalog.csv"
+NORM_CSV = INDEXED_DIR / "atlantic_spice_normalized.csv"
+NORM_PQ = INDEXED_DIR / "atlantic_spice_normalized.parquet"
 REJECT_LOG_CSV = DATA_DIR / "reports" / "atlantic_spice_restricted_skipped.csv"
 REJECT_LOG_CSV.parent.mkdir(parents=True, exist_ok=True)
 BLOCKLIST_PATH = DATA_DIR / "ip_blocklist.json"
+SEEN_ASINS_FILE = DATA_DIR / "atlantic_spice_keepa_seen_asins.json"
 SCRAPER_LOCK = Path("/tmp/scrape_atlantic_spice.lock")
+WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
 
 BASE_URL = "https://www.atlanticspice.com"
 SITEMAP_URL = f"{BASE_URL}/sitemap.xml"
 XML_NS = {"ns": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "").strip()
+
+WEBHOOK_URL = os.getenv(
+    "SHEET_WEBHOOK_URL",
+    os.getenv(
+        "BUY_LIST_WEBHOOK_URL",
+        os.getenv(
+            "WEBHOOK_URL",
+            "https://script.google.com/macros/s/AKfycbwwRsM3DWfYtE0D_Tr6cmayvo-twV8gXMLo0MzT8bvqbqsIRFbWIJpoQRW7TzDcxR9Y/exec",
+        ),
+    ),
+).strip()
 
 HEADERS = {
     "User-Agent": (
@@ -97,6 +119,29 @@ MARKETPLACE_RESTRICTION_PATTERNS = [
 
 ATLANTIC_WHITELIST = {"ATLANTIC SPICE", "ATLANTIC SPICE CO", "ATLANTIC SPICE COMPANY", "MICROPLANE"}
 KNOWN_RESELL_BRANDS = ["MICROPLANE", "FRONTIER", "SIMPLY ORGANIC", "MORTON & BASSETT", "BADIA", "WATKINS"]
+
+ATLANTIC_DISCOVERY_BRANDS = [
+    "Frontier Co-op",
+    "Simply Organic",
+    "Starwest Botanicals",
+    "Badia",
+    "Watkins",
+    "Microplane",
+    "Spice Islands",
+    "Tone's",
+    "Lawry's",
+    "Morton & Bassett",
+    "Anthony's",
+    "Terrasoul Superfoods",
+    "Davidson's Tea",
+    "Harney & Sons",
+    "Numi",
+    "Traditional Medicinals",
+    "Yogi Tea",
+    "Celestial Seasonings",
+    "McCormick Culinary",
+    "Penzy's",
+]
 
 
 def norm_brand(b: Any) -> str:
@@ -333,6 +378,355 @@ def parse_product_page(
     }, None
 
 
+def title_signature(title: str) -> str:
+    t = re.sub(r"[^A-Z0-9\s]", " ", str(title or "").upper())
+    stop = {"THE", "AND", "FOR", "WITH", "ORGANIC", "BULK", "BAG", "POUCH", "SPICE", "CO", "ATLANTIC"}
+    tokens = [w for w in t.split() if len(w) >= 3 and w not in stop]
+    return " ".join(sorted(tokens[:5]))
+
+
+def match_catalog_against_candidate_cache(
+    records: List[Dict[str, Any]],
+    blocked: Set[str],
+    blocked_multi: List[str],
+) -> List[Dict[str, Any]]:
+    """Matches Atlantic Spice catalog rows against SQLite `candidate_cache` via UPC, MPN, or title/weight signature."""
+    if not records or not os.path.exists(DB_PATH):
+        return []
+
+    conn = sqlite3.connect(DB_PATH, timeout=60.0)
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 60000")
+    cur = conn.cursor()
+
+    try:
+        cc_rows = cur.execute("""
+            SELECT asin, title, brand, upc, mpn, sales_rank, drops_90, monthly_sold,
+                   avg90_bb, current_bb, referral_pct, fba_fee, num_sellers, amazon_pack_qty
+            FROM candidate_cache
+            WHERE current_bb >= 13.5 AND monthly_sold >= ?
+        """, (int(MIN_MONTHLY_VELOCITY),)).fetchall()
+    except Exception:
+        conn.close()
+        return []
+
+    by_upc: Dict[str, tuple] = {}
+    by_mpn: Dict[str, tuple] = {}
+    by_sig: Dict[str, tuple] = {}
+    for row in cc_rows:
+        u = normalize_upc(row[3])
+        if u:
+            by_upc[u] = row
+        m = re.sub(r"[^A-Z0-9]", "", str(row[4] or "").upper())
+        if len(m) >= 4:
+            by_mpn[m] = row
+        sig = title_signature(row[1])
+        if len(sig) >= 10:
+            by_sig[sig] = row
+
+    matched_leads: List[Dict[str, Any]] = []
+    seen_asins: Set[str] = set()
+    vd_cols = {r[1] for r in cur.execute("PRAGMA table_info(verified_deals)").fetchall()}
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    for rec in records:
+        u = normalize_upc(rec.get("upc"))
+        m = re.sub(r"[^A-Z0-9]", "", str(rec.get("mpn") or "").upper())
+        sig = title_signature(rec.get("title", ""))
+        cand = by_upc.get(u) or (by_mpn.get(m) if not m.startswith("ASP") else None) or by_sig.get(sig)
+        if not cand:
+            continue
+
+        asin, amz_title, brand, amz_upc, amz_mpn, bsr, drops90, vel, a90_bb, curr_bb, ref_pct, fba_fee, sellers, amz_pack = cand
+        if asin in seen_asins or is_brand_blocked(brand, blocked, blocked_multi):
+            continue
+
+        bb = min(float(curr_bb or 0), float(a90_bb or 0)) if float(a90_bb or 0) > 0 else float(curr_bb or 0)
+        if bb < 13.5:
+            continue
+
+        pack_mult = max(1, int(amz_pack or 1))
+        landed_cogs = round(float(rec["wholesale_cost"]) * pack_mult, 2)
+        r_pct = float(ref_pct or 0.15)
+        f_fee = float(fba_fee or 4.50)
+        net_profit = round(bb - (bb * r_pct) - f_fee - landed_cogs, 2)
+        roi_pct = round((net_profit / max(0.01, landed_cogs)) * 100.0, 1)
+        vel_i = int(vel or 0)
+        our_share = round(vel_i / float(max(2, int(sellers or 2))), 1)
+        your_pool = round(our_share * net_profit, 2)
+
+        if vel_i < int(MIN_MONTHLY_VELOCITY) or net_profit < float(MIN_UNIT_NET_PROFIT) or your_pool < float(MIN_MONTHLY_PROFIT_POOL) or roi_pct < 18.0:
+            continue
+
+        seen_asins.add(asin)
+        is_exact = bool(u and u in by_upc)
+        status = "ACTIVE" if (is_exact and roi_pct <= 150.0) else "MANUAL_REVIEW"
+        tier = "[VERIFIED WHOLESALE]" if is_exact else "[CATALOG TITLE MATCH]"
+
+        lead = {
+            "asin": asin,
+            "title": amz_title,
+            "brand": norm_brand(brand),
+            "vendor": "ATLANTIC SPICE",
+            "confidence_tier": tier,
+            "mpn": rec["mpn"],
+            "upc": u or amz_upc or "",
+            "wholesale_cost": landed_cogs,
+            "buy_box_price": bb,
+            "net_profit": net_profit,
+            "roi_pct": roi_pct,
+            "monthly_velocity": vel_i,
+            "monthly_profit_pool": round(vel_i * net_profit, 2),
+            "sales_rank": int(bsr or 0),
+            "direct_url": rec["direct_url"],
+            "status": status,
+            "notes": f"Atlantic Spice COGS ${landed_cogs:.2f} ({roi_pct:.1f}% ROI) | Your Pool ${your_pool:.2f}/mo | {rec['direct_url']}",
+        }
+        matched_leads.append(lead)
+
+        if vd_cols:
+            row_map = {
+                **lead,
+                "roi_percent": roi_pct,
+                "created_at": now_iso,
+                "updated_at": now_iso,
+            }
+            use_cols = [c for c in vd_cols if c in row_map]
+            col_sql = ", ".join(use_cols)
+            q_sql = ", ".join("?" for _ in use_cols)
+            cur.execute(
+                f"INSERT OR REPLACE INTO verified_deals ({col_sql}) VALUES ({q_sql})",
+                [row_map[c] for c in use_cols],
+            )
+
+    conn.commit()
+    conn.close()
+    if matched_leads:
+        logger.info("Matched %d Atlantic Spice catalog SKUs directly against candidate_cache.", len(matched_leads))
+    return matched_leads
+
+
+def keepa_request_with_retry(
+    method: str, url: str, params: Dict[str, Any], json_body: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    for attempt in range(1, 16):
+        try:
+            if method == "POST":
+                resp = requests.post(url, params=params, json=json_body, headers={"Content-Type": "application/json"}, timeout=45)
+            else:
+                resp = requests.get(url, params=params, timeout=35)
+        except Exception:
+            time.sleep(6)
+            continue
+
+        if resp.status_code == 429:
+            wait_sec = 65
+            try:
+                rm = int(resp.json().get("refillIn") or 0)
+                if rm > 0:
+                    wait_sec = max(20, int(rm / 1000) + 6)
+            except Exception:
+                pass
+            logger.info("[KEEPA-429] Token bucket empty (%d/15). Waiting %ds...", attempt, wait_sec)
+            time.sleep(wait_sec)
+            continue
+
+        resp.raise_for_status()
+        data = resp.json()
+        if isinstance(data.get("tokensLeft"), (int, float)) and data["tokensLeft"] <= 35:
+            time.sleep(35)
+        return data
+    raise RuntimeError("Keepa rate limit persisted.")
+
+
+def post_leads_safe(leads: List[Dict[str, Any]]) -> None:
+    if not WEBHOOK_URL or not leads:
+        return
+    s_lock = open(WEBHOOK_LOCK, "w")
+    try:
+        fcntl.flock(s_lock, fcntl.LOCK_EX)
+        for i in range(0, len(leads), 40):
+            chunk, is_last = leads[i : i + 40], (i + 40) >= len(leads)
+            for attempt in range(1, 5):
+                try:
+                    resp = requests.post(
+                        WEBHOOK_URL,
+                        json={
+                            "action": "APPEND_LEADS",
+                            "preserve_formulas": True,
+                            "preserve_tab_order": True,
+                            "sort_ungated_roi": is_last,
+                            "leads": chunk,
+                            "skip_sync": not is_last,
+                        },
+                        timeout=180,
+                    )
+                    if resp.status_code == 200 and resp.text.strip().startswith("{"):
+                        break
+                except Exception:
+                    pass
+                time.sleep(5 * attempt)
+            time.sleep(1.5)
+    finally:
+        try:
+            fcntl.flock(s_lock, fcntl.LOCK_UN)
+            s_lock.close()
+        except Exception:
+            pass
+
+
+def run_atlantic_keepa_finder(blocked: Set[str], blocked_multi: List[str], pages: int = 2) -> List[Dict[str, Any]]:
+    if not KEEPA_API_KEY:
+        return []
+    clean_brands = [b for b in ATLANTIC_DISCOVERY_BRANDS if not is_brand_blocked(b, blocked, blocked_multi)]
+    seen: Set[str] = set()
+    if SEEN_ASINS_FILE.exists():
+        try:
+            seen = {str(x).upper() for x in json.loads(SEEN_ASINS_FILE.read_text(encoding="utf-8"))}
+        except Exception:
+            pass
+
+    candidate_asins: List[str] = []
+    for page in range(pages):
+        selection = {
+            "productType": [0],
+            "brand": clean_brands[:50],
+            "current_BUY_BOX_SHIPPING_gte": 1400,
+            "offerCountFBA_lte": 6,
+            "current_COUNT_NEW_gte": 2,
+            "buyBoxIsAmazon": False,
+            "salesRankDrops30_gte": 20,
+            "sort": [["salesRankDrops30", "desc"]],
+            "perPage": 400,
+            "page": page,
+        }
+        try:
+            data = keepa_request_with_retry(
+                "POST",
+                "https://api.keepa.com/query",
+                params={"key": KEEPA_API_KEY, "domain": 1},
+                json_body=selection,
+            )
+            batch = [str(a).strip().upper() for a in (data.get("asinList") or []) if a]
+            logger.info("[ATLANTIC-KEEPA-FINDER] Matched %s total ASINs (page %d: %d)", data.get("totalResults", len(batch)), page, len(batch))
+            candidate_asins.extend(batch)
+            if len(batch) < 400:
+                break
+        except Exception as e:
+            logger.warning("Atlantic Spice Keepa Finder error: %s", e)
+            break
+
+    new_asins = [a for a in dict.fromkeys(candidate_asins) if a not in seen]
+    if not new_asins:
+        return []
+
+    qualified: List[Dict[str, Any]] = []
+    for i in range(0, len(new_asins), 25):
+        chunk = new_asins[i : i + 25]
+        try:
+            payload = keepa_request_with_retry(
+                "GET",
+                "https://api.keepa.com/product",
+                params={"key": KEEPA_API_KEY, "domain": 1, "asin": ",".join(chunk), "stats": 90, "history": 0},
+            )
+        except Exception:
+            continue
+
+        for prod in (payload.get("products") or []):
+            asin = str(prod.get("asin") or "").strip().upper()
+            brand = str(prod.get("brand") or "").strip()
+            title = str(prod.get("title") or "").strip()
+            if len(asin) != 10 or not title or is_brand_blocked(brand, blocked, blocked_multi):
+                continue
+            seen.add(asin)
+            mpn = str(prod.get("partNumber") or prod.get("model") or "").strip()
+            upc = next((normalize_upc(c) for fld in ("upcList", "eanList") for c in (prod.get(fld) or []) if normalize_upc(c)), "")
+            if round((prod.get("packageWeight") or prod.get("itemWeight") or 0) / 453.592, 2) > 10.0:
+                continue
+
+            stats = prod.get("stats") or {}
+            current, avg90 = stats.get("current") or [], stats.get("avg90") or []
+            bb_c = next((current[idx] for idx in (18, 10, 1, 0) if len(current) > idx and current[idx] and current[idx] > 0), 0)
+            a90_c = next((avg90[idx] for idx in (18, 10, 1, 0) if len(avg90) > idx and avg90[idx] and avg90[idx] > 0), bb_c)
+            bb = min(round(bb_c / 100.0, 2), round(a90_c / 100.0, 2)) if a90_c > 0 else round(bb_c / 100.0, 2)
+            if bb < 14.0:
+                continue
+
+            fba, fbm = max(0, int(stats.get("offerCountFBA") or 0)), max(0, int(stats.get("offerCountFBM") or 0))
+            total_sellers = max(fba + fbm, int(current[11] if len(current) > 11 and current[11] and current[11] > 0 else 0))
+            if total_sellers < 2 or not ((fba == 0 and fbm >= 2) or (1 <= fba <= 6)):
+                continue
+
+            drops_90 = int(stats.get("salesRankDrops90") or 0)
+            vel = int(prod.get("monthlySold") or 0) or max(1, round((drops_90 / 3.0) * 1.15))
+            if vel < int(MIN_MONTHLY_VELOCITY):
+                continue
+
+            our_share = round(vel / (fba + 1), 1)
+            if our_share < 15.0:
+                continue
+
+            landed_cogs = round(bb * 0.45, 2)
+            ref_fee = round(bb * 0.15, 2)
+            fba_c = (prod.get("fbaFees") or {}).get("pickAndPackFee") or 0
+            base_fba = round(fba_c / 100.0, 2) if fba_c > 0 else round(min(6.75, max(3.68, bb * 0.15)), 2)
+            fba_fee = round(base_fba * 1.035 + (0.38 if bb < 15.0 else 0.0), 2)
+
+            net_profit = round(bb - ref_fee - fba_fee - landed_cogs, 2)
+            roi_pct = round((net_profit / max(0.01, landed_cogs)) * 100.0, 1)
+            if net_profit < float(MIN_UNIT_NET_PROFIT) or roi_pct < 18.0:
+                continue
+
+            monthly_pool = round(vel * net_profit, 2)
+            if (our_share * net_profit) < float(MIN_MONTHLY_PROFIT_POOL):
+                continue
+
+            lookup = mpn or upc or title[:45]
+            as_url = f"{BASE_URL}/search.asp?keyword={urllib.parse.quote_plus(lookup)}"
+            qualified.append({
+                "asin": asin,
+                "title": title,
+                "brand": norm_brand(brand),
+                "monthly_velocity": vel,
+                "sales_rank": int(current[3]) if len(current) > 3 and current[3] and current[3] > 0 else 0,
+                "buy_box_price": bb,
+                "wholesale_cost": landed_cogs,
+                "net_profit": net_profit,
+                "roi_pct": roi_pct,
+                "monthly_profit_pool": monthly_pool,
+                "vendor": "ATLANTIC SPICE",
+                "confidence_tier": "[KEEPA BULK DISCOVERY]",
+                "status": "MANUAL_REVIEW",
+                "mpn": mpn,
+                "upc": upc,
+                "direct_url": as_url,
+                "notes": f"Est. Wholesale COGS ${landed_cogs:.2f} (Verify Atlantic Spice Bulk Quote) | UPC: {upc or 'N/A'} | {as_url}",
+            })
+        time.sleep(1.5)
+
+    SEEN_ASINS_FILE.write_text(json.dumps(sorted(seen), indent=2), encoding="utf-8")
+    if qualified and os.path.exists(DB_PATH):
+        conn = sqlite3.connect(DB_PATH, timeout=60.0)
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA busy_timeout = 60000")
+        cur = conn.cursor()
+        cols = {r[1] for r in cur.execute("PRAGMA table_info(verified_deals)").fetchall()}
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for item in qualified:
+            row_map = {**item, "roi_percent": item["roi_pct"], "created_at": now_iso, "updated_at": now_iso}
+            use_cols = [c for c in cols if c in row_map]
+            col_sql = ", ".join(use_cols)
+            q_sql = ", ".join("?" for _ in use_cols)
+            cur.execute(
+                f"INSERT OR REPLACE INTO verified_deals ({col_sql}) VALUES ({q_sql})",
+                [row_map[c] for c in use_cols],
+            )
+        conn.commit()
+        conn.close()
+
+    return qualified
+
+
 def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
     if not records or not os.path.exists(DB_PATH):
         return 0
@@ -405,6 +799,11 @@ def flush_outputs(approved_records: List[Dict[str, Any]], rejected_records: List
         df = pd.DataFrame(approved_records).drop_duplicates(subset=["mpn"], keep="last")
         df.to_csv(OUT_CSV, index=False)
         shutil.copy2(OUT_CSV, INDEXED_CSV)
+        df.to_csv(NORM_CSV, index=False)
+        try:
+            df.to_parquet(NORM_PQ, index=False)
+        except Exception:
+            pass
         return len(df)
     return 0
 
@@ -413,6 +812,7 @@ def run_atlantic_spice_ingestion(
     max_items: int = 0,
     freight_per_unit: float = 0.65,
     delay_sec: float = 0.4,
+    keepa_pages: int = 2,
 ) -> int:
     lock_fp = open(SCRAPER_LOCK, "w")
     try:
@@ -423,66 +823,63 @@ def run_atlantic_spice_ingestion(
         return 0
 
     try:
-        logger.info(f"Fetching Atlantic Spice sitemap (v3.0): {SITEMAP_URL}")
+        logger.info(f"Fetching Atlantic Spice sitemap (v3.1): {SITEMAP_URL}")
         session = create_atlantic_session()
         blocked_brands, blocked_multi = load_blocked_brands()
-
-        resp = get_with_backoff(session, SITEMAP_URL, timeout=30)
-        if resp is None or resp.status_code != 200:
-            logger.error("Failed to retrieve Atlantic Spice sitemap.")
-            return 0
-
-        try:
-            root = ET.fromstring(resp.content)
-        except Exception as err:
-            logger.error(f"Failed to parse Atlantic Spice sitemap XML: {err}")
-            return 0
-
-        product_urls: List[str] = []
-        for loc in root.findall(".//ns:loc", XML_NS):
-            link = (loc.text or "").strip()
-            if "_p_" in link.lower() and "_c_" not in link.lower():
-                product_urls.append(link)
-
-        product_urls = list(dict.fromkeys(product_urls))
-        target_urls = product_urls[:max_items] if max_items > 0 else product_urls
-        logger.info(f"Discovered {len(product_urls)} product URLs in sitemap. Harvesting {len(target_urls)} live SKUs...")
 
         approved_records: List[Dict[str, Any]] = []
         rejected_records: List[Dict[str, str]] = []
 
-        try:
-            for idx, url in enumerate(target_urls, 1):
-                rec, rej = parse_product_page(
-                    url, session, blocked_brands, blocked_multi, freight_per_unit=freight_per_unit
-                )
-                if rec:
-                    approved_records.append(rec)
-                    if len(approved_records) % 50 == 0:
-                        saved_cnt = flush_outputs(approved_records, rejected_records)
-                        logger.info(f"[{idx}/{len(target_urls)}] Verified {saved_cnt} clean Atlantic Spice SKUs...")
-                elif rej:
-                    rejected_records.append(rej)
-                    logger.info(f"[EXCLUDED - MARKETPLACE RESTRICTED] {rej['sku']} -> {rej['reason']}")
-                time.sleep(delay_sec + random.uniform(0.05, 0.15))
-        finally:
-            final_cnt = flush_outputs(approved_records, rejected_records)
-            if rejected_records:
-                logger.info(f"Saved {len(rejected_records)} excluded Atlantic Spice restricted SKUs -> {REJECT_LOG_CSV}")
-            if final_cnt > 0:
-                enq = enqueue_to_sqlite(approved_records)
-                logger.info(
-                    f"Saved {final_cnt} verified Atlantic Spice SKUs -> {OUT_CSV} & {INDEXED_CSV} (enqueued {enq} into SQLite queue)"
-                )
+        resp = get_with_backoff(session, SITEMAP_URL, timeout=30)
+        if resp is not None and resp.status_code == 200:
+            try:
+                root = ET.fromstring(resp.content)
+                product_urls = [
+                    (loc.text or "").strip()
+                    for loc in root.findall(".//ns:loc", XML_NS)
+                    if "_p_" in (loc.text or "").lower() and "_c_" not in (loc.text or "").lower()
+                ]
+                product_urls = list(dict.fromkeys(product_urls))
+                target_urls = product_urls[:max_items] if max_items > 0 else product_urls
+                logger.info(f"Discovered {len(product_urls)} product URLs in sitemap. Harvesting {len(target_urls)} live SKUs...")
 
-                norm_script = ROOT_DIR / "tools" / "catalog_normalizer.py"
-                if norm_script.exists():
-                    subprocess.run(
-                        [sys.executable, str(norm_script), str(OUT_CSV), str(INDEXED_DIR), "ATLANTIC_SPICE"],
-                        check=False,
+                for idx, url in enumerate(target_urls, 1):
+                    rec, rej = parse_product_page(
+                        url, session, blocked_brands, blocked_multi, freight_per_unit=freight_per_unit
                     )
+                    if rec:
+                        approved_records.append(rec)
+                        if len(approved_records) % 50 == 0:
+                            saved_cnt = flush_outputs(approved_records, rejected_records)
+                            logger.info(f"[{idx}/{len(target_urls)}] Verified {saved_cnt} clean Atlantic Spice SKUs...")
+                    elif rej:
+                        rejected_records.append(rej)
+                    time.sleep(delay_sec + random.uniform(0.05, 0.15))
+            except Exception as err:
+                logger.warning(f"Atlantic Spice sitemap parse notice: {err}")
 
-        return len(approved_records)
+        final_cnt = flush_outputs(approved_records, rejected_records)
+        if final_cnt > 0:
+            enq = enqueue_to_sqlite(approved_records)
+            logger.info(f"Saved {final_cnt} verified Atlantic Spice SKUs (enqueued {enq} into SQLite queue)")
+            norm_script = ROOT_DIR / "tools" / "catalog_normalizer.py"
+            if norm_script.exists():
+                subprocess.run([sys.executable, str(norm_script), str(OUT_CSV), str(INDEXED_DIR), "ATLANTIC_SPICE"], check=False)
+        elif NORM_PQ.exists():
+            try:
+                approved_records = pd.read_parquet(NORM_PQ).to_dict(orient="records")
+                logger.info(f"Loaded {len(approved_records)} existing Atlantic Spice catalog rows from {NORM_PQ}.")
+            except Exception:
+                pass
+
+        cache_leads = match_catalog_against_candidate_cache(approved_records, blocked_brands, blocked_multi)
+        keepa_leads = run_atlantic_keepa_finder(blocked_brands, blocked_multi, pages=keepa_pages)
+        all_leads = cache_leads + keepa_leads
+        if all_leads:
+            post_leads_safe(all_leads)
+            logger.info(f"Saved & synced {len(all_leads)} Atlantic Spice leads ({len(cache_leads)} catalog matches + {len(keepa_leads)} Keepa discoveries).")
+
+        return len(approved_records) + len(all_leads)
     finally:
         try:
             fcntl.flock(lock_fp, fcntl.LOCK_UN)
@@ -504,10 +901,11 @@ def trigger_downstream_match_and_sync():
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Atlantic Spice Live Product Scraper v3.0")
-    parser.add_argument("--max-items", type=int, default=0, help="Max product pages to crawl (0 = all 2,882)")
+    parser = argparse.ArgumentParser(description="Atlantic Spice Live Product Scraper + Title/Keepa Matcher v3.1")
+    parser.add_argument("--max-items", type=int, default=0, help="Max product pages to crawl (0 = all)")
     parser.add_argument("--freight-per-unit", type=float, default=0.65, help="Estimated inbound freight per unit")
     parser.add_argument("--delay", type=float, default=0.4, help="Delay in seconds between requests")
+    parser.add_argument("--keepa-pages", type=int, default=2, help="Keepa Finder discovery pages")
     parser.add_argument("--run-pipeline", action="store_true", help="Run Keepa UPC matcher and Google Sheets sync after scraping")
     args = parser.parse_args()
 
@@ -515,6 +913,7 @@ if __name__ == "__main__":
         max_items=args.max_items,
         freight_per_unit=args.freight_per_unit,
         delay_sec=args.delay,
+        keepa_pages=args.keepa_pages,
     )
     if args.run_pipeline and count > 0:
         trigger_downstream_match_and_sync()
