@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Master Orchestrator & Centralized Telegram Gateway (v7.9.9 Unified Catalog Sync + Keepa Priority Gate & Exclusive Lock)
-------------------------------------------------------------------------------------------------------------------------
+Master Orchestrator & Centralized Telegram Gateway (v7.9.10 Single-Instance Backlog Guard + 75-Row Safe Batching)
+----------------------------------------------------------------------------------------------------------------
 Supervises dedicated background workers, persistent volume state, and continuous sheet growth:
 1. ReverseAmazonHunter         (tools/reverse_amazon_finder.py — paused automatically when Priority Gate is active)
 2. CrossCatalogMatcher         (tools/auto_cross_catalog_matcher_daemon.py --interval 1800)
@@ -18,7 +18,7 @@ Supervises dedicated background workers, persistent volume state, and continuous
   - PeriodicZoroScoutWorker (guarded by Priority Gate + Exclusive Keepa Lock)
   - PeriodicSpecialtyScrapersWorker (auto-discovers ALL tools/scrape_*.py, guarded by Priority Gate + Exclusive Keepa Lock)
   - PeriodicBeautyMultipackWorker (guarded by Priority Gate + Exclusive Keepa Lock)
-  - PeriodicBacklogSheetSyncWorker
+  - PeriodicBacklogSheetSyncWorker (single-instance /proc guarded, 75-row safe batching)
   - PeriodicReorderWorker
 """
 
@@ -131,6 +131,22 @@ _IP_CACHE_DATA = None
 _IP_CACHE_MTIME = 0
 _KNOWN_CATALOG_MTIMES = {}
 _PROCESSED_PO_FILES = set()
+
+
+def is_script_running(script_fragment: str) -> bool:
+    """Checks /proc to avoid launching duplicate background workers or backlog pushes."""
+    my_pid = str(os.getpid())
+    for cmd_file in glob.glob("/proc/[0-9]*/cmdline"):
+        try:
+            pid = Path(cmd_file).parent.name
+            if pid == my_pid:
+                continue
+            raw = Path(cmd_file).read_bytes().replace(b"\x00", b" ").decode("utf-8", "ignore").strip()
+            if script_fragment in raw:
+                return True
+        except Exception:
+            continue
+    return False
 
 
 def is_keepa_priority_gate_active() -> tuple[bool, str]:
@@ -310,7 +326,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(b'{"status":"healthy","service":"wholesale_mro_engine","engine":"v7_9_9_unified"}')
+            self.wfile.write(b'{"status":"healthy","service":"wholesale_mro_engine","engine":"v7_9_10_unified"}')
         elif parsed.path == "/sheet-callback":
             qs = parse_qs(parsed.query)
             action = (qs.get("action") or [""])[0]
@@ -852,13 +868,17 @@ def sync_distributor_database():
 
 
 def trigger_incremental_sheet_append():
-    """Launches a non-blocking incremental APPEND_LEADS pass using real Keepa data and $500/mo our-share gate."""
+    """Launches a single-instance incremental APPEND_LEADS pass in safe 75-row batches."""
+    if is_script_running("push_full_backlog_to_sheet.py"):
+        logger.debug("Skipping duplicate push_full_backlog_to_sheet.py spawn (already running).")
+        return
+
     backlog_script = ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"
     if backlog_script.exists():
         try:
             log_fp = open(SHEET_SYNC_LOG_FILE, "a")
             subprocess.Popen(
-                [sys.executable, "-u", str(backlog_script), "--batch-size", "250", "--max-leads", "50000"],
+                [sys.executable, "-u", str(backlog_script), "--batch-size", "75", "--max-modeled", "10500"],
                 stdout=log_fp,
                 stderr=log_fp,
             )
@@ -870,7 +890,7 @@ def run_startup_backlog_backfill():
     """Streams all qualifying real-Keepa leads on startup without ever wiping existing rows."""
     if not get_verified_webhook_url():
         return
-    logger.info("Launching Real-Keepa Backlog Streamer on startup (APPEND_LEADS, --max-leads 50000)...")
+    logger.info("Launching Real-Keepa Backlog Streamer on startup (APPEND_LEADS, --batch-size 75 --max-modeled 10500)...")
     trigger_incremental_sheet_append()
 
 
@@ -883,11 +903,14 @@ def run_periodic_backlog_sheet_sync_worker():
     logger.info(f"Periodic Real-Keepa Sheet Growth Sync ACTIVE (Interval: {BACKLOG_SYNC_INTERVAL_SECONDS}s).")
     while True:
         time.sleep(BACKLOG_SYNC_INTERVAL_SECONDS)
+        if is_script_running("push_full_backlog_to_sheet.py"):
+            logger.info("Skipping scheduled backlog sync: push_full_backlog_to_sheet.py is already running.")
+            continue
         try:
-            logger.info("Running scheduled real-Keepa APPEND_LEADS sweep to Google Sheets...")
+            logger.info("Running scheduled real-Keepa APPEND_LEADS sweep to Google Sheets (75-row batches)...")
             with open(SHEET_SYNC_LOG_FILE, "a") as log_fp:
                 subprocess.run(
-                    [sys.executable, "-u", str(backlog_script), "--batch-size", "250", "--max-leads", "50000"],
+                    [sys.executable, "-u", str(backlog_script), "--batch-size", "75", "--max-modeled", "10500"],
                     stdout=log_fp,
                     stderr=log_fp,
                     check=False,
@@ -900,14 +923,14 @@ def run_periodic_backlog_sheet_sync_worker():
 def trigger_candidate_rescore():
     logger.info("Triggering cross-catalog matcher, candidate re-score, and incremental sheet append...")
     matcher_script = ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"
-    if matcher_script.exists():
+    if matcher_script.exists() and not is_script_running("auto_cross_catalog_matcher_daemon.py"):
         try:
             subprocess.Popen([sys.executable, "-u", str(matcher_script), "--run-once"])
         except Exception as exc:
             logger.warning(f"Cross-catalog matcher trigger notice: {exc}")
 
     gate_active, _ = is_keepa_priority_gate_active()
-    if not gate_active:
+    if not gate_active and not is_script_running("reverse_amazon_finder.py"):
         script = (
             "import sys; sys.path.insert(0, '.'); "
             "from tools.reverse_amazon_finder import ReverseAmazonHunter; "
@@ -1011,7 +1034,7 @@ def run_periodic_zoro_scout_worker():
                 time.sleep(180)
                 continue
 
-            if any("zoro_target_scout.py" in open(f, "rb").read().decode("utf-8", "ignore") for f in glob.glob("/proc/[0-9]*/cmdline")):
+            if is_script_running("zoro_target_scout.py"):
                 logger.info("Zoro full-catalog scan already active; skipping overlapping pass.")
                 time.sleep(ZORO_INTERVAL_SECONDS)
                 continue
@@ -1061,6 +1084,8 @@ def discover_specialty_scrapers():
     seen_paths = set()
     for path_str in sorted(glob.glob(str(ROOT_DIR / "tools" / "scrape_*.py"))):
         p = Path(path_str)
+        if p.name in ("scrape_template.py", "scrape_contarmarket_deals.py"):
+            continue
         if p.is_file() and str(p.resolve()) not in seen_paths:
             seen_paths.add(str(p.resolve()))
             name = p.stem.replace("scrape_", "").title().replace("_", "")
@@ -1357,7 +1382,7 @@ def spawn_worker(cmd_args: list, log_file: Path) -> subprocess.Popen:
 
 
 def main():
-    logger.info(f"Initializing Master Pipeline Orchestrator v7.9.9 (DATA_DIR={DATA_DIR} | Webhook={get_verified_webhook_url()})...")
+    logger.info(f"Initializing Master Pipeline Orchestrator v7.9.10 (DATA_DIR={DATA_DIR} | Webhook={get_verified_webhook_url()})...")
 
     load_ip_blocklist_cached()
 
@@ -1427,6 +1452,9 @@ def main():
                     continue
 
                 if p is None or p.poll() is not None:
+                    script_name = script_path.name
+                    if is_script_running(script_name):
+                        continue
                     if p is not None:
                         logger.warning(f"{name} exited with code {p.poll()}. Respawning in 5s...")
                         time.sleep(5)
