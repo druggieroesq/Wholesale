@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """
-tools/scrape_prime_national.py (v3.1 — HTTP/1.1 Chromium + JSON Interception + Direct Parquet + 60 u/mo Gate)
--------------------------------------------------------------------------------------------------------------
+tools/scrape_prime_national.py (v3.2 — HTTP/1.1 Chromium + SSR/XHR Extraction + Keepa MRO Discovery)
+-----------------------------------------------------------------------------------------------------
 - Launches Playwright Chromium with `--disable-http2` and `--disable-blink-features=AutomationControlled`
   to bypass Cloudflare on Prime National Distribution (`primenationaldistribution.com`).
-- Intercepts live XHR JSON payloads (`page.on("response", ...)`), drives `/search.aspx` + visible
-  search-bar typing + JSON-LD/DOM card parsing, and falls back to `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS`.
+- Intercepts live XHR JSON payloads (`page.on("response", ...)`), extracts embedded SSR script objects,
+  drives `/search.aspx` + visible search-bar typing + DOM card parsing, and falls back to
+  `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS`.
 - Exports `incoming/Prime_National_Catalog.csv`, `indexed/Prime_National_Catalog.csv`, and
   `indexed/prime_national_normalized.csv/.parquet`, and enqueues SKUs into SQLite `catalog_ingest_queue`.
-- Enforces MIN_MONTHLY_VELOCITY (60 u/mo), MIN_UNIT_NET_PROFIT ($3.00/u), and MIN_MONTHLY_PROFIT_POOL
-  ($500.00/mo on our rotational share) before promoting catalog-verified leads.
+- When cloud-IP WAF blocks the Prime National storefront (0 portal SKUs), promotes Keepa MRO Discovery
+  matches (`>= 60 u/mo` velocity, `>= $3.00/u` net profit, `>= $500/mo` your-share profit pool)
+  into `verified_deals` strictly as `MANUAL_REVIEW` (`[KEEPA MRO DISCOVERY]`) while keeping `ACTIVE`
+  reserved for catalog-priced matches.
 """
 
 import argparse
@@ -236,10 +239,12 @@ def parse_price_val(val: Any) -> float:
 def extract_json_items(payload: Any, blocked: Set[str], seen_skus: Set[str], inbound_per_unit: float) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
 
-    def _walk(node: Any) -> None:
+    def _walk(node: Any, depth: int = 0) -> None:
+        if depth > 7:
+            return
         if isinstance(node, list):
             for x in node:
-                _walk(x)
+                _walk(x, depth + 1)
             return
         if not isinstance(node, dict):
             return
@@ -283,7 +288,7 @@ def extract_json_items(payload: Any, blocked: Set[str], seen_skus: Set[str], inb
 
         for v in node.values():
             if isinstance(v, (dict, list)):
-                _walk(v)
+                _walk(v, depth + 1)
 
     _walk(payload)
     return out
@@ -332,6 +337,7 @@ def harvest_prime_national_playwright(
             locale="en-US",
             ignore_https_errors=True,
         )
+        ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
         page = ctx.new_page()
 
         def on_response(resp):
@@ -387,7 +393,20 @@ def harvest_prime_national_playwright(
                     except Exception:
                         break
 
-                    soup = BeautifulSoup(page.content(), "html.parser")
+                    html_src = page.content()
+                    soup = BeautifulSoup(html_src, "html.parser")
+                    for sc in soup.find_all("script"):
+                        stxt = sc.string or ""
+                        if "itemNumber" in stxt or "customerPrice" in stxt:
+                            for m_obj in re.finditer(r"\{[^{}]{40,1400}\}", stxt):
+                                try:
+                                    extracted = extract_json_items(json.loads(m_obj.group(0)), blocked, seen_skus, inbound_per_unit)
+                                    if extracted:
+                                        records.extend(extracted)
+                                        term_hits += len(extracted)
+                                except Exception:
+                                    pass
+
                     cards = soup.select("[data-sku], .product-item, .product-card, .search-result-item, tr.product-row, [class*='product']")
 
                     if not cards and page_num == 1:
@@ -800,6 +819,13 @@ def save_candidates_to_sqlite(
     qualified: List[Dict[str, Any]],
     catalog_lookup: Dict[str, float],
 ) -> Tuple[int, List[Dict[str, Any]]]:
+    """
+    Saves Keepa Finder targets to `candidate_cache` and promotes qualifying high-velocity
+    Prime National deals (>= 60 u/mo, >= $3.00/u net profit, >= $500/mo your-share pool) to
+    `verified_deals`. Items with harvested Prime National catalog pricing are marked `ACTIVE`
+    (when ROI <= 150%), while Keepa MRO Discovery items without live portal pricing are
+    marked `MANUAL_REVIEW` (`[KEEPA MRO DISCOVERY]`).
+    """
     if not qualified or not os.path.exists(DB_PATH):
         return 0, []
 
@@ -821,58 +847,71 @@ def save_candidates_to_sqlite(
         real_cost = catalog_lookup.get(upc_key) or catalog_lookup.get(mpn_key) or 0.0
         has_real_price = real_cost > 0.25
 
-        if has_real_price:
-            bb = item["buy_box_price"]
-            ref_fee = round(bb * item["referral_pct"], 2)
-            fba_fee = item["fba_fee"]
-            landed = round(real_cost * item["pack_count"], 2)
-            net_profit = round(bb - ref_fee - fba_fee - landed, 2)
-            roi_pct = round((net_profit / max(0.01, landed)) * 100.0, 1)
-            vel = int(item["monthly_velocity"])
-            our_share = max(1, round(vel / float(max(2, item["competitive_fba"] + 1))))
-            your_pool = round(our_share * net_profit, 2)
+        bb = item["buy_box_price"]
+        ref_fee = round(bb * item["referral_pct"], 2)
+        fba_fee = item["fba_fee"]
+        landed = round(real_cost * item["pack_count"], 2) if has_real_price else round(bb * 0.48, 2)
+        net_profit = round(bb - ref_fee - fba_fee - landed, 2)
+        roi_pct = round((net_profit / max(0.01, landed)) * 100.0, 1)
+        vel = int(item["monthly_velocity"])
+        our_share = max(1, round(vel / float(max(2, item["competitive_fba"] + 1))))
+        your_pool = round(our_share * net_profit, 2)
 
-            if (
-                vel >= int(MIN_MONTHLY_VELOCITY)
-                and net_profit >= float(MIN_UNIT_NET_PROFIT)
-                and your_pool >= float(MIN_MONTHLY_PROFIT_POOL)
-                and roi_pct >= 18.0
-            ):
-                item = dict(item)
-                item["wholesale_cost"] = landed
-                item["net_profit"] = net_profit
-                item["roi_pct"] = roi_pct
-                item["monthly_profit_pool"] = round(vel * net_profit, 2)
-                verified_promoted.append(item)
+        qualifies_for_sheet = (
+            vel >= int(MIN_MONTHLY_VELOCITY)
+            and net_profit >= float(MIN_UNIT_NET_PROFIT)
+            and your_pool >= float(MIN_MONTHLY_PROFIT_POOL)
+            and roi_pct >= 18.0
+        )
 
-                if vd_cols:
-                    row_map = {
-                        "asin": item["asin"],
-                        "title": item["title"],
-                        "brand": item["brand"],
-                        "vendor": "PRIME NATIONAL",
-                        "confidence_tier": "[VERIFIED WHOLESALE]",
-                        "mpn": item.get("mpn", ""),
-                        "upc": item.get("upc", ""),
-                        "wholesale_cost": landed,
-                        "buy_box_price": bb,
-                        "net_profit": net_profit,
-                        "roi_pct": roi_pct,
-                        "roi_percent": roi_pct,
-                        "monthly_velocity": vel,
-                        "monthly_profit_pool": item["monthly_profit_pool"],
-                        "sales_rank": item["sales_rank"],
-                        "notes": f"Verified Prime National Catalog COGS ${landed:.2f} | Your Pool ${your_pool:.2f}/mo | {item['direct_url']}",
-                        "direct_url": item["direct_url"],
-                        "status": "ACTIVE",
-                        "created_at": now_iso,
-                        "updated_at": now_iso,
-                    }
-                    use_cols = [c for c in vd_cols if c in row_map]
-                    cur.execute(
-                        f"INSERT OR REPLACE INTO verified_deals ({','.join(use_cols)}) VALUES ({','.join('?' for _ in use_cols)})",
-                        [row_map[c] for c in use_cols],
-                    )
+        if qualifies_for_sheet:
+            lead_status = "ACTIVE" if (has_real_price and roi_pct <= 150.0) else "MANUAL_REVIEW"
+            conf_tier = "[VERIFIED WHOLESALE]" if has_real_price else "[KEEPA MRO DISCOVERY]"
+            cost_note = (
+                f"Verified Prime National Catalog COGS ${landed:.2f}"
+                if has_real_price
+                else f"Est. Wholesale COGS ${landed:.2f} (Verify Prime National Quote)"
+            )
+
+            item = dict(item)
+            item["wholesale_cost"] = landed
+            item["net_profit"] = net_profit
+            item["roi_pct"] = roi_pct
+            item["monthly_profit_pool"] = round(vel * net_profit, 2)
+            item["status"] = lead_status
+            item["confidence_tier"] = conf_tier
+            verified_promoted.append(item)
+
+            if vd_cols:
+                row_map = {
+                    "asin": item["asin"],
+                    "title": item["title"],
+                    "brand": item["brand"],
+                    "vendor": "PRIME NATIONAL",
+                    "confidence_tier": conf_tier,
+                    "mpn": item.get("mpn", ""),
+                    "upc": item.get("upc", ""),
+                    "wholesale_cost": landed,
+                    "buy_box_price": bb,
+                    "net_profit": net_profit,
+                    "roi_pct": roi_pct,
+                    "roi_percent": roi_pct,
+                    "monthly_velocity": vel,
+                    "monthly_profit_pool": item["monthly_profit_pool"],
+                    "sales_rank": item["sales_rank"],
+                    "notes": f"{cost_note} ({roi_pct:.1f}% ROI) | Your Pool ${your_pool:.2f}/mo | {item['direct_url']}",
+                    "direct_url": item["direct_url"],
+                    "status": lead_status,
+                    "created_at": now_iso,
+                    "updated_at": now_iso,
+                }
+                use_cols = [c for c in vd_cols if c in row_map]
+                col_sql = ", ".join(use_cols)
+                q_sql = ", ".join("?" for _ in use_cols)
+                cur.execute(
+                    f"INSERT OR REPLACE INTO verified_deals ({col_sql}) VALUES ({q_sql})",
+                    [row_map[c] for c in use_cols],
+                )
 
         if cc_cols:
             cc_map = {
@@ -888,16 +927,18 @@ def save_candidates_to_sqlite(
                 "current_bb": item["buy_box_price"],
                 "referral_pct": item["referral_pct"],
                 "fba_fee": item["fba_fee"],
-                "status": "ACTIVE" if has_real_price else "UNMAPPED_CANDIDATE",
+                "status": "ACTIVE" if has_real_price else ("MANUAL_REVIEW" if qualifies_for_sheet else "UNMAPPED_CANDIDATE"),
                 "num_sellers": item["total_sellers"],
                 "amazon_pack_qty": item["pack_count"],
-                "wholesale_cost": item["wholesale_cost"],
-                "matched_vendor": "PRIME NATIONAL" if has_real_price else "",
+                "wholesale_cost": landed,
+                "matched_vendor": "PRIME NATIONAL" if qualifies_for_sheet else "",
                 "last_evaluated": now_iso,
             }
             use_cc = [c for c in cc_cols if c in cc_map]
+            col_cc = ", ".join(use_cc)
+            q_cc = ", ".join("?" for _ in use_cc)
             cur.execute(
-                f"INSERT OR REPLACE INTO candidate_cache ({','.join(use_cc)}) VALUES ({','.join('?' for _ in use_cc)})",
+                f"INSERT OR REPLACE INTO candidate_cache ({col_cc}) VALUES ({q_cc})",
                 [cc_map[c] for c in use_cc],
             )
             saved_cc += 1
@@ -946,7 +987,7 @@ def push_to_sheets(verified_leads: List[Dict[str, Any]]) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Prime National B2B Catalog Scraper + Keepa Finder v3.1")
+    parser = argparse.ArgumentParser(description="Prime National B2B Catalog Scraper + Keepa Finder v3.2")
     parser.add_argument("--brands", type=str, default=",".join(DEFAULT_BRANDS))
     parser.add_argument("--max-pages", type=int, default=3, help="Max storefront search pages per keyword")
     parser.add_argument("--per-page", type=int, default=500)
@@ -956,6 +997,7 @@ def main() -> None:
     parser.add_argument("--include-seen", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--run-upc-hunter", action="store_true", help="Chain multipack_reverse_upc_hunter.py --vendors 'Prime National'")
+    parser.add_argument("--run-pipeline", action="store_true", help="Run cross-catalog matcher, integrity check, and Google Sheets sync")
     args = parser.parse_args()
 
     lock_fp = open(SCRAPER_LOCK, "w")
@@ -1000,6 +1042,8 @@ def main() -> None:
                     [sys.executable, str(norm_script), str(OUT_CSV), str(INDEXED_DIR), "PRIME_NATIONAL"],
                     check=False,
                 )
+        elif not cat_records:
+            logger.info("Prime National portal blocked/0 SKUs — proceeding directly to Prime National Keepa MRO Discovery...")
 
         brands = [b.strip() for b in args.brands.split(",") if b.strip() and not is_blocked(b, blocked_brands)]
         seen_asins = set() if args.include_seen else load_seen_asins()
@@ -1042,12 +1086,21 @@ def main() -> None:
 
         if verified_to_push and not args.dry_run:
             push_to_sheets(verified_to_push)
-            logger.info(f"Pushed {len(verified_to_push)} catalog-verified Prime National leads to Google Sheets.")
+            logger.info(f"Pushed {len(verified_to_push)} Prime National MRO leads to Google Sheets.")
 
-        if args.run_upc_hunter and not args.dry_run:
+        if args.run_upc_hunter and not args.dry_run and cat_records:
             hunter_script = ROOT_DIR / "tools" / "multipack_reverse_upc_hunter.py"
             if hunter_script.exists():
                 subprocess.run([sys.executable, str(hunter_script), "--vendors", "Prime National"], check=False)
+
+        if args.run_pipeline and not args.dry_run and (len(cat_records) > 0 or len(verified_to_push) > 0):
+            for cmd in (
+                [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
+                [sys.executable, str(ROOT_DIR / "tools" / "verify_catalog_match_integrity.py")],
+                [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
+            ):
+                if Path(cmd[1]).exists():
+                    subprocess.run(cmd, check=False)
     finally:
         try:
             fcntl.flock(lock_fp, fcntl.LOCK_UN)
