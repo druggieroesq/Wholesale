@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
 """
-tools/scrape_contarmarket_deals.py (v3.0 — DB Queue + Verified Deals + IP Blocklist + Safe 40-Row Sync)
----------------------------------------------------------------------------------------------------------
+tools/scrape_contarmarket_deals.py (v3.1 — Shopify /products.json + HTTP/1.1 Chromium + 60 u/mo Gate)
+-----------------------------------------------------------------------------------------------------
 Contarmarket Wholesale Catalog Scraper (Token-Optimized + 429 Auto-Retry):
-- Auto-discovered every 7 days by tools/weekly_catalog_refresh.py (scrape_*.py).
-- Discovers Contarmarket product URLs via sitemaps / collections, extracts UPC/GTIN/MPN and wholesale
-  pack pricing, caches metadata in /app/data/contarmarket_upc_cache.json, exports normalized CSVs to
-  incoming/ & indexed/, and registers all SKUs into SQLite `catalog_ingest_queue`.
-- Enforces NFD-normalized 2026.12.13 IP blocklist, <=10 lb standard-size ceiling, and >=2 seller guard.
-- Queries Keepa API using history=0 (1 token/UPC) with proactive token-bucket pacing (HTTP 429 backoff +
-  `tokensLeft <= 35` pause), saves qualified leads to SQLite `verified_deals` (`ACTIVE`) with exact
-  product `direct_url`, and pushes to Google Sheets in safe 40-row batches under `/tmp/sheet_webhook.lock`.
+- Discovers Contarmarket SKUs via Shopify `/products.json?limit=250`, XML sitemaps, `/collections/all`,
+  and headless Playwright Chromium (`--disable-http2`) login fallback (`CONTARMARKET_USER` / `DISTRIBUTOR_USER`).
+- Exports `incoming/Contarmarket_Catalog.csv`, `indexed/Contarmarket_Catalog.csv`, and
+  `indexed/contarmarket_normalized.csv/.parquet`, and registers SKUs in SQLite `catalog_ingest_queue`.
+- Enforces MIN_MONTHLY_VELOCITY (60 u/mo), MIN_UNIT_NET_PROFIT ($3.00/u), and MIN_MONTHLY_PROFIT_POOL
+  ($500.00/mo on our rotational share) before saving to `verified_deals` or pushing to Google Sheets.
 """
 
 import argparse
@@ -41,6 +39,13 @@ if str(ROOT_DIR) not in sys.path:
 
 load_dotenv(ROOT_DIR / ".env", override=True)
 
+try:
+    from config import MIN_MONTHLY_VELOCITY, MIN_MONTHLY_PROFIT_POOL, MIN_UNIT_NET_PROFIT
+except Exception:
+    MIN_MONTHLY_VELOCITY = 60
+    MIN_MONTHLY_PROFIT_POOL = 500.00
+    MIN_UNIT_NET_PROFIT = 3.00
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] ContarmarketScraper: %(message)s"
@@ -63,6 +68,8 @@ INDEXED_DIR.mkdir(parents=True, exist_ok=True)
 
 OUT_CSV = INCOMING_DIR / "Contarmarket_Catalog.csv"
 INDEXED_CSV = INDEXED_DIR / "Contarmarket_Catalog.csv"
+NORM_CSV = INDEXED_DIR / "contarmarket_normalized.csv"
+NORM_PQ = INDEXED_DIR / "contarmarket_normalized.parquet"
 CACHE_FILE = DATA_DIR / "contarmarket_upc_cache.json"
 IP_BLOCKLIST_FILE = DATA_DIR / "ip_blocklist.json"
 WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
@@ -164,7 +171,94 @@ def extract_pack_count(text: str) -> int:
     return 1
 
 
-def discover_product_urls() -> List[str]:
+def create_contarmarket_session() -> requests.Session:
+    sess = requests.Session()
+    sess.headers.update(HEADERS)
+    user = (os.getenv("CONTARMARKET_USER") or os.getenv("DISTRIBUTOR_USER") or "").strip()
+    pwd = (os.getenv("CONTARMARKET_PASS") or os.getenv("DISTRIBUTOR_PASS") or "").strip()
+    if not user or not pwd:
+        return sess
+    try:
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-http2", "--disable-blink-features=AutomationControlled"],
+            )
+            ctx = browser.new_context(user_agent=HEADERS["User-Agent"], ignore_https_errors=True)
+            page = ctx.new_page()
+            for login_path in ("/account/login", "/login"):
+                try:
+                    resp = page.goto(f"{BASE_SITE}{login_path}", timeout=25000, wait_until="domcontentloaded")
+                    if resp and resp.status < 400:
+                        u_loc = page.locator("input[type='email']:visible, input[name*='email' i]:visible").first
+                        p_loc = page.locator("input[type='password']:visible").first
+                        if u_loc.count() > 0 and p_loc.count() > 0:
+                            u_loc.fill(user, timeout=10000)
+                            p_loc.fill(pwd, timeout=10000)
+                            page.locator("button[type='submit']:visible, input[type='submit']:visible").first.click(timeout=10000)
+                            page.wait_for_timeout(4000)
+                            logger.info(f"Authenticated Contarmarket session for {user}")
+                            break
+                except Exception:
+                    continue
+            for c in ctx.cookies():
+                sess.cookies.set(c["name"], c["value"], domain=c.get("domain", ".contarmarket.com"))
+            browser.close()
+    except Exception:
+        pass
+    return sess
+
+
+def harvest_shopify_products_json(sess: requests.Session, cache: Dict[str, Dict[str, Any]]) -> int:
+    """Fast-path Shopify /products.json endpoint (250 items per page)."""
+    added = 0
+    for pg in range(1, 25):
+        try:
+            resp = sess.get(f"{BASE_SITE}/products.json?limit=250&page={pg}", timeout=25)
+            if resp.status_code != 200 or "json" not in (resp.headers.get("content-type") or "").lower():
+                break
+            products = resp.json().get("products") or []
+            if not products:
+                break
+            for prod in products:
+                handle = str(prod.get("handle") or "").strip()
+                url = f"{BASE_SITE}/products/{handle}" if handle else ""
+                base_title = str(prod.get("title") or "").strip()
+                brand = str(prod.get("vendor") or "CONTARMARKET").strip()
+                for var in prod.get("variants") or []:
+                    if not isinstance(var, dict) or not var.get("available", True):
+                        continue
+                    v_title = str(var.get("title") or "").strip()
+                    title = base_title if v_title in ("", "Default Title") else f"{base_title} - {v_title}"
+                    upc = normalize_upc(var.get("barcode") or "")
+                    sku = str(var.get("sku") or var.get("id") or handle).strip().upper()
+                    try:
+                        price = float(var.get("price") or 0)
+                    except ValueError:
+                        price = 0.0
+                    key = f"{url}#variant={var.get('id', sku)}" if url else sku
+                    if price > 0 and (upc or sku):
+                        cache[key] = {
+                            "url": url or f"{BASE_SITE}/search?q={urllib.parse.quote_plus(sku)}",
+                            "upc": upc,
+                            "sku": sku,
+                            "mpn": sku,
+                            "title": title,
+                            "brand": brand,
+                            "price": price,
+                        }
+                        added += 1
+            time.sleep(0.35)
+        except Exception:
+            break
+    if added > 0:
+        logger.info(f"Shopify /products.json fast-path harvested {added:,} Contarmarket variants.")
+    return added
+
+
+def discover_product_urls(sess: requests.Session) -> List[str]:
     urls: Set[str] = set()
     sitemap_candidates = [f"{BASE_SITE}/sitemap.xml", f"{BASE_SITE}/sitemap_index.xml"]
     visited_sitemaps: Set[str] = set()
@@ -175,7 +269,7 @@ def discover_product_urls() -> List[str]:
             continue
         visited_sitemaps.add(sm_url)
         try:
-            resp = requests.get(sm_url, headers=HEADERS, timeout=25)
+            resp = sess.get(sm_url, timeout=25)
             if resp.status_code != 200:
                 continue
             root = ET.fromstring(resp.content)
@@ -194,7 +288,7 @@ def discover_product_urls() -> List[str]:
     if len(urls) < 50:
         for pg in range(1, 35):
             try:
-                r = requests.get(f"{BASE_SITE}/collections/all?page={pg}", headers=HEADERS, timeout=20)
+                r = sess.get(f"{BASE_SITE}/collections/all?page={pg}", timeout=20)
                 if r.status_code != 200:
                     break
                 found = re.findall(r'href="(/products/[^"#?]+)"', r.text)
@@ -272,14 +366,14 @@ def parse_product_html(url: str, html: str) -> Optional[Dict[str, Any]]:
                 upc = nc
                 break
 
-    if not upc or price <= 0 or not in_stock:
+    if (not upc and not sku and not mpn) or price <= 0 or not in_stock:
         return None
 
     return {
         "url": url,
         "upc": upc,
-        "sku": sku,
-        "mpn": mpn,
+        "sku": sku or mpn,
+        "mpn": mpn or sku,
         "title": title,
         "brand": brand,
         "price": price,
@@ -547,7 +641,7 @@ def push_to_sheets_safe(leads: List[Dict[str, Any]]) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Contarmarket Wholesale Catalog Scraper v3.0")
+    parser = argparse.ArgumentParser(description="Contarmarket Wholesale Catalog Scraper v3.1")
     parser.add_argument("--discount", type=float, default=0.0, help="Account/volume discount rate (default 0.0)")
     parser.add_argument("--inbound-per-unit", type=float, default=0.35, help="Inbound shipping/prep per unit ($)")
     parser.add_argument("--max-html-fetches", type=int, default=500, help="Max uncached product pages to fetch per run")
@@ -566,7 +660,10 @@ def main() -> None:
     try:
         blocked = load_blocked_brands()
         cache = load_cache()
-        urls = discover_product_urls()
+        sess = create_contarmarket_session()
+
+        harvest_shopify_products_json(sess, cache)
+        urls = discover_product_urls(sess)
 
         to_fetch = urls if args.refresh_cache else [u for u in urls if u not in cache]
         to_fetch = to_fetch[: args.max_html_fetches]
@@ -574,7 +671,7 @@ def main() -> None:
 
         for idx, u in enumerate(to_fetch, 1):
             try:
-                resp = requests.get(u, headers=HEADERS, timeout=20)
+                resp = sess.get(u, timeout=20)
                 if resp.status_code == 200:
                     parsed = parse_product_html(u, resp.text)
                     if parsed:
@@ -594,8 +691,9 @@ def main() -> None:
             if not isinstance(res, dict):
                 continue
             upc = normalize_upc(res.get("upc"))
+            mpn_val = str(res.get("mpn") or res.get("sku") or upc).strip().upper()
             price = float(res.get("price") or 0)
-            if not upc or price <= 0:
+            if (not upc and not mpn_val) or price <= 0:
                 continue
             brand = str(res.get("brand") or "").strip()
             if brand and is_blocked(brand, blocked):
@@ -605,20 +703,23 @@ def main() -> None:
             net_pack = price * (1.0 - args.discount)
             pack_qty = extract_pack_count(title)
             unit_cost = round((net_pack / pack_qty) + args.inbound_per_unit, 4)
-            prod_url = str(res.get("url") or "").strip() or f"{BASE_SITE}/search?q={urllib.parse.quote_plus(upc)}"
+            prod_url = str(res.get("url") or "").strip() or f"{BASE_SITE}/search?q={urllib.parse.quote_plus(upc or mpn_val)}"
 
-            if upc in parsed_items and unit_cost >= parsed_items[upc]["single_unit_cost"]:
+            dedup_key = upc if upc else f"MPN:{mpn_val}"
+            if dedup_key in parsed_items and unit_cost >= parsed_items[dedup_key]["single_unit_cost"]:
                 continue
 
-            parsed_items[upc] = {
+            parsed_items[dedup_key] = {
                 "vendor": "CONTARMARKET",
                 "upc": upc,
-                "gtin14": upc.zfill(14),
-                "sku": str(res.get("sku") or ""),
-                "mpn": str(res.get("mpn") or res.get("sku") or upc).upper(),
+                "gtin14": upc.zfill(14) if upc else "",
+                "sku": str(res.get("sku") or mpn_val),
+                "mpn": mpn_val,
+                "clean_mpn": re.sub(r"[^A-Z0-9]", "", mpn_val),
                 "title": title,
                 "brand": norm_brand(brand) if brand else "CONTARMARKET",
                 "pack_qty": pack_qty,
+                "case_qty": pack_qty,
                 "single_unit_cost": unit_cost,
                 "unit_cost": unit_cost,
                 "wholesale_cost": unit_cost,
@@ -626,11 +727,16 @@ def main() -> None:
             }
 
         if parsed_items and not args.dry_run:
-            df = pd.DataFrame(list(parsed_items.values())).drop_duplicates(subset=["upc"], keep="last")
+            df = pd.DataFrame(list(parsed_items.values())).drop_duplicates(subset=["mpn", "title"], keep="last")
             df.to_csv(OUT_CSV, index=False)
             shutil.copy2(OUT_CSV, INDEXED_CSV)
+            df.to_csv(NORM_CSV, index=False)
+            try:
+                df.to_parquet(NORM_PQ, index=False)
+            except Exception:
+                pass
             enq = enqueue_to_sqlite(list(parsed_items.values()))
-            logger.info(f"Exported {len(df):,} Contarmarket SKUs -> {INDEXED_CSV} (enqueued {enq:,} into SQLite queue).")
+            logger.info(f"Exported {len(df):,} Contarmarket SKUs -> {INDEXED_CSV} & {NORM_PQ} (enqueued {enq:,} into SQLite queue).")
 
             norm_script = ROOT_DIR / "tools" / "catalog_normalizer.py"
             if norm_script.exists():
@@ -639,8 +745,9 @@ def main() -> None:
                     check=False,
                 )
 
-        logger.info(f"[FUNNEL] Contarmarket valid UPCs: {len(parsed_items)}. Querying Keepa...")
-        keepa_map = fetch_keepa_by_upcs(list(parsed_items.keys()), blocked=blocked)
+        upc_items = {v["upc"]: v for v in parsed_items.values() if v.get("upc")}
+        logger.info(f"[FUNNEL] Contarmarket valid UPCs: {len(upc_items)}. Querying Keepa...")
+        keepa_map = fetch_keepa_by_upcs(list(upc_items.keys()), blocked=blocked)
         logger.info(f"[FUNNEL] Keepa ASIN matches: {len(keepa_map)}")
 
         rejections = {
@@ -648,11 +755,11 @@ def main() -> None:
             "single_seller_or_bad_fba": 0,
             "negative_margin": 0,
             "roi_out_of_bounds": 0,
-            "below_180_our_share": 0,
+            "below_60u_or_500_pool": 0,
         }
         qualified: List[Dict[str, Any]] = []
 
-        for upc, item in parsed_items.items():
+        for upc, item in upc_items.items():
             kp = keepa_map.get(upc)
             if not kp or kp["buy_box_price"] < 12.0:
                 rejections["no_keepa_or_low_bb"] += 1
@@ -673,7 +780,7 @@ def main() -> None:
             base_fba = kp["fba_fee"] if kp["fba_fee"] > 0 else round(min(6.75, max(3.68, bb * 0.15)), 2)
             fba_fee = round(base_fba + (base_fba * 0.035) + (0.38 if bb < 15.0 else 0.0), 2)
             net_profit = round(bb - ref_fee - fba_fee - landed_bundle_cogs, 2)
-            if net_profit < 2.25:
+            if net_profit < float(MIN_UNIT_NET_PROFIT):
                 rejections["negative_margin"] += 1
                 continue
 
@@ -683,10 +790,10 @@ def main() -> None:
                 continue
 
             vel = kp["monthly_velocity"] if kp["monthly_velocity"] > 0 else max(1, round((kp["drops_90"] / 3.0) * 1.15))
-            our_share = round(vel / (kp["competitive_fba"] + 1), 1)
+            our_share = max(1, round(vel / float(max(2, kp["competitive_fba"] + 1))))
             our_monthly_profit = round(our_share * net_profit, 2)
-            if our_share < 6.0 or our_monthly_profit < 180.0:
-                rejections["below_180_our_share"] += 1
+            if vel < int(MIN_MONTHLY_VELOCITY) or our_monthly_profit < float(MIN_MONTHLY_PROFIT_POOL):
+                rejections["below_60u_or_500_pool"] += 1
                 continue
 
             qualified.append({
