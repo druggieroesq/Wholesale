@@ -1,18 +1,6 @@
-python3 - << 'PY'
-from pathlib import Path
-
-code = '''#!/usr/bin/env python3
+#!/usr/bin/env python3
 """
-tools/scrape_msc_direct.py (v3.2 — HTTP/1.1 Akamai Bypass + Live Search-Box XHR + Keepa MRO Discovery)
-------------------------------------------------------------------------------------------------------
-- Launches Chromium with `--disable-http2` and `--disable-blink-features=AutomationControlled`.
-- Types search queries directly into MSC Direct's live search bar to trigger XHR product JSON,
-  with fallback to `/browse/tn/?searchterm=...` (`wait_until="domcontentloaded"`), SSR JSON,
-  and rendered DOM cards.
-- Never stalls on `networkidle` timeouts.
-- When cloud-IP Akamai blocks the storefront (0 portal SKUs), automatically falls back to Keepa
-  Reverse-MRO discovery across MSC industrial brands, storing catalog-priced matches as `ACTIVE`
-  and unverified-cost discoveries strictly as `MANUAL_REVIEW` (`>= 60 u/mo`, `>= $3.00/u`, `>= $500/mo` pool).
+tools/scrape_msc_direct.py (v3.2 — HTTP/1.1 Akamai Bypass + XHR Interception + Keepa MRO Discovery)
 """
 
 import argparse
@@ -83,44 +71,15 @@ WEBHOOK_URL = os.getenv(
 ).strip()
 
 SEARCH_TERMS = [
-    "starrett",
-    "mitutoyo",
-    "3m abrasive",
-    "loctite",
-    "norton grinding",
-    "klein tools",
-    "fluke",
-    "lenox blade",
-    "irwin drill",
-    "crc lubricant",
-    "permatex",
-    "brady label",
-    "panduit",
-    "proto tools",
-    "morse cutting",
+    "starrett", "mitutoyo", "3m abrasive", "loctite", "norton grinding",
+    "klein tools", "fluke", "lenox blade", "irwin drill", "crc lubricant",
+    "permatex", "brady label", "panduit", "proto tools", "morse cutting",
 ]
 
 MSC_MRO_BRANDS = [
-    "Starrett",
-    "Mitutoyo",
-    "3M",
-    "Loctite",
-    "Norton",
-    "Klein Tools",
-    "Fluke",
-    "Lenox",
-    "Irwin",
-    "CRC",
-    "Permatex",
-    "Brady",
-    "Panduit",
-    "Proto",
-    "Stanley",
-    "DeWalt",
-    "Milwaukee",
-    "Greenlee",
-    "IDEAL",
-    "Rust-Oleum",
+    "Starrett", "Mitutoyo", "3M", "Loctite", "Norton", "Klein Tools",
+    "Fluke", "Lenox", "Irwin", "CRC", "Permatex", "Brady", "Panduit",
+    "Proto", "Stanley", "DeWalt", "Milwaukee", "Greenlee", "IDEAL", "Rust-Oleum",
 ]
 
 USER_AGENT = (
@@ -144,7 +103,7 @@ def load_blocked_brands() -> Set[str]:
                     for k in ("permanent_blocks", "brands"):
                         blocked.update(str(b).strip().upper() for b in raw.get(k, []) if isinstance(b, str) and b)
             except Exception:
-                continue
+                pass
     return blocked
 
 
@@ -157,27 +116,25 @@ def is_blocked(brand: str, title: str, blocked: Set[str]) -> bool:
 
 
 def normalize_upc(val: Any) -> str:
-    digits = re.sub(r"\\D", "", str(val or ""))
-    if len(digits) == 11:
-        digits = "0" + digits
-    return digits if len(digits) in (12, 13, 14) and len(set(digits)) > 1 else ""
+    d = re.sub(r"\D", "", str(val or ""))
+    if len(d) == 11:
+        d = "0" + d
+    return d if len(d) in (12, 13, 14) and len(set(d)) > 1 else ""
 
 
 def parse_price(text: Any) -> float:
     if isinstance(text, (int, float)):
         return float(text) if float(text) > 0 else 0.0
-    m = re.search(r"\\$?\\s*([\\d,]+(?:\\.\\d{1,2})?)", str(text or ""))
-    if not m:
-        return 0.0
+    m = re.search(r"\$?\s*([\d,]+(?:\.\d{1,2})?)", str(text or ""))
     try:
-        return float(m.group(1).replace(",", ""))
+        return float(m.group(1).replace(",", "")) if m else 0.0
     except ValueError:
         return 0.0
 
 
 def parse_pack_qty(text: str) -> int:
     m = re.search(
-        r"(?:pack\\s*of|pk\\s*of|box\\s*of|package\\s*qty)\\s*:?\\s*(\\d+)|\\b(\\d+)[-\\s]?(?:pk|pack|bx)\\b",
+        r"(?:pack\s*of|pk\s*of|box\s*of|package\s*qty)\s*:?\s*(\d+)|\b(\d+)[-\s]?(?:pk|pack|bx)\b",
         str(text or ""),
         re.I,
     )
@@ -230,7 +187,7 @@ def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[D
         if sku_raw and title_raw and price_raw is not None:
             sku = str(sku_raw).strip().upper()
             mpn = str(mpn_raw or sku).strip().upper()
-            title = re.sub(r"\\s+", " ", str(title_raw)).strip()
+            title = re.sub(r"\s+", " ", str(title_raw)).strip()
             brand = str(
                 node.get("manufacturer")
                 or node.get("brand")
@@ -241,34 +198,28 @@ def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[D
 
             if len(sku) >= 4 and len(title) >= 5 and 1.0 <= price <= 500.0 and not is_blocked(brand, title, blocked):
                 upc = normalize_upc(node.get("upc") or node.get("gtin") or "")
-                pkg_raw = node.get("packageQuantity") or node.get("pkgQty")
                 try:
-                    case_qty = int(float(pkg_raw)) if pkg_raw else parse_pack_qty(title)
-                except (TypeError, ValueError):
+                    case_qty = max(1, int(float(node.get("packageQuantity") or node.get("pkgQty") or parse_pack_qty(title))))
+                except Exception:
                     case_qty = parse_pack_qty(title)
-                case_qty = max(1, case_qty)
                 unit_cost = round(price / case_qty, 4) if case_qty > 1 else round(price, 4)
-
                 pdp_slug = str(node.get("url") or node.get("pdpUrl") or f"/product/details/{sku}").strip()
                 direct_url = pdp_slug if pdp_slug.startswith("http") else urljoin(BASE_URL, pdp_slug)
-
-                found.append(
-                    {
-                        "vendor": "MSC Direct",
-                        "brand": brand,
-                        "sku": sku,
-                        "mpn": mpn,
-                        "clean_mpn": re.sub(r"[^A-Z0-9]", "", mpn),
-                        "upc": upc,
-                        "gtin14": upc.zfill(14) if upc else "",
-                        "title": title[:180],
-                        "unit_cost": unit_cost,
-                        "wholesale_cost": unit_cost,
-                        "pack_price": round(price, 4),
-                        "case_qty": case_qty,
-                        "direct_url": direct_url,
-                    }
-                )
+                found.append({
+                    "vendor": "MSC Direct",
+                    "brand": brand,
+                    "sku": sku,
+                    "mpn": mpn,
+                    "clean_mpn": re.sub(r"[^A-Z0-9]", "", mpn),
+                    "upc": upc,
+                    "gtin14": upc.zfill(14) if upc else "",
+                    "title": title[:180],
+                    "unit_cost": unit_cost,
+                    "wholesale_cost": unit_cost,
+                    "pack_price": round(price, 4),
+                    "case_qty": case_qty,
+                    "direct_url": direct_url,
+                })
 
         for v in node.values():
             if isinstance(v, (dict, list)):
@@ -280,70 +231,19 @@ def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[D
 
 def harvest_rendered_cards(html: str, blocked: Set[str]) -> tuple[List[Dict[str, Any]], List[str]]:
     soup = BeautifulSoup(html, "html.parser")
-    cards_found: List[Dict[str, Any]] = []
-    pdp_urls: List[str] = []
-
+    cards_found, pdp_urls = [], []
     for sc in soup.find_all("script"):
         stxt = sc.string or ""
         if "mscPartNumber" in stxt or "mfrPartNumber" in stxt:
-            for m_obj in re.finditer(r"\\{[^{}]{40,1400}\\}", stxt):
+            for m_obj in re.finditer(r"\{[^{}]{40,1400}\}", stxt):
                 try:
-                    cand = json.loads(m_obj.group(0))
-                    cards_found.extend(extract_records_from_json_payload(cand, blocked))
+                    cards_found.extend(extract_records_from_json_payload(json.loads(m_obj.group(0)), blocked))
                 except Exception:
                     pass
-
     for a in soup.find_all("a", href=True):
         href = urljoin(BASE_URL, a["href"].split("?")[0].split("#")[0])
         if BASE_URL in href and "/product/details/" in href.lower() and href not in pdp_urls:
             pdp_urls.append(href)
-
-    for card in soup.select("[class*='product'], [class*='search-result'], [data-testid*='product'], article, li"):
-        link = card.find("a", href=True)
-        if not link:
-            continue
-        href = urljoin(BASE_URL, link["href"].split("?")[0].split("#")[0])
-        if "/product/details/" not in href.lower():
-            continue
-        card_text = re.sub(r"\\s+", " ", card.get_text(" ", strip=True))
-        price = parse_price(card_text)
-        if price <= 0 or len(card_text) < 12 or len(card_text) > 650:
-            continue
-
-        title_el = card.find(["h2", "h3", "h4"]) or link
-        title = re.sub(r"\\s+", " ", title_el.get_text(" ", strip=True))
-        if len(title) < 5:
-            continue
-
-        brand_m = re.search(r"(?:Brand|Manufacturer)\\s*:?\\s*([A-Za-z0-9&\\-\\s]{2,30})", card_text, re.I)
-        brand = brand_m.group(1).strip() if brand_m else title.split()[0]
-        if is_blocked(brand, title, blocked):
-            continue
-
-        msc_item = href.rstrip("/").split("/")[-1].upper()
-        mpn_m = re.search(r"(?:Mfr\\s*Part\\s*#|MPN)\\s*:?\\s*([A-Z0-9\\-]{3,28})", card_text, re.I)
-        mpn = (mpn_m.group(1) if mpn_m else msc_item).strip().upper()
-        case_qty = parse_pack_qty(title + " " + card_text)
-        unit_cost = round(price / case_qty, 4) if case_qty > 1 else round(price, 4)
-
-        cards_found.append(
-            {
-                "vendor": "MSC Direct",
-                "brand": brand,
-                "sku": msc_item,
-                "mpn": mpn,
-                "clean_mpn": re.sub(r"[^A-Z0-9]", "", mpn),
-                "upc": "",
-                "gtin14": "",
-                "title": title[:180],
-                "unit_cost": unit_cost,
-                "wholesale_cost": unit_cost,
-                "pack_price": round(price, 4),
-                "case_qty": case_qty,
-                "direct_url": href,
-            }
-        )
-
     return cards_found, pdp_urls
 
 
@@ -352,22 +252,22 @@ def save_catalog(rows: List[Dict[str, Any]]) -> None:
         logger.warning("No MSC Direct portal rows scraped; skipping CSV/Parquet overwrite.")
         return
     df = pd.DataFrame(rows).drop_duplicates(subset=["sku", "title"])
-    raw_out = INCOMING_DIR / "MSC_Direct_Catalog.csv"
-    idx_out = INDEXED_DIR / "MSC_Direct_Catalog.csv"
-    norm_csv = INDEXED_DIR / "msc_normalized.csv"
-    norm_pq = INDEXED_DIR / "msc_normalized.parquet"
-
-    df.to_csv(raw_out, index=False)
-    df.to_csv(idx_out, index=False)
-    df.to_csv(norm_csv, index=False)
+    for p in (
+        INCOMING_DIR / "MSC_Direct_Catalog.csv",
+        INDEXED_DIR / "MSC_Direct_Catalog.csv",
+        INDEXED_DIR / "msc_normalized.csv",
+    ):
+        df.to_csv(p, index=False)
     try:
-        df.to_parquet(norm_pq, index=False)
+        df.to_parquet(INDEXED_DIR / "msc_normalized.parquet", index=False)
     except Exception:
         pass
-    logger.info("Saved %d MSC Direct SKUs to %s and %s", len(df), idx_out, norm_pq)
+    logger.info("Saved %d MSC Direct SKUs.", len(df))
 
 
-def keepa_request_with_retry(method: str, url: str, params: Dict[str, Any], json_body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def keepa_request_with_retry(
+    method: str, url: str, params: Dict[str, Any], json_body: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
     for attempt in range(1, 16):
         try:
             if method == "POST":
@@ -381,9 +281,9 @@ def keepa_request_with_retry(method: str, url: str, params: Dict[str, Any], json
         if resp.status_code == 429:
             wait_sec = 65
             try:
-                refill_ms = int(resp.json().get("refillIn") or 0)
-                if refill_ms > 0:
-                    wait_sec = max(20, int(refill_ms / 1000) + 6)
+                rm = int(resp.json().get("refillIn") or 0)
+                if rm > 0:
+                    wait_sec = max(20, int(rm / 1000) + 6)
             except Exception:
                 pass
             logger.info("[KEEPA-429] Token bucket empty (%d/15). Waiting %ds...", attempt, wait_sec)
@@ -392,8 +292,7 @@ def keepa_request_with_retry(method: str, url: str, params: Dict[str, Any], json
 
         resp.raise_for_status()
         data = resp.json()
-        tokens_left = data.get("tokensLeft")
-        if isinstance(tokens_left, (int, float)) and tokens_left <= 35:
+        if isinstance(data.get("tokensLeft"), (int, float)) and data["tokensLeft"] <= 35:
             time.sleep(35)
         return data
     raise RuntimeError("Keepa rate limit persisted.")
@@ -406,8 +305,7 @@ def post_leads_safe(leads: List[Dict[str, Any]]) -> None:
     try:
         fcntl.flock(s_lock, fcntl.LOCK_EX)
         for i in range(0, len(leads), 40):
-            chunk = leads[i : i + 40]
-            is_last = (i + 40) >= len(leads)
+            chunk, is_last = leads[i : i + 40], (i + 40) >= len(leads)
             for attempt in range(1, 5):
                 try:
                     resp = requests.post(
@@ -439,7 +337,6 @@ def post_leads_safe(leads: List[Dict[str, Any]]) -> None:
 def run_msc_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float], pages: int = 2) -> int:
     if not KEEPA_API_KEY:
         return 0
-
     clean_brands = [b for b in MSC_MRO_BRANDS if not is_blocked(b, b, blocked)]
     seen: Set[str] = set()
     if SEEN_ASINS_FILE.exists():
@@ -500,37 +397,23 @@ def run_msc_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float], pa
             title = str(prod.get("title") or "").strip()
             if len(asin) != 10 or not title or is_blocked(brand, title, blocked):
                 continue
-
             seen.add(asin)
             mpn = str(prod.get("partNumber") or prod.get("model") or "").strip()
-            upc = ""
-            for fld in ("upcList", "eanList"):
-                for c in prod.get(fld) or []:
-                    upc = normalize_upc(c)
-                    if upc:
-                        break
-                if upc:
-                    break
-
-            pkg_weight_g = prod.get("packageWeight") or prod.get("itemWeight") or 0
-            if round(pkg_weight_g / 453.592, 2) > 10.0:
+            upc = next((normalize_upc(c) for fld in ("upcList", "eanList") for c in (prod.get(fld) or []) if normalize_upc(c)), "")
+            if round((prod.get("packageWeight") or prod.get("itemWeight") or 0) / 453.592, 2) > 10.0:
                 continue
 
             stats = prod.get("stats") or {}
-            current = stats.get("current") or []
-            avg90 = stats.get("avg90") or []
-            bb_cents = next((current[idx] for idx in (18, 10, 1, 0) if len(current) > idx and current[idx] and current[idx] > 0), 0)
-            avg90_cents = next((avg90[idx] for idx in (18, 10, 1, 0) if len(avg90) > idx and avg90[idx] and avg90[idx] > 0), bb_cents)
-            bb = min(round(bb_cents / 100.0, 2), round(avg90_cents / 100.0, 2)) if avg90_cents > 0 else round(bb_cents / 100.0, 2)
+            current, avg90 = stats.get("current") or [], stats.get("avg90") or []
+            bb_c = next((current[idx] for idx in (18, 10, 1, 0) if len(current) > idx and current[idx] and current[idx] > 0), 0)
+            a90_c = next((avg90[idx] for idx in (18, 10, 1, 0) if len(avg90) > idx and avg90[idx] and avg90[idx] > 0), bb_c)
+            bb = min(round(bb_c / 100.0, 2), round(a90_c / 100.0, 2)) if a90_c > 0 else round(bb_c / 100.0, 2)
             if bb < 14.0:
                 continue
 
-            mpn_clean = re.sub(r"[^A-Z0-9]", "", mpn.upper())
-            real_cost = catalog_lookup.get(upc) or catalog_lookup.get(mpn_clean) or 0.0
+            real_cost = catalog_lookup.get(upc) or catalog_lookup.get(re.sub(r"[^A-Z0-9]", "", mpn.upper())) or 0.0
             has_verified_cost = real_cost > 0.25
-
-            fba = max(0, int(stats.get("offerCountFBA") or 0))
-            fbm = max(0, int(stats.get("offerCountFBM") or 0))
+            fba, fbm = max(0, int(stats.get("offerCountFBA") or 0)), max(0, int(stats.get("offerCountFBM") or 0))
             total_sellers = max(fba + fbm, int(current[11] if len(current) > 11 and current[11] and current[11] > 0 else 0))
             if total_sellers < 2 or not ((fba == 0 and fbm >= 2) or (1 <= fba <= 6)):
                 continue
@@ -547,8 +430,8 @@ def run_msc_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float], pa
             pack_count = parse_pack_qty(title)
             landed_cogs = round(real_cost * pack_count, 2) if has_verified_cost else round(bb * 0.48, 2)
             ref_fee = round(bb * 0.12, 2)
-            fba_fee_cents = (prod.get("fbaFees") or {}).get("pickAndPackFee") or 0
-            base_fba = round(fba_fee_cents / 100.0, 2) if fba_fee_cents > 0 else round(min(6.75, max(3.68, bb * 0.15)), 2)
+            fba_c = (prod.get("fbaFees") or {}).get("pickAndPackFee") or 0
+            base_fba = round(fba_c / 100.0, 2) if fba_c > 0 else round(min(6.75, max(3.68, bb * 0.15)), 2)
             fba_fee = round(base_fba * 1.035 + (0.38 if bb < 15.0 else 0.0), 2)
 
             net_profit = round(bb - ref_fee - fba_fee - landed_cogs, 2)
@@ -564,8 +447,11 @@ def run_msc_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float], pa
             msc_url = f"{BASE_URL}/browse/tn/?searchterm={quote_plus(lookup)}"
             lead_status = "ACTIVE" if (has_verified_cost and roi_pct <= 150.0) else "MANUAL_REVIEW"
             conf_tier = "[VERIFIED WHOLESALE]" if has_verified_cost else "[KEEPA MRO DISCOVERY]"
-            cost_label = f"Verified MSC Catalog COGS ${landed_cogs:.2f}" if has_verified_cost else f"Est. Wholesale COGS ${landed_cogs:.2f} (Verify MSC Quote)"
-
+            cost_label = (
+                f"Verified MSC Catalog COGS ${landed_cogs:.2f}"
+                if has_verified_cost
+                else f"Est. Wholesale COGS ${landed_cogs:.2f} (Verify MSC Quote)"
+            )
             qualified.append({
                 "asin": asin,
                 "title": title,
@@ -577,7 +463,7 @@ def run_msc_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float], pa
                 "total_sellers": total_sellers,
                 "sales_rank": int(current[3]) if len(current) > 3 and current[3] and current[3] > 0 else 0,
                 "buy_box_price": bb,
-                "avg90_bb": round(avg90_cents / 100.0, 2),
+                "avg90_bb": round(a90_c / 100.0, 2),
                 "wholesale_cost": landed_cogs,
                 "net_profit": net_profit,
                 "roi_pct": roi_pct,
@@ -627,8 +513,10 @@ def run_msc_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float], pa
                 "updated_at": now_iso,
             }
             use_cols = [c for c in cols if c in row_map]
+            col_sql = ", ".join(use_cols)
+            q_sql = ", ".join("?" for _ in use_cols)
             cur.execute(
-                f"INSERT OR REPLACE INTO verified_deals ({','.join(use_cols)}) VALUES ({','.join('?' for _ in use_cols)})",
+                f"INSERT OR REPLACE INTO verified_deals ({col_sql}) VALUES ({q_sql})",
                 [row_map[c] for c in use_cols],
             )
         conn.commit()
@@ -642,7 +530,7 @@ def run_msc_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float], pa
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--max-items", type=int, default=3000)
-    parser.add_argument("--max-pages", type=int, default=4)
+    parser.add_argument("--max-pages", type=int, default=3)
     parser.add_argument("--keepa-pages", type=int, default=2)
     parser.add_argument("--run-pipeline", action="store_true")
     args = parser.parse_args()
@@ -663,10 +551,6 @@ def main() -> None:
 
     try:
         from playwright.sync_api import sync_playwright
-    except ImportError:
-        sync_playwright = None
-
-    if sync_playwright:
         with sync_playwright() as p:
             browser = p.chromium.launch(
                 headless=True,
@@ -691,89 +575,40 @@ def main() -> None:
                     ct = (resp.headers.get("content-type") or "").lower()
                     if "json" not in ct or resp.status >= 400:
                         return
-                    url_l = resp.url.lower()
-                    if not any(k in url_l for k in ("product", "search", "catalog", "browse", "price", "graphql", "item")):
-                        return
-                    extracted = extract_records_from_json_payload(resp.json(), blocked)
-                    if extracted:
-                        added = _add_records(extracted)
+                    if any(k in resp.url.lower() for k in ("product", "search", "catalog", "browse", "price", "graphql", "item")):
+                        added = _add_records(extract_records_from_json_payload(resp.json(), blocked))
                         if added > 0:
-                            logger.info("Intercepted +%d SKUs from MSC JSON (%s) | total=%d", added, resp.url[:75], len(records_by_key))
+                            logger.info("Intercepted +%d SKUs from MSC JSON | total=%d", added, len(records_by_key))
                 except Exception:
                     pass
 
             page.on("response", _on_response)
-
             try:
-                page.goto(BASE_URL, timeout=35000, wait_until="domcontentloaded")
-                page.wait_for_timeout(2500)
-            except Exception as exc:
-                logger.warning("MSC homepage warmup notice: %s", exc)
-
-            if DIST_USER and DIST_PASS:
-                try:
-                    page.goto(f"{BASE_URL}/webapp/wcs/stores/servlet/LogonForm", timeout=30000, wait_until="domcontentloaded")
-                    page.wait_for_timeout(1500)
-                    user_loc = page.locator("input[name='logonId']:visible, input[type='email']:visible, input[type='text']:visible").first
-                    pass_loc = page.locator("input[name='logonPassword']:visible, input[type='password']:visible").first
-                    if user_loc.count() > 0 and pass_loc.count() > 0:
-                        user_loc.fill(DIST_USER, timeout=10000)
-                        pass_loc.fill(DIST_PASS, timeout=10000)
-                        page.locator("button[type='submit']:visible, input[type='submit']:visible").first.click(timeout=10000)
-                        page.wait_for_timeout(3500)
-                except Exception as exc:
-                    logger.warning("MSC Chromium login fallback: %s", exc)
+                page.goto(BASE_URL, timeout=30000, wait_until="domcontentloaded")
+                page.wait_for_timeout(2000)
+            except Exception:
+                pass
 
             for term in SEARCH_TERMS:
                 if len(records_by_key) >= args.max_items:
                     break
-                # Try live search input on page 1 first (passes Akamai sensor), then paginated URLs
-                search_box = page.locator(
-                    "input[id*='search' i]:visible, input[name*='search' i]:visible, input[placeholder*='Search' i]:visible"
-                ).first
-                if search_box.count() > 0:
-                    try:
-                        search_box.click(timeout=5000)
-                        search_box.fill(term, timeout=5000)
-                        page.keyboard.press("Enter")
-                        page.wait_for_timeout(3200)
-                        cards, _ = harvest_rendered_cards(page.content(), blocked)
-                        added = _add_records(cards)
-                        if added > 0:
-                            logger.info("MSC search-box '%s' -> +%d SKUs (total=%d)", term, added, len(records_by_key))
-                            continue
-                    except Exception:
-                        pass
-
-                for pg_num in range(1, args.max_pages + 1):
-                    if len(records_by_key) >= args.max_items:
+                try:
+                    resp = page.goto(f"{BASE_URL}/browse/tn/?searchterm={quote_plus(term)}&page=1", timeout=25000, wait_until="domcontentloaded")
+                    if not resp or resp.status >= 400:
                         break
-                    target = f"{BASE_URL}/browse/tn/?searchterm={quote_plus(term)}&page={pg_num}"
-                    try:
-                        resp = page.goto(target, timeout=30000, wait_until="domcontentloaded")
-                        if not resp or resp.status >= 400:
-                            break
-                        page.wait_for_timeout(2200)
-                        cards, pdps = harvest_rendered_cards(page.content(), blocked)
-                        added = _add_records(cards)
-                        logger.info("MSC Chromium '%s' p.%d -> +%d SKUs, %d PDPs (total=%d)", term, pg_num, added, len(pdps), len(records_by_key))
-                        if not cards and not pdps and added == 0:
-                            break
-                    except Exception as exc:
-                        logger.warning("MSC Chromium search notice on '%s' p.%d: %s", term, pg_num, exc)
-                        break
-
+                    page.wait_for_timeout(1800)
+                    cards, _ = harvest_rendered_cards(page.content(), blocked)
+                    _add_records(cards)
+                except Exception:
+                    break
             browser.close()
+    except Exception as exc:
+        logger.warning("Playwright notice: %s", exc)
 
     rows = list(records_by_key.values())
     save_catalog(rows)
-
-    catalog_lookup: Dict[str, float] = {}
-    for r in rows:
-        if r.get("upc"):
-            catalog_lookup[r["upc"]] = float(r["unit_cost"])
-        if r.get("clean_mpn"):
-            catalog_lookup[r["clean_mpn"]] = float(r["unit_cost"])
+    catalog_lookup = {r["upc"]: float(r["unit_cost"]) for r in rows if r.get("upc")}
+    catalog_lookup.update({r["clean_mpn"]: float(r["unit_cost"]) for r in rows if r.get("clean_mpn")})
 
     if not rows:
         logger.info("MSC Direct portal blocked/0 SKUs — running MSC Keepa-Finder MRO discovery fallback...")
@@ -792,8 +627,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-'''
-
-Path("/app/tools/scrape_msc_direct.py").write_text(code.lstrip(), encoding="utf-8")
-print("[OK] Installed tools/scrape_msc_direct.py v3.2 cleanly.")
-PY
