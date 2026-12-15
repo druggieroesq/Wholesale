@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
-tools/scrape_clearbrand.py (v3.1 — Headless Chromium + Live JSON Interception + DOM Harvester)
+tools/scrape_clearbrand.py (v3.2 — ClearBrand Distribution Chromium + Live JSON Interception)
 ---------------------------------------------------------------------------------------------
-Authenticates to Clearbrand's wholesale portal inside headless Chromium, intercepts live product
-search / catalog JSON API responses (`page.on("response", ...)`), extracts rendered B2B product
-cards and PDP pricing/MPN/UPC/pack-qty, filters out blocked brands from `ip_blocklist.json`, and
-writes `Clearbrand_Catalog.csv` + `clearbrand_normalized.csv/.parquet` to `indexed/`.
+Authenticates to ClearBrand Distribution's wholesale portal (`https://www.clearbranddistribution.com`)
+inside headless Chromium, intercepts live product search / catalog JSON API responses
+(`page.on("response", ...)`), drives the on-page search input + `/collections/all`, extracts rendered
+B2B product cards and PDP pricing/MPN/UPC/pack-qty, filters out blocked brands from `ip_blocklist.json`,
+and writes `Clearbrand_Catalog.csv` + `clearbrand_normalized.csv/.parquet` to `indexed/`.
 """
 
 import argparse
@@ -14,7 +15,6 @@ import logging
 import os
 import re
 import sys
-import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 from urllib.parse import quote_plus, urljoin
@@ -44,7 +44,11 @@ INDEXED_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "indexed"
 INCOMING_DIR.mkdir(parents=True, exist_ok=True)
 INDEXED_DIR.mkdir(parents=True, exist_ok=True)
 
-BASE_URL = (os.getenv("CLEARBRAND_URL") or "https://www.clearbrand.com").rstrip("/")
+_raw_cb_url = (os.getenv("CLEARBRAND_URL") or "https://www.clearbranddistribution.com").strip().rstrip("/")
+if _raw_cb_url in ("https://www.clearbrand.com", "https://clearbrand.com"):
+    _raw_cb_url = "https://www.clearbranddistribution.com"
+BASE_URL = _raw_cb_url
+
 DIST_USER = (os.getenv("CLEARBRAND_USER") or os.getenv("DISTRIBUTOR_USER") or "wholesale.bizbridge@gmail.com").strip()
 DIST_PASS = (os.getenv("CLEARBRAND_PASS") or os.getenv("DISTRIBUTOR_PASS") or "").strip()
 
@@ -98,6 +102,12 @@ def parse_price(text: Any) -> float:
     if isinstance(text, (int, float)):
         val = float(text)
         return val / 100.0 if val >= 5000 and float(int(val)) == val else val
+    if isinstance(text, dict):
+        for k in ("wholesale_price", "b2b_price", "price", "unit_price", "minPrice", "amount", "value"):
+            if text.get(k) is not None:
+                v = parse_price(text[k])
+                if v > 0:
+                    return v
     m = re.search(r"\$?\s*([\d,]+(?:\.\d{1,2})?)", str(text or ""))
     if not m:
         return 0.0
@@ -227,7 +237,7 @@ def harvest_rendered_cards(html: str, blocked: Set[str]) -> tuple[List[Dict[str,
 
     for a in soup.find_all("a", href=True):
         href = urljoin(BASE_URL, a["href"].split("?")[0].split("#")[0])
-        if BASE_URL in href and any(seg in href.lower() for seg in ("/products/", "/product/", "/item/", "/p/")):
+        if BASE_URL in href and any(seg in href.lower() for seg in ("/products/", "/product/", "/item/", "/p/", "/catalog/")):
             if href not in pdp_urls:
                 pdp_urls.append(href)
 
@@ -236,11 +246,11 @@ def harvest_rendered_cards(html: str, blocked: Set[str]) -> tuple[List[Dict[str,
         if not link:
             continue
         href = urljoin(BASE_URL, link["href"].split("?")[0].split("#")[0])
-        if not any(seg in href.lower() for seg in ("/products/", "/product/", "/item/", "/p/")):
+        if not any(seg in href.lower() for seg in ("/products/", "/product/", "/item/", "/p/", "/catalog/")):
             continue
         card_text = re.sub(r"\s+", " ", card.get_text(" ", strip=True))
         price = parse_price(card_text)
-        if price <= 0 or len(card_text) < 12 or len(card_text) > 500:
+        if price <= 0 or len(card_text) < 12 or len(card_text) > 650:
             continue
         title_el = card.find(["h2", "h3", "h4"]) or link
         title = re.sub(r"\s+", " ", title_el.get_text(" ", strip=True))
@@ -385,13 +395,13 @@ def main() -> None:
                 if extracted:
                     added = _add_records(extracted)
                     if added > 0:
-                        logger.info("Intercepted +%d SKUs from JSON (%s) | total=%d", added, resp.url[:75], len(records_by_key))
+                        logger.info("Intercepted +%d SKUs from Clearbrand JSON (%s) | total=%d", added, resp.url[:75], len(records_by_key))
             except Exception:
                 pass
 
         page.on("response", _on_response)
 
-        # 1) Authenticate inside Chromium
+        # 1) Authenticate inside Chromium on clearbranddistribution.com
         if DIST_USER and DIST_PASS:
             for login_path in ("/account/login", "/login", "/customer/account/login"):
                 try:
@@ -425,36 +435,51 @@ def main() -> None:
             except Exception:
                 break
 
-        # 3) Navigate rendered search pages to trigger live XHR JSON + harvest DOM cards
+        # 3) Crawl /collections/all and drive on-page search input
+        for coll_pg in range(1, args.max_pages + 1):
+            if len(records_by_key) >= args.max_items:
+                break
+            try:
+                resp = page.goto(f"{BASE_URL}/collections/all?page={coll_pg}", timeout=25000, wait_until="domcontentloaded")
+                if not resp or resp.status >= 400:
+                    break
+                page.wait_for_timeout(1500)
+                cards, pdps = harvest_rendered_cards(page.content(), blocked)
+                discovered_pdps.update(pdps)
+                _add_records(cards)
+            except Exception:
+                break
+
         for term in SEARCH_TERMS:
             if len(records_by_key) >= args.max_items:
                 break
-            for pg_num in range(1, args.max_pages + 1):
-                if len(records_by_key) >= args.max_items:
-                    break
-                search_url = f"{BASE_URL}/search?q={quote_plus(term)}&page={pg_num}"
-                try:
-                    resp = page.goto(search_url, timeout=25000, wait_until="networkidle")
-                    if not resp or resp.status >= 400:
-                        continue
-                    page.wait_for_timeout(1500)
-                    html = page.content()
-                    cards, pdps = harvest_rendered_cards(html, blocked)
-                    discovered_pdps.update(pdps)
-                    added = _add_records(cards)
-                    if added > 0 or pdps:
-                        logger.info(
-                            "Clearbrand Chromium '%s' p.%d -> +%d card SKUs, %d PDPs (total=%d)",
-                            term,
-                            pg_num,
-                            added,
-                            len(pdps),
-                            len(records_by_key),
-                        )
-                    if not cards and not pdps:
-                        break
-                except Exception:
-                    continue
+            try:
+                page.goto(BASE_URL, timeout=25000, wait_until="domcontentloaded")
+                page.wait_for_timeout(1200)
+                search_box = page.locator(
+                    "input[type='search']:visible, input[placeholder*='Search' i]:visible, input[aria-label*='Search' i]:visible"
+                ).first
+                if search_box.count() > 0:
+                    search_box.click(timeout=8000)
+                    search_box.fill(term, timeout=8000)
+                    page.keyboard.press("Enter")
+                else:
+                    page.goto(f"{BASE_URL}/search?q={quote_plus(term)}", timeout=25000, wait_until="domcontentloaded")
+
+                page.wait_for_timeout(2500)
+                cards, pdps = harvest_rendered_cards(page.content(), blocked)
+                discovered_pdps.update(pdps)
+                added = _add_records(cards)
+                if added > 0 or pdps:
+                    logger.info(
+                        "Clearbrand Chromium '%s' -> +%d card SKUs, %d PDPs (total=%d)",
+                        term,
+                        added,
+                        len(pdps),
+                        len(records_by_key),
+                    )
+            except Exception:
+                continue
 
         # 4) Visit discovered PDPs inside Chromium if cards lacked full pricing/SKU details
         if len(records_by_key) < 50 and discovered_pdps:
