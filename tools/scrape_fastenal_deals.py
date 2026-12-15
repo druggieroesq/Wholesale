@@ -1,4 +1,3 @@
-cat << 'EOF' > /app/tools/scrape_fastenal_deals.py
 #!/usr/bin/env python3
 """
 tools/scrape_fastenal_deals.py (v2.3 — HTTP/1.1 Akamai Bypass + SSR/XHR Extraction + Keepa MRO Discovery)
@@ -408,7 +407,6 @@ def harvest_via_playwright(
             page.goto(BASE_URL, wait_until="domcontentloaded", timeout=45000)
             page.wait_for_timeout(3000)
 
-            # Dismiss cookie/modal banners if present
             for sel in ("button:has-text('Accept'):visible", "button:has-text('Close'):visible", "[aria-label='Close']:visible"):
                 btn = page.locator(sel).first
                 if btn.count() > 0:
@@ -495,7 +493,6 @@ def harvest_via_playwright(
                             products = list(captured_products)
                         else:
                             soup = BeautifulSoup(page.content(), "html.parser")
-                            # Check embedded SSR JSON scripts
                             for sc in soup.find_all("script"):
                                 stxt = sc.string or ""
                                 if "partNumber" in stxt or "fastenalPartNumber" in stxt:
@@ -842,7 +839,11 @@ def run_fastenal_keepa_finder(
             fastenal_url = f"{BASE_URL}/product/all?term={urllib.parse.quote_plus(lookup)}"
             lead_status = "ACTIVE" if (has_verified_cost and roi_pct <= 150.0) else "MANUAL_REVIEW"
             conf_tier = "[VERIFIED WHOLESALE]" if has_verified_cost else "[KEEPA MRO DISCOVERY]"
-            cost_label = f"Verified Fastenal Catalog COGS ${landed_cogs:.2f}" if has_verified_cost else f"Est. Wholesale COGS ${landed_cogs:.2f} (Verify Fastenal Quote)"
+            cost_label = (
+                f"Verified Fastenal Catalog COGS ${landed_cogs:.2f}"
+                if has_verified_cost
+                else f"Est. Wholesale COGS ${landed_cogs:.2f} (Verify Fastenal Quote)"
+            )
 
             qualified.append({
                 "asin": asin,
@@ -905,8 +906,10 @@ def run_fastenal_keepa_finder(
                 "updated_at": now_iso,
             }
             use_cols = [c for c in cols if c in row_map]
+            col_sql = ", ".join(use_cols)
+            q_sql = ", ".join("?" for _ in use_cols)
             cur.execute(
-                f"INSERT OR REPLACE INTO verified_deals ({','.join(use_cols)}) VALUES ({','.join('?' for _ in use_cols)})",
+                f"INSERT OR REPLACE INTO verified_deals ({col_sql}) VALUES ({q_sql})",
                 [row_map[c] for c in use_cols],
             )
         conn.commit()
@@ -997,5 +1000,3 @@ if __name__ == "__main__":
     if args.run_pipeline and count > 0:
         trigger_downstream_match_and_sync()
     sys.exit(0 if count > 0 else 1)
-EOF
-chmod +x /app/tools/scrape_fastenal_deals.py
