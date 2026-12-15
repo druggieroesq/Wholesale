@@ -1,23 +1,21 @@
 #!/usr/bin/env python3
 """
-tools/weekly_catalog_refresh.py (v3.3 — Full 18-Vendor B2B Fleet + Boot Auto-Run + Integrity Guard)
---------------------------------------------------------------------------------------------------
+tools/weekly_catalog_refresh.py (v3.4 — Hard-Coded 60 u/mo & $500/Mo Gate + Single-Instance Daemon Guard)
+----------------------------------------------------------------------------------------------------------
 Weekly Catalog Refresh Scheduler & Overnight Automation Bootstrapper.
 Runs alongside master_orchestrator.py via:
   python3 -u tools/weekly_catalog_refresh.py & python -u master_orchestrator.py
 
-Upgrades in v3.3:
-- Wires all 7 new B2B portals (`Midland Metal`, `Global Industrial`, `MSC Direct`,
-  `Motion Industries`, `Imperial Dade`, `Clearbrand`, `LollicupStore`) into `SCRIPT_ARGS_MAP`,
-  `run_startup_db_hygiene()`, and `multipack_reverse_upc_hunter.py`.
-- Preserves `UNMAPPED (NEEDS CATALOG MATCH)` rows in SQLite so `Brand Opportunity Matrix` continues
-  tracking unmapped brand demand while purging legacy speculative vendor estimates.
-- Tracks per-script execution timestamps in `weekly_catalog_refresh_state.json` (`script_last_runs`)
-  so any newly added or never-run scraper executes automatically on boot instead of waiting 7 days.
-- Chains `auto_cross_catalog_matcher_daemon.py`, `multipack_reverse_upc_hunter.py`,
-  `verify_catalog_match_integrity.py`, and safe 40-row batched Google Sheets syncing automatically.
+Upgrades in v3.4:
+- Enforces MIN_MONTHLY_VELOCITY (60 u/mo), MIN_UNIT_NET_PROFIT ($3.00/u), and
+  MIN_MONTHLY_PROFIT_POOL ($500.00/mo on our rotational share) inside `run_startup_db_hygiene()`.
+- Adds `/proc` single-instance checks (`is_script_running`) before launching background daemons
+  or backlog sheet pushes so duplicate workers never pile up alongside `master_orchestrator.py`.
+- Wires all 18 B2B portals into `SCRIPT_ARGS_MAP`, `run_startup_db_hygiene()`, and
+  `multipack_reverse_upc_hunter.py`.
 """
 import fcntl
+import glob
 import json
 import logging
 import os
@@ -37,6 +35,16 @@ logging.basicConfig(
 logger = logging.getLogger("WeeklyCatalogRefresh")
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+try:
+    from config import MIN_MONTHLY_VELOCITY, MIN_MONTHLY_PROFIT_POOL, MIN_UNIT_NET_PROFIT
+except Exception:
+    MIN_MONTHLY_VELOCITY = 60
+    MIN_MONTHLY_PROFIT_POOL = 500.00
+    MIN_UNIT_NET_PROFIT = 3.00
+
 DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data"))
 if not DATA_DIR.exists():
     DATA_DIR = ROOT_DIR / "data"
@@ -58,7 +66,7 @@ SKIP_SCRIPTS = {
 
 # Custom CLI arguments for v3.0+ scrapers so each run chains UPC/MPN hydration cleanly
 SCRIPT_ARGS_MAP: Dict[str, List[str]] = {
-    "scrape_petedge.py": ["--max-items", "4000", "--run-upc-hunter"],
+    "scrape_petedge.py": ["--max-items", "4000"],
     "scrape_fastenal_deals.py": ["--max-pages", "4", "--keepa-pages", "2"],
     "scrape_ferguson_deals.py": ["--max-pages", "3", "--pages", "2", "--run-upc-hunter"],
     "scrape_marlo_beauty.py": ["--max-items", "3000"],
@@ -74,6 +82,22 @@ SCRIPT_ARGS_MAP: Dict[str, List[str]] = {
     "scrape_clearbrand.py": ["--max-items", "3000", "--max-pages", "4"],
     "scrape_lollicupstore.py": ["--max-items", "4000"],
 }
+
+
+def is_script_running(script_fragment: str) -> bool:
+    """Checks /proc to avoid launching duplicate background daemons or backlog pushes."""
+    my_pid = str(os.getpid())
+    for cmd_file in glob.glob("/proc/[0-9]*/cmdline"):
+        try:
+            pid = Path(cmd_file).parent.name
+            if pid == my_pid:
+                continue
+            raw = Path(cmd_file).read_bytes().replace(b"\x00", b" ").decode("utf-8", "ignore").strip()
+            if script_fragment in raw:
+                return True
+        except Exception:
+            continue
+    return False
 
 
 def norm_brand(text: str) -> str:
@@ -110,7 +134,9 @@ def run_startup_db_hygiene() -> None:
     One-time startup cleanup:
     - Preserves `UNMAPPED (NEEDS CATALOG MATCH)` leads so `Brand Opportunity Matrix` retains full
       demand visibility, as well as all active catalog-backed distributors.
-    - Purges only legacy speculative/modeled vendor estimates (`Est. MRO`, `Est. Tier COGS`, etc.).
+    - Purges legacy speculative/modeled vendor estimates (`Est. MRO`, `Est. Tier COGS`, etc.).
+    - Prunes any active lead below MIN_MONTHLY_VELOCITY (60 u/mo), MIN_UNIT_NET_PROFIT ($3.00/u),
+      or MIN_MONTHLY_PROFIT_POOL ($500.00/mo on our competitive share) to `LOW_VELOCITY_PRUNED`.
     - Backfills direct_url search links across all B2B distributor portals.
     """
     db_file = Path(os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db")))
@@ -145,6 +171,18 @@ def run_startup_db_hygiene() -> None:
         """)
         purged = cur.rowcount
 
+        cur.execute("""
+            UPDATE verified_deals
+            SET status = 'LOW_VELOCITY_PRUNED'
+            WHERE status IN ('ACTIVE', 'QUALIFIED', 'READY_TO_BUY', 'READY FOR ORDER')
+              AND (
+                  COALESCE(monthly_velocity, 0) < ?
+                  OR COALESCE(net_profit, 0) < ?
+                  OR (COALESCE(net_profit, 0) * (COALESCE(monthly_velocity, 0) / 3.0)) < ?
+              )
+        """, (int(MIN_MONTHLY_VELOCITY), float(MIN_UNIT_NET_PROFIT), float(MIN_MONTHLY_PROFIT_POOL)))
+        pruned_low_vel = cur.rowcount
+
         url_backfills = [
             ("BCI", "https://www.bcidist.com/search?q=", "COALESCE(direct_url, '') = '' OR direct_url LIKE '%bci-distributors.com%'"),
             ("MSC DIRECT", "https://www.mscdirect.com/browse/tn?searchterm=", "COALESCE(direct_url, '') = ''"),
@@ -168,8 +206,11 @@ def run_startup_db_hygiene() -> None:
         conn.commit()
         conn.close()
         logger.info(
-            "Startup DB hygiene complete (Unmapped leads preserved): purged %d speculative rows | backfilled URLs=%s.",
+            "Startup DB hygiene complete: purged %d speculative rows | pruned %d low-velocity (<%d u/mo or <$%.0f/mo pool) rows | backfilled URLs=%s.",
             purged,
+            pruned_low_vel,
+            int(MIN_MONTHLY_VELOCITY),
+            float(MIN_MONTHLY_PROFIT_POOL),
             updated_counts,
         )
     except Exception as exc:
@@ -179,7 +220,7 @@ def run_startup_db_hygiene() -> None:
 def run_match_integrity_verifier(log_fh=None) -> None:
     """Run SP-API + volume/weight/pack mismatch verifier before pushing leads to Google Sheets."""
     integrity_script = TOOLS_DIR / "verify_catalog_match_integrity.py"
-    if not integrity_script.exists():
+    if not integrity_script.exists() or is_script_running("verify_catalog_match_integrity.py"):
         return
     try:
         subprocess.run(
@@ -284,7 +325,7 @@ def discover_catalog_scripts() -> List[Path]:
 
 
 def start_background_daemons() -> None:
-    """Launch cross-catalog matcher, SP-API restrictions, and immediate + periodic 40-row Google Sheets sync loops."""
+    """Launch cross-catalog matcher, SP-API restrictions, and immediate + periodic 75-row Google Sheets sync loops."""
     for d in (REPORTS_DIR, INCOMING_DIR, INDEXED_DIR):
         d.mkdir(parents=True, exist_ok=True)
 
@@ -294,7 +335,7 @@ def start_background_daemons() -> None:
     apply_defensive_guards()
 
     matcher = TOOLS_DIR / "auto_cross_catalog_matcher_daemon.py"
-    if matcher.exists():
+    if matcher.exists() and not is_script_running("auto_cross_catalog_matcher_daemon.py"):
         log_f = open(REPORTS_DIR / "cross_catalog_daemon.log", "a", encoding="utf-8")
         subprocess.Popen(
             [sys.executable, "-u", str(matcher), "--interval", "1800"],
@@ -304,7 +345,7 @@ def start_background_daemons() -> None:
         logger.info("Started auto_cross_catalog_matcher_daemon.py (--interval 1800)")
 
     restrictions = TOOLS_DIR / "sp_api_restrictions_daemon.py"
-    if restrictions.exists():
+    if restrictions.exists() and not is_script_running("sp_api_restrictions_daemon.py"):
         log_f = open(REPORTS_DIR / "sp_api_restrictions.log", "a", encoding="utf-8")
         subprocess.Popen(
             [sys.executable, "-u", str(restrictions), "--loop", "--max-brands", "100"],
@@ -321,7 +362,7 @@ def start_background_daemons() -> None:
                 run_match_integrity_verifier(log_fh=sync_log)
 
                 verified_script = TOOLS_DIR / "sync_verified_hits_to_sheets.py"
-                if verified_script.exists():
+                if verified_script.exists() and not is_script_running("sync_verified_hits_to_sheets.py"):
                     subprocess.run(
                         [sys.executable, "-u", str(verified_script)],
                         stdout=sync_log,
@@ -331,14 +372,14 @@ def start_background_daemons() -> None:
 
                 if cycle % 4 == 0:
                     backlog_script = TOOLS_DIR / "push_full_backlog_to_sheet.py"
-                    if backlog_script.exists():
+                    if backlog_script.exists() and not is_script_running("push_full_backlog_to_sheet.py"):
                         subprocess.run(
                             [
                                 sys.executable,
                                 "-u",
                                 str(backlog_script),
                                 "--batch-size",
-                                "40",
+                                "75",
                                 "--max-modeled",
                                 "10500",
                             ],
@@ -350,13 +391,13 @@ def start_background_daemons() -> None:
             time.sleep(1800)
 
     threading.Thread(target=_sheet_sync_worker, daemon=True).start()
-    logger.info("Started background Google Sheets sync worker (immediate boot sync + 30m verified / 2h 40-row backlog)")
+    logger.info("Started background Google Sheets sync worker (immediate boot sync + 30m verified / 2h 75-row backlog)")
 
 
 def run_due_catalog_scripts() -> None:
     """
     Runs any scraper/ingestor script that has never run yet OR whose last run was >= 7 days ago.
-    Chains cross-catalog matching, UPC hydration, integrity check, and 40-row sheet push.
+    Chains cross-catalog matching, UPC hydration, integrity check, and 75-row sheet push.
     """
     scripts = discover_catalog_scripts()
     if not scripts:
@@ -422,11 +463,11 @@ def run_due_catalog_scripts() -> None:
     run_match_integrity_verifier()
 
     backlog_script = TOOLS_DIR / "push_full_backlog_to_sheet.py"
-    if backlog_script.exists():
-        logger.info("Running final 40-row backlog sync to Google Sheets...")
+    if backlog_script.exists() and not is_script_running("push_full_backlog_to_sheet.py"):
+        logger.info("Running final 75-row backlog sync to Google Sheets...")
         try:
             subprocess.run(
-                [sys.executable, "-u", str(backlog_script), "--batch-size", "40", "--max-modeled", "10500"],
+                [sys.executable, "-u", str(backlog_script), "--batch-size", "75", "--max-modeled", "10500"],
                 check=False,
                 timeout=3600,
             )
@@ -448,7 +489,9 @@ def main() -> None:
 
     try:
         logger.info(
-            "Weekly Catalog Refresh Scheduler v3.3 active (full 18-vendor B2B fleet + auto-runs unexecuted scrapers on boot)."
+            "Weekly Catalog Refresh Scheduler v3.4 active (hard-coded >=%d u/mo & >=$%.0f/mo pool gate + single-instance guards).",
+            int(MIN_MONTHLY_VELOCITY),
+            float(MIN_MONTHLY_PROFIT_POOL),
         )
         start_background_daemons()
 
