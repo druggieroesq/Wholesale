@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-tools/scrape_motion_industries.py (v3.0 — Motion Industries B2B Catalog Scraper)
---------------------------------------------------------------------------------
-Authenticates to Motion Industries (motion.com) using MOTION_USER (default W1028784) /
-DISTRIBUTOR_PASS, harvests open-brand MRO, bearings, power transmission, fluid power,
-and electrical SKUs, filters out blocked brands from ip_blocklist.json, and writes
-Motion_Industries_Catalog.csv + motion_industries_normalized.csv/.parquet to
-data/catalogs/wholesale_catalogs/indexed/.
+tools/scrape_motion_industries.py (v3.1 — Motion Industries B2B Catalog Scraper + Direct Parquet Index)
+-----------------------------------------------------------------------------------------------------
+Authenticates to Motion Industries (motion.com) using MOTION_USER (default W1028784) and
+MOTION_PASS / DISTRIBUTOR_PASS with `:visible` Playwright locators, harvests open-brand MRO,
+bearings, power transmission, fluid power, and electrical SKUs, filters out ip_blocklist.json
+brands, and writes Motion_Industries_Catalog.csv + motion_industries_normalized.csv/.parquet
+to data/catalogs/wholesale_catalogs/indexed/.
 """
 
 import argparse
@@ -61,6 +61,8 @@ SEARCH_TERMS = [
     "3m abrasive",
     "bussmann fuse",
     "square d relay",
+    "smc pneumatic",
+    "festo valve",
 ]
 
 HEADERS = {
@@ -77,12 +79,16 @@ def load_blocked_brands() -> Set[str]:
             if not p.exists():
                 continue
             try:
-                raw = json.loads(p.read_text(encoding="utf-8"))
+                raw = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
                 if isinstance(raw, list):
-                    blocked.update(str(b).strip().upper() for b in raw if b)
+                    blocked.update(str(b).strip().upper() for b in raw if isinstance(b, str) and b.strip())
                 elif isinstance(raw, dict):
                     for k in ("permanent_blocks", "brands"):
-                        blocked.update(str(b).strip().upper() for b in raw.get(k, []) if isinstance(b, str) and b)
+                        blocked.update(
+                            str(b).strip().upper()
+                            for b in raw.get(k, [])
+                            if isinstance(b, str) and b.strip()
+                        )
             except Exception:
                 continue
     return blocked
@@ -98,6 +104,7 @@ def is_blocked(brand: str, title: str, blocked: Set[str]) -> bool:
 
 def login_motion_session(sess: requests.Session) -> requests.Session:
     if not MOTION_USER or not MOTION_PASS:
+        logger.info("No MOTION_USER/MOTION_PASS set; scraping public Motion Industries catalog.")
         return sess
     try:
         from playwright.sync_api import sync_playwright
@@ -106,14 +113,23 @@ def login_motion_session(sess: requests.Session) -> requests.Session:
             browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
             ctx = browser.new_context(user_agent=HEADERS["User-Agent"])
             page = ctx.new_page()
-            page.goto(f"{BASE_URL}/login", timeout=30000, wait_until="domcontentloaded")
-            user_loc = page.locator("input[type='text']:visible, input[name*='user' i]:visible, input[id*='user' i]:visible").first
+            page.goto(f"{BASE_URL}/login", timeout=35000, wait_until="domcontentloaded")
+            page.wait_for_timeout(1500)
+
+            user_loc = page.locator(
+                "input[type='text']:visible, input[name*='user' i]:visible, input[id*='user' i]:visible"
+            ).first
             pass_loc = page.locator("input[type='password']:visible").first
             if user_loc.count() > 0 and pass_loc.count() > 0:
                 user_loc.fill(MOTION_USER, timeout=12000)
                 pass_loc.fill(MOTION_PASS, timeout=12000)
-                page.locator("button[type='submit']:visible, button:has-text('Sign In'):visible").first.click(timeout=12000)
-                page.wait_for_timeout(4500)
+                btn = page.locator(
+                    "button[type='submit']:visible, button:has-text('Sign In'):visible, button:has-text('Log In'):visible"
+                ).first
+                if btn.count() > 0:
+                    btn.click(timeout=12000)
+                    page.wait_for_timeout(4500)
+
             for c in ctx.cookies():
                 sess.cookies.set(c["name"], c["value"], domain=c.get("domain", ".motion.com"))
             browser.close()
@@ -135,7 +151,7 @@ def parse_price(text: str) -> float:
 
 def parse_pack_qty(text: str) -> int:
     m = re.search(
-        r"(?:pkg\s*qty|pack\s*of|box\s*of|case\s*of|qty)\s*:?\s*(\d+)|\b(\d+)[-\s]?(?:pk|pack|bx|cs)\b",
+        r"(?:pkg\s*qty|pack\s*of|box\s*of|case\s*of|qty)\s*:?\s*(\d+)|\b(\d+)[-\s]?(?:pk|pack|bx|cs|ct)\b",
         str(text or ""),
         re.I,
     )
@@ -232,8 +248,9 @@ def scrape_product_page(sess: requests.Session, url: str, blocked: Set[str]) -> 
 
 def save_catalog(rows: List[Dict[str, Any]]) -> None:
     if not rows:
-        logger.warning("No Motion Industries rows scraped; skipping file overwrite.")
+        logger.warning("No Motion Industries rows scraped; keeping existing catalog files intact.")
         return
+
     df = pd.DataFrame(rows).drop_duplicates(subset=["sku", "title"])
     raw_out = INCOMING_DIR / "Motion_Industries_Catalog.csv"
     idx_out = INDEXED_DIR / "Motion_Industries_Catalog.csv"
@@ -245,13 +262,14 @@ def save_catalog(rows: List[Dict[str, Any]]) -> None:
     df.to_csv(norm_csv, index=False)
     try:
         df.to_parquet(norm_pq, index=False)
-    except Exception:
-        pass
-    logger.info("Saved %d Motion Industries SKUs to %s and %s", len(df), idx_out, norm_csv)
+    except Exception as exc:
+        logger.warning("Parquet write notice: %s", exc)
+
+    logger.info("Saved %d normalized Motion Industries SKUs to %s and %s", len(df), idx_out, norm_pq)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description="Motion Industries B2B Catalog Scraper (v3.1)")
     parser.add_argument("--max-items", type=int, default=3000)
     parser.add_argument("--max-pages", type=int, default=4)
     args = parser.parse_args()
