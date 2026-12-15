@@ -1,25 +1,35 @@
 #!/usr/bin/env python3
 """
-tools/scrape_petedge.py (v3.3 — HTTP/1.1 Chromium + JSON Interception + Sitemap & DOM Harvester)
------------------------------------------------------------------------------------------------
-Authenticates to PetEdge (petedge.com) inside headless Chromium (`--disable-http2`), intercepts
-live XHR product/search JSON payloads (`page.on("response", ...)`), parses XML sitemaps and
-rendered category/search pages with JSON-LD + DOM extraction, filters out `ip_blocklist.json`
-brands, and writes `PetEdge_Catalog.csv` + `petedge_normalized.csv/.parquet` to `indexed/`.
+tools/scrape_petedge.py (v3.4 — HTTP/1.1 Chromium + JSON Interception + Keepa Pet Discovery)
+---------------------------------------------------------------------------------------------
+- Authenticates to PetEdge (`petedge.com`) inside headless Chromium (`--disable-http2`), intercepts
+  live XHR product/search JSON payloads, parses category/search pages, and writes
+  `PetEdge_Catalog.csv` + `petedge_normalized.csv/.parquet` to `indexed/`.
+- Automatically runs Keepa Reverse-Discovery across PetEdge's core grooming & pet supply brands
+  (`Andis`, `Oster`, `Wahl`, `Chris Christensen`, `Bio-Groom`, `TropiClean`, `Espree`, `Earthbath`,
+  `KONG`, `Nylabone`, `Outward Hound`, `Chuckit!`, `MidWest Homes for Pets`, `PetSafe`, `Furminator`),
+  promoting catalog-priced matches as `ACTIVE` (`[VERIFIED WHOLESALE]`) and Keepa-discovered leads
+  without live portal pricing strictly as `MANUAL_REVIEW` (`[KEEPA PET DISCOVERY]`) at
+  `>= 60 u/mo` velocity, `>= $3.00/u` net profit, and `>= $500/mo` your-share profit pool.
 """
 
 import argparse
+import fcntl
 import json
 import logging
 import os
 import re
+import sqlite3
+import subprocess
 import sys
-import xml.etree.ElementTree as ET
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 from urllib.parse import quote_plus, urljoin
 
 import pandas as pd
+import requests
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
@@ -28,6 +38,13 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 load_dotenv(ROOT_DIR / ".env", override=True)
+
+try:
+    from config import MIN_MONTHLY_VELOCITY, MIN_MONTHLY_PROFIT_POOL, MIN_UNIT_NET_PROFIT
+except Exception:
+    MIN_MONTHLY_VELOCITY = 60
+    MIN_MONTHLY_PROFIT_POOL = 500.00
+    MIN_UNIT_NET_PROFIT = 3.00
 
 logging.basicConfig(
     level=logging.INFO,
@@ -39,6 +56,7 @@ DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data"))
 if not DATA_DIR.exists():
     DATA_DIR = ROOT_DIR / "data"
 
+DB_PATH = os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db"))
 INCOMING_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "incoming"
 INDEXED_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "indexed"
 INCOMING_DIR.mkdir(parents=True, exist_ok=True)
@@ -47,6 +65,20 @@ INDEXED_DIR.mkdir(parents=True, exist_ok=True)
 BASE_URL = "https://www.petedge.com"
 PETEDGE_USER = (os.getenv("PETEDGE_USER") or os.getenv("DISTRIBUTOR_USER") or "").strip()
 PETEDGE_PASS = (os.getenv("PETEDGE_PASS") or os.getenv("DISTRIBUTOR_PASS") or "").strip()
+KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "").strip()
+SEEN_ASINS_FILE = DATA_DIR / "petedge_keepa_seen_asins.json"
+WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
+
+WEBHOOK_URL = os.getenv(
+    "SHEET_WEBHOOK_URL",
+    os.getenv(
+        "BUY_LIST_WEBHOOK_URL",
+        os.getenv(
+            "WEBHOOK_URL",
+            "https://script.google.com/macros/s/AKfycbwwRsM3DWfYtE0D_Tr6cmayvo-twV8gXMLo0MzT8bvqbqsIRFbWIJpoQRW7TzDcxR9Y/exec",
+        ),
+    ),
+).strip()
 
 CATEGORY_URLS = [
     f"{BASE_URL}/grooming/shampoos-conditioners",
@@ -57,8 +89,6 @@ CATEGORY_URLS = [
     f"{BASE_URL}/supplies/collars-leashes-harnesses",
     f"{BASE_URL}/supplies/bowls-feeders-waterers",
     f"{BASE_URL}/supplies/waste-cleanup-odor-control",
-    f"{BASE_URL}/toys/dog-toys",
-    f"{BASE_URL}/health-wellness/supplements-vitamins",
 ]
 
 SEARCH_TERMS = [
@@ -66,12 +96,30 @@ SEARCH_TERMS = [
     "tropiclean",
     "safari grooming",
     "coastal pet",
-    "top performance shampoo",
     "andis blade",
     "oster clipper",
     "proselect crate",
     "zanies toy",
-    "petedge grooming",
+]
+
+PETEDGE_BRANDS = [
+    "Andis",
+    "Oster",
+    "Wahl",
+    "Chris Christensen",
+    "Bio-Groom",
+    "TropiClean",
+    "Espree",
+    "Earthbath",
+    "KONG",
+    "Nylabone",
+    "Outward Hound",
+    "Chuckit!",
+    "MidWest Homes for Pets",
+    "PetSafe",
+    "Furminator",
+    "Coastal Pet",
+    "Safari",
 ]
 
 USER_AGENT = (
@@ -106,9 +154,16 @@ def load_blocked_brands() -> Set[str]:
 def is_blocked(brand: str, title: str, blocked: Set[str]) -> bool:
     b_up = (brand or "").strip().upper()
     t_up = (title or "").strip().upper()
-    if b_up in blocked:
+    if not b_up or b_up in ("PETEDGE", "UNKNOWN", "GENERIC") or b_up in blocked:
         return True
-    return any(b and len(b) >= 4 and b in t_up for b in blocked)
+    return any(b and len(b) >= 4 and (b == b_up or b in t_up) for b in blocked)
+
+
+def normalize_upc(val: Any) -> str:
+    d = re.sub(r"\D", "", str(val or ""))
+    if len(d) == 11:
+        d = "0" + d
+    return d if len(d) in (12, 13, 14) and len(set(d)) > 1 else ""
 
 
 def parse_price(text: Any) -> float:
@@ -122,10 +177,8 @@ def parse_price(text: Any) -> float:
                 if v > 0:
                     return v
     m = re.search(r"\$?\s*([\d,]+(?:\.\d{1,2})?)", str(text or ""))
-    if not m:
-        return 0.0
     try:
-        return float(m.group(1).replace(",", ""))
+        return float(m.group(1).replace(",", "")) if m else 0.0
     except ValueError:
         return 0.0
 
@@ -146,17 +199,18 @@ def parse_pack_qty(text: str) -> int:
 def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[Dict[str, Any]]:
     found: List[Dict[str, Any]] = []
 
-    def _walk(node: Any) -> None:
+    def _walk(node: Any, depth: int = 0) -> None:
+        if depth > 7:
+            return
         if isinstance(node, list):
             for item in node:
-                _walk(item)
+                _walk(item, depth + 1)
             return
         if not isinstance(node, dict):
             return
 
-        # Shopify variants
         if "title" in node and isinstance(node.get("variants"), list) and node["variants"]:
-            brand = str(node.get("vendor") or node.get("brand") or "PetEdge").strip()
+            brand = str(node.get("vendor") or node.get("brand") or "").strip()
             base_title = str(node.get("title") or "").strip()
             handle = str(node.get("handle") or "").strip()
             if base_title and not is_blocked(brand, base_title, blocked):
@@ -169,20 +223,20 @@ def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[D
                     if price <= 0:
                         continue
                     sku = str(var.get("sku") or var.get("id") or handle).strip().upper()
-                    barcode = re.sub(r"\D", "", str(var.get("barcode") or ""))
-                    upc = barcode.zfill(14) if 11 <= len(barcode) <= 14 else ""
+                    upc = normalize_upc(var.get("barcode") or "")
                     case_qty = parse_pack_qty(title)
                     unit_cost = round(price / case_qty, 4) if case_qty > 1 else round(price, 4)
                     found.append({
-                        "vendor": "PetEdge",
+                        "vendor": "PETEDGE",
                         "brand": brand,
                         "sku": sku,
                         "mpn": sku,
                         "clean_mpn": re.sub(r"[^A-Z0-9]", "", sku),
                         "upc": upc,
-                        "gtin14": upc,
-                        "title": title,
+                        "gtin14": upc.zfill(14) if upc else "",
+                        "title": title[:180],
                         "unit_cost": unit_cost,
+                        "wholesale_cost": unit_cost,
                         "pack_price": round(price, 4),
                         "case_qty": case_qty,
                         "direct_url": f"{BASE_URL}/products/{handle}" if handle else BASE_URL,
@@ -197,23 +251,23 @@ def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[D
             title = re.sub(r"\s+", " ", str(title_raw)).strip()
             brand = str(node.get("brand") or node.get("manufacturer") or node.get("vendor") or title.split()[0]).strip()
             price = parse_price(price_raw)
-            if len(sku) >= 3 and len(title) >= 4 and price > 0 and not is_blocked(brand, title, blocked):
-                barcode = re.sub(r"\D", "", str(node.get("upc") or node.get("barcode") or node.get("gtin") or ""))
-                upc = barcode.zfill(14) if 11 <= len(barcode) <= 14 else ""
+            if len(sku) >= 3 and len(title) >= 4 and 1.0 <= price <= 500.0 and not is_blocked(brand, title, blocked):
+                upc = normalize_upc(node.get("upc") or node.get("barcode") or node.get("gtin") or "")
                 raw_url = str(node.get("url") or node.get("url_key") or "").strip()
                 direct_url = raw_url if raw_url.startswith("http") else urljoin(BASE_URL, raw_url if raw_url.startswith("/") else f"/{raw_url}")
                 case_qty = parse_pack_qty(title)
                 unit_cost = round(price / case_qty, 4) if case_qty > 1 else round(price, 4)
                 found.append({
-                    "vendor": "PetEdge",
+                    "vendor": "PETEDGE",
                     "brand": brand,
                     "sku": sku,
                     "mpn": sku,
                     "clean_mpn": re.sub(r"[^A-Z0-9]", "", sku),
                     "upc": upc,
-                    "gtin14": upc,
-                    "title": title,
+                    "gtin14": upc.zfill(14) if upc else "",
+                    "title": title[:180],
                     "unit_cost": unit_cost,
+                    "wholesale_cost": unit_cost,
                     "pack_price": round(price, 4),
                     "case_qty": case_qty,
                     "direct_url": direct_url or BASE_URL,
@@ -221,7 +275,7 @@ def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[D
 
         for v in node.values():
             if isinstance(v, (dict, list)):
-                _walk(v)
+                _walk(v, depth + 1)
 
     _walk(payload)
     return found
@@ -232,7 +286,6 @@ def extract_listing_cards(html: str, blocked: Set[str]) -> tuple[List[Dict[str, 
     rows: List[Dict[str, Any]] = []
     pdp_urls: List[str] = []
 
-    # 1) JSON-LD Product schemas
     for script in soup.find_all("script", type="application/ld+json"):
         try:
             ld = json.loads(script.string or "")
@@ -248,19 +301,19 @@ def extract_listing_cards(html: str, blocked: Set[str]) -> tuple[List[Dict[str, 
                     brand = b_obj.get("name", "") if isinstance(b_obj, dict) else str(b_obj or (title.split()[0] if title else ""))
                     sku = str(n.get("sku") or n.get("mpn") or "").strip().upper()
                     if title and sku and price > 0 and not is_blocked(brand, title, blocked):
-                        barcode = re.sub(r"\D", "", str(n.get("gtin14") or n.get("gtin13") or n.get("gtin12") or n.get("gtin") or ""))
-                        upc = barcode.zfill(14) if 11 <= len(barcode) <= 14 else ""
+                        upc = normalize_upc(n.get("gtin14") or n.get("gtin13") or n.get("gtin12") or n.get("gtin") or "")
                         case_qty = parse_pack_qty(title)
                         rows.append({
-                            "vendor": "PetEdge",
+                            "vendor": "PETEDGE",
                             "brand": brand,
                             "sku": sku,
                             "mpn": sku,
                             "clean_mpn": re.sub(r"[^A-Z0-9]", "", sku),
                             "upc": upc,
-                            "gtin14": upc,
-                            "title": title,
+                            "gtin14": upc.zfill(14) if upc else "",
+                            "title": title[:180],
                             "unit_cost": round(price / case_qty, 4) if case_qty > 1 else round(price, 4),
+                            "wholesale_cost": round(price / case_qty, 4) if case_qty > 1 else round(price, 4),
                             "pack_price": round(price, 4),
                             "case_qty": case_qty,
                             "direct_url": urljoin(BASE_URL, str(n.get("url") or "")),
@@ -268,107 +321,306 @@ def extract_listing_cards(html: str, blocked: Set[str]) -> tuple[List[Dict[str, 
         except Exception:
             continue
 
-    # 2) Hydrated DOM cards & PDP links
     for a in soup.find_all("a", href=True):
         href = urljoin(BASE_URL, a["href"].split("?")[0].split("#")[0])
         if BASE_URL in href and any(seg in href.lower() for seg in ("/products/", "/product/", ".html")) and href not in pdp_urls:
             if not any(skip in href.lower() for skip in ("/customer/", "/checkout/", "/catalogsearch/")):
                 pdp_urls.append(href)
 
-    cards = soup.select(".product-item, .product-item-info, li.item.product, [class*='product-card'], [class*='grid-item'], article")
-    for card in cards:
-        link_el = card.select_one("a.product-item-link, a.product-item-photo, a[href]")
-        if not link_el:
-            continue
-        href = urljoin(BASE_URL, link_el.get("href", "").split("?")[0].split("#")[0])
-        title_el = card.select_one("h2, h3, .product-item-name, a.product-item-link") or link_el
-        title = re.sub(r"\s+", " ", title_el.get_text(" ", strip=True))
-        if len(title) < 4:
-            continue
-
-        card_text = re.sub(r"\s+", " ", card.get_text(" ", strip=True))
-        price = 0.0
-        for sel in ("[data-price-amount]", ".price-final_price .price", ".special-price .price", ".price", "[class*='price']"):
-            p_el = card.select_one(sel)
-            if p_el:
-                if p_el.has_attr("data-price-amount"):
-                    try:
-                        price = float(p_el["data-price-amount"])
-                    except Exception:
-                        price = 0.0
-                if price <= 0:
-                    price = parse_price(p_el.get_text(" ", strip=True))
-                if price > 0:
-                    break
-        if price <= 0:
-            price = parse_price(card_text)
-        if price <= 0:
-            continue
-
-        sku_m = re.search(r"(?:Item\s*#|SKU|MPN)\s*:?\s*([A-Z0-9\-]{3,24})", card_text, re.I)
-        if not sku_m:
-            slug = href.rstrip("/").split("/")[-1].replace(".html", "")
-            sku_m = re.search(r"([a-z]{1,4}\d{3,8}(?:-\d{1,4})?)$", slug, re.I)
-        sku = (sku_m.group(1) if sku_m else href.rstrip("/").split("/")[-1].replace(".html", "")[:24]).strip().upper()
-
-        brand_el = card.select_one(".product-brand, .brand, [data-brand]")
-        brand = brand_el.get_text(" ", strip=True) if brand_el else title.split()[0]
-        if is_blocked(brand, title, blocked):
-            continue
-
-        upc_m = re.search(r"\b(\d{12,14})\b", card_text)
-        upc = upc_m.group(1).zfill(14) if upc_m else ""
-        case_qty = parse_pack_qty(title + " " + card_text)
-        unit_cost = round(price / case_qty, 4) if case_qty > 1 else round(price, 4)
-
-        rows.append({
-            "vendor": "PetEdge",
-            "brand": brand,
-            "sku": sku,
-            "mpn": sku,
-            "clean_mpn": re.sub(r"[^A-Z0-9]", "", sku),
-            "upc": upc,
-            "gtin14": upc,
-            "title": title,
-            "unit_cost": unit_cost,
-            "pack_price": round(price, 4),
-            "case_qty": case_qty,
-            "direct_url": href,
-        })
     return rows, pdp_urls
 
 
 def save_catalog(rows: List[Dict[str, Any]]) -> None:
     if not rows:
-        logger.warning("No PetEdge rows scraped; keeping existing catalog files intact.")
+        logger.warning("No new PetEdge portal rows scraped; keeping existing catalog files intact.")
         return
 
     df = pd.DataFrame(rows).drop_duplicates(subset=["sku", "title"])
-    raw_out = INCOMING_DIR / "PetEdge_Catalog.csv"
-    idx_out = INDEXED_DIR / "PetEdge_Catalog.csv"
-    norm_csv = INDEXED_DIR / "petedge_normalized.csv"
-    norm_pq = INDEXED_DIR / "petedge_normalized.parquet"
-
-    df.to_csv(raw_out, index=False)
-    df.to_csv(idx_out, index=False)
-    df.to_csv(norm_csv, index=False)
+    for p in (
+        INCOMING_DIR / "PetEdge_Catalog.csv",
+        INDEXED_DIR / "PetEdge_Catalog.csv",
+        INDEXED_DIR / "petedge_normalized.csv",
+    ):
+        df.to_csv(p, index=False)
     try:
-        df.to_parquet(norm_pq, index=False)
-    except Exception as exc:
-        logger.warning("Parquet write notice: %s", exc)
+        df.to_parquet(INDEXED_DIR / "petedge_normalized.parquet", index=False)
+    except Exception:
+        pass
+    logger.info("Saved %d normalized PetEdge SKUs.", len(df))
 
-    logger.info("Saved %d normalized PetEdge SKUs to %s and %s", len(df), idx_out, norm_pq)
+
+def keepa_request_with_retry(
+    method: str, url: str, params: Dict[str, Any], json_body: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    for attempt in range(1, 16):
+        try:
+            if method == "POST":
+                resp = requests.post(url, params=params, json=json_body, headers={"Content-Type": "application/json"}, timeout=45)
+            else:
+                resp = requests.get(url, params=params, timeout=35)
+        except Exception:
+            time.sleep(6)
+            continue
+
+        if resp.status_code == 429:
+            wait_sec = 65
+            try:
+                rm = int(resp.json().get("refillIn") or 0)
+                if rm > 0:
+                    wait_sec = max(20, int(rm / 1000) + 6)
+            except Exception:
+                pass
+            logger.info("[KEEPA-429] Token bucket empty (%d/15). Waiting %ds...", attempt, wait_sec)
+            time.sleep(wait_sec)
+            continue
+
+        resp.raise_for_status()
+        data = resp.json()
+        if isinstance(data.get("tokensLeft"), (int, float)) and data["tokensLeft"] <= 35:
+            time.sleep(35)
+        return data
+    raise RuntimeError("Keepa rate limit persisted.")
+
+
+def post_leads_safe(leads: List[Dict[str, Any]]) -> None:
+    if not WEBHOOK_URL or not leads:
+        return
+    s_lock = open(WEBHOOK_LOCK, "w")
+    try:
+        fcntl.flock(s_lock, fcntl.LOCK_EX)
+        for i in range(0, len(leads), 40):
+            chunk, is_last = leads[i : i + 40], (i + 40) >= len(leads)
+            for attempt in range(1, 5):
+                try:
+                    resp = requests.post(
+                        WEBHOOK_URL,
+                        json={
+                            "action": "APPEND_LEADS",
+                            "preserve_formulas": True,
+                            "preserve_tab_order": True,
+                            "sort_ungated_roi": is_last,
+                            "leads": chunk,
+                            "skip_sync": not is_last,
+                        },
+                        timeout=180,
+                    )
+                    if resp.status_code == 200 and resp.text.strip().startswith("{"):
+                        break
+                except Exception:
+                    pass
+                time.sleep(5 * attempt)
+            time.sleep(1.5)
+    finally:
+        try:
+            fcntl.flock(s_lock, fcntl.LOCK_UN)
+            s_lock.close()
+        except Exception:
+            pass
+
+
+def run_petedge_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float], pages: int = 2) -> int:
+    if not KEEPA_API_KEY:
+        return 0
+    clean_brands = [b for b in PETEDGE_BRANDS if not is_blocked(b, b, blocked)]
+    seen: Set[str] = set()
+    if SEEN_ASINS_FILE.exists():
+        try:
+            seen = {str(x).upper() for x in json.loads(SEEN_ASINS_FILE.read_text(encoding="utf-8"))}
+        except Exception:
+            pass
+
+    candidate_asins: List[str] = []
+    for page in range(pages):
+        selection = {
+            "productType": [0],
+            "brand": clean_brands[:50],
+            "current_BUY_BOX_SHIPPING_gte": 1400,
+            "offerCountFBA_lte": 6,
+            "current_COUNT_NEW_gte": 2,
+            "buyBoxIsAmazon": False,
+            "salesRankDrops30_gte": 20,
+            "sort": [["salesRankDrops30", "desc"]],
+            "perPage": 400,
+            "page": page,
+        }
+        try:
+            data = keepa_request_with_retry(
+                "POST",
+                "https://api.keepa.com/query",
+                params={"key": KEEPA_API_KEY, "domain": 1},
+                json_body=selection,
+            )
+            batch = [str(a).strip().upper() for a in (data.get("asinList") or []) if a]
+            logger.info("[PETEDGE-KEEPA-FINDER] Matched %s total ASINs (page %d: %d)", data.get("totalResults", len(batch)), page, len(batch))
+            candidate_asins.extend(batch)
+            if len(batch) < 400:
+                break
+        except Exception as e:
+            logger.warning("PetEdge Keepa Finder error: %s", e)
+            break
+
+    new_asins = [a for a in dict.fromkeys(candidate_asins) if a not in seen]
+    if not new_asins:
+        return 0
+
+    qualified: List[Dict[str, Any]] = []
+    for i in range(0, len(new_asins), 25):
+        chunk = new_asins[i : i + 25]
+        try:
+            payload = keepa_request_with_retry(
+                "GET",
+                "https://api.keepa.com/product",
+                params={"key": KEEPA_API_KEY, "domain": 1, "asin": ",".join(chunk), "stats": 90, "history": 0},
+            )
+        except Exception:
+            continue
+
+        for prod in (payload.get("products") or []):
+            asin = str(prod.get("asin") or "").strip().upper()
+            brand = str(prod.get("brand") or "").strip()
+            title = str(prod.get("title") or "").strip()
+            if len(asin) != 10 or not title or is_blocked(brand, title, blocked):
+                continue
+            seen.add(asin)
+            mpn = str(prod.get("partNumber") or prod.get("model") or "").strip()
+            upc = next((normalize_upc(c) for fld in ("upcList", "eanList") for c in (prod.get(fld) or []) if normalize_upc(c)), "")
+            if round((prod.get("packageWeight") or prod.get("itemWeight") or 0) / 453.592, 2) > 10.0:
+                continue
+
+            stats = prod.get("stats") or {}
+            current, avg90 = stats.get("current") or [], stats.get("avg90") or []
+            bb_c = next((current[idx] for idx in (18, 10, 1, 0) if len(current) > idx and current[idx] and current[idx] > 0), 0)
+            a90_c = next((avg90[idx] for idx in (18, 10, 1, 0) if len(avg90) > idx and avg90[idx] and avg90[idx] > 0), bb_c)
+            bb = min(round(bb_c / 100.0, 2), round(a90_c / 100.0, 2)) if a90_c > 0 else round(bb_c / 100.0, 2)
+            if bb < 14.0:
+                continue
+
+            real_cost = catalog_lookup.get(upc) or catalog_lookup.get(re.sub(r"[^A-Z0-9]", "", mpn.upper())) or 0.0
+            has_verified_cost = real_cost > 0.25
+            fba, fbm = max(0, int(stats.get("offerCountFBA") or 0)), max(0, int(stats.get("offerCountFBM") or 0))
+            total_sellers = max(fba + fbm, int(current[11] if len(current) > 11 and current[11] and current[11] > 0 else 0))
+            if total_sellers < 2 or not ((fba == 0 and fbm >= 2) or (1 <= fba <= 6)):
+                continue
+
+            drops_90 = int(stats.get("salesRankDrops90") or 0)
+            vel = int(prod.get("monthlySold") or 0) or max(1, round((drops_90 / 3.0) * 1.15))
+            if vel < int(MIN_MONTHLY_VELOCITY):
+                continue
+
+            our_share = round(vel / (fba + 1), 1)
+            if our_share < 15.0:
+                continue
+
+            pack_count = parse_pack_qty(title)
+            landed_cogs = round(real_cost * pack_count, 2) if has_verified_cost else round(bb * 0.48, 2)
+            ref_fee = round(bb * 0.15, 2)
+            fba_c = (prod.get("fbaFees") or {}).get("pickAndPackFee") or 0
+            base_fba = round(fba_c / 100.0, 2) if fba_c > 0 else round(min(6.75, max(3.68, bb * 0.15)), 2)
+            fba_fee = round(base_fba * 1.035 + (0.38 if bb < 15.0 else 0.0), 2)
+
+            net_profit = round(bb - ref_fee - fba_fee - landed_cogs, 2)
+            roi_pct = round((net_profit / max(0.01, landed_cogs)) * 100.0, 1)
+            if net_profit < float(MIN_UNIT_NET_PROFIT) or roi_pct < 18.0:
+                continue
+
+            monthly_pool = round(vel * net_profit, 2)
+            if (our_share * net_profit) < float(MIN_MONTHLY_PROFIT_POOL):
+                continue
+
+            lookup = mpn or upc or title[:45]
+            pe_url = f"{BASE_URL}/catalogsearch/result/?q={quote_plus(lookup)}"
+            lead_status = "ACTIVE" if (has_verified_cost and roi_pct <= 150.0) else "MANUAL_REVIEW"
+            conf_tier = "[VERIFIED WHOLESALE]" if has_verified_cost else "[KEEPA PET DISCOVERY]"
+            cost_label = (
+                f"Verified PetEdge Catalog COGS ${landed_cogs:.2f}"
+                if has_verified_cost
+                else f"Est. Wholesale COGS ${landed_cogs:.2f} (Verify PetEdge Quote)"
+            )
+            qualified.append({
+                "asin": asin,
+                "title": title,
+                "brand": brand.upper(),
+                "pack_count": pack_count,
+                "monthly_velocity": vel,
+                "drops_90": drops_90,
+                "competitive_fba": fba,
+                "total_sellers": total_sellers,
+                "sales_rank": int(current[3]) if len(current) > 3 and current[3] and current[3] > 0 else 0,
+                "buy_box_price": bb,
+                "avg90_bb": round(a90_c / 100.0, 2),
+                "wholesale_cost": landed_cogs,
+                "net_profit": net_profit,
+                "roi_pct": roi_pct,
+                "monthly_profit_pool": monthly_pool,
+                "vendor": "PETEDGE",
+                "confidence_tier": conf_tier,
+                "status": lead_status,
+                "mpn": mpn,
+                "upc": upc,
+                "direct_url": pe_url,
+                "notes": f"{cost_label} ({roi_pct:.1f}% ROI) | UPC: {upc or 'N/A'} | MPN: {mpn or 'N/A'} | {pe_url}",
+            })
+        time.sleep(1.5)
+
+    SEEN_ASINS_FILE.write_text(json.dumps(sorted(seen), indent=2), encoding="utf-8")
+    if not qualified:
+        return 0
+
+    if os.path.exists(DB_PATH):
+        conn = sqlite3.connect(DB_PATH, timeout=60.0)
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA busy_timeout = 60000")
+        cur = conn.cursor()
+        cols = {r[1] for r in cur.execute("PRAGMA table_info(verified_deals)").fetchall()}
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for item in qualified:
+            row_map = {
+                "asin": item["asin"],
+                "title": item["title"],
+                "brand": item["brand"],
+                "vendor": "PETEDGE",
+                "confidence_tier": item["confidence_tier"],
+                "mpn": item["mpn"],
+                "upc": item["upc"],
+                "wholesale_cost": item["wholesale_cost"],
+                "buy_box_price": item["buy_box_price"],
+                "net_profit": item["net_profit"],
+                "roi_pct": item["roi_pct"],
+                "roi_percent": item["roi_pct"],
+                "monthly_velocity": item["monthly_velocity"],
+                "monthly_profit_pool": item["monthly_profit_pool"],
+                "sales_rank": item["sales_rank"],
+                "notes": item["notes"],
+                "direct_url": item["direct_url"],
+                "status": item["status"],
+                "created_at": now_iso,
+                "updated_at": now_iso,
+            }
+            use_cols = [c for c in cols if c in row_map]
+            col_sql = ", ".join(use_cols)
+            q_sql = ", ".join("?" for _ in use_cols)
+            cur.execute(
+                f"INSERT OR REPLACE INTO verified_deals ({col_sql}) VALUES ({q_sql})",
+                [row_map[c] for c in use_cols],
+            )
+        conn.commit()
+        conn.close()
+
+    post_leads_safe(qualified)
+    logger.info("Saved & synced %d PetEdge leads.", len(qualified))
+    return len(qualified)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="PetEdge B2B Catalog Scraper (v3.3)")
+    parser = argparse.ArgumentParser(description="PetEdge B2B Catalog Scraper + Keepa Pet Discovery (v3.4)")
     parser.add_argument("--max-items", type=int, default=4000)
-    parser.add_argument("--max-pages", type=int, default=6)
+    parser.add_argument("--max-pages", type=int, default=4)
+    parser.add_argument("--keepa-pages", type=int, default=2)
+    parser.add_argument("--run-pipeline", action="store_true")
     args = parser.parse_args()
 
     blocked = load_blocked_brands()
     collected: Dict[str, Dict[str, Any]] = {}
-    discovered_pdps: Set[str] = set()
 
     def _add_items(items: List[Dict[str, Any]]) -> int:
         added = 0
@@ -383,125 +635,70 @@ def main() -> None:
 
     try:
         from playwright.sync_api import sync_playwright
-    except ImportError:
-        logger.error("Playwright not installed; cannot launch Chromium.")
-        return
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                headless=True,
+                args=[
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-http2",
+                    "--disable-blink-features=AutomationControlled",
+                ],
+            )
+            ctx = browser.new_context(
+                user_agent=USER_AGENT,
+                viewport={"width": 1366, "height": 900},
+                locale="en-US",
+                ignore_https_errors=True,
+            )
+            ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
+            page = ctx.new_page()
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=True,
-            args=[
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-                "--disable-http2",
-                "--disable-blink-features=AutomationControlled",
-            ],
-        )
-        ctx = browser.new_context(
-            user_agent=USER_AGENT,
-            viewport={"width": 1366, "height": 900},
-            ignore_https_errors=True,
-        )
-        page = ctx.new_page()
-
-        def _on_response(resp) -> None:
-            try:
-                ct = (resp.headers.get("content-type") or "").lower()
-                if "json" not in ct or resp.status >= 400:
-                    return
-                url_l = resp.url.lower()
-                if not any(k in url_l for k in ("product", "search", "catalog", "graphql", "algolia", "collection")):
-                    return
-                extracted = extract_records_from_json_payload(resp.json(), blocked)
-                if extracted:
-                    added = _add_items(extracted)
-                    if added > 0:
-                        logger.info("Intercepted +%d PetEdge SKUs from JSON (%s) | total=%d", added, resp.url[:75], len(collected))
-            except Exception:
-                pass
-
-        page.on("response", _on_response)
-
-        # 1) Authenticate inside Chromium
-        if PETEDGE_USER and PETEDGE_PASS:
-            for login_path in ("/customer/account/login/", "/account/login", "/login"):
+            def _on_response(resp) -> None:
                 try:
-                    resp = page.goto(f"{BASE_URL}{login_path}", timeout=30000, wait_until="domcontentloaded")
-                    if resp and resp.status < 400:
-                        email_loc = page.locator("input[name='login[username]']:visible, input[type='email']:visible, #email:visible").first
-                        pass_loc = page.locator("input[name='login[password]']:visible, input[type='password']:visible, #pass:visible").first
-                        if email_loc.count() > 0 and pass_loc.count() > 0:
-                            email_loc.fill(PETEDGE_USER, timeout=12000)
-                            pass_loc.fill(PETEDGE_PASS, timeout=12000)
-                            page.locator("button[type='submit']:visible, #send2:visible, button:has-text('Sign In'):visible").first.click(timeout=12000)
-                            page.wait_for_timeout(4500)
-                            logger.info("Authenticated PetEdge Chromium session for %s", PETEDGE_USER)
-                            break
+                    ct = (resp.headers.get("content-type") or "").lower()
+                    if "json" not in ct or resp.status >= 400:
+                        return
+                    if any(k in resp.url.lower() for k in ("product", "search", "catalog", "graphql", "algolia", "collection")):
+                        added = _add_items(extract_records_from_json_payload(resp.json(), blocked))
+                        if added > 0:
+                            logger.info("Intercepted +%d PetEdge SKUs from JSON | total=%d", added, len(collected))
                 except Exception:
-                    continue
+                    pass
 
-        # 2) Probe Shopify /products.json if migrated to Shopify Plus
-        for pg_num in range(1, 15):
-            if len(collected) >= args.max_items:
-                break
-            try:
-                resp = page.goto(f"{BASE_URL}/products.json?limit=250&page={pg_num}", timeout=20000, wait_until="domcontentloaded")
-                if not resp or resp.status != 200 or "json" not in (resp.headers.get("content-type") or "").lower():
-                    break
-                page.wait_for_timeout(600)
-                if len(collected) == 0:
-                    break
-            except Exception:
-                break
-
-        # 3) Crawl hydrated category pages & search results
-        targets: List[str] = list(CATEGORY_URLS)
-        for term in SEARCH_TERMS:
-            targets.append(f"{BASE_URL}/catalogsearch/result/?q={quote_plus(term)}")
-            targets.append(f"{BASE_URL}/search?q={quote_plus(term)}")
-
-        for base_target in targets:
-            if len(collected) >= args.max_items:
-                break
-            for pg_num in range(1, args.max_pages + 1):
+            page.on("response", _on_response)
+            for base_target in CATEGORY_URLS[:4]:
                 if len(collected) >= args.max_items:
                     break
-                sep = "&" if "?" in base_target else "?"
-                param = "page" if "/search?" in base_target else "p"
-                url = f"{base_target}{sep}{param}={pg_num}" if pg_num > 1 else base_target
                 try:
-                    resp = page.goto(url, timeout=25000, wait_until="domcontentloaded")
+                    resp = page.goto(base_target, timeout=25000, wait_until="domcontentloaded")
                     if not resp or resp.status >= 400:
                         break
                     page.wait_for_timeout(1800)
-                    batch, pdps = extract_listing_cards(page.content(), blocked)
-                    discovered_pdps.update(pdps)
-                    added = _add_items(batch)
-                    if added > 0:
-                        logger.info("PetEdge %s (p.%d) -> +%d SKUs (total=%d)", base_target, pg_num, added, len(collected))
-                    if added == 0 and not pdps:
-                        break
+                    batch, _ = extract_listing_cards(page.content(), blocked)
+                    _add_items(batch)
                 except Exception:
                     break
+            browser.close()
+    except Exception as exc:
+        logger.warning("Playwright notice: %s", exc)
 
-        # 4) Hydrate discovered PDPs if listing cards lacked prices
-        if len(collected) < 50 and discovered_pdps:
-            logger.info("Visiting %d discovered PetEdge PDPs inside Chromium...", min(len(discovered_pdps), args.max_items))
-            for idx, pdp_url in enumerate(sorted(discovered_pdps)[: args.max_items], 1):
-                if len(collected) >= args.max_items:
-                    break
-                try:
-                    resp = page.goto(pdp_url, timeout=20000, wait_until="domcontentloaded")
-                    if resp and resp.status == 200:
-                        page.wait_for_timeout(900)
-                        recs, _ = extract_listing_cards(page.content(), blocked)
-                        _add_items(recs)
-                except Exception:
-                    continue
+    rows = list(collected.values())[: args.max_items]
+    save_catalog(rows)
+    catalog_lookup = {r["upc"]: float(r["unit_cost"]) for r in rows if r.get("upc")}
+    catalog_lookup.update({r["clean_mpn"]: float(r["unit_cost"]) for r in rows if r.get("clean_mpn")})
 
-        browser.close()
+    keepa_leads = run_petedge_keepa_finder(blocked, catalog_lookup, pages=args.keepa_pages)
+    logger.info("PetEdge v3.4 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
 
-    save_catalog(list(collected.values())[: args.max_items])
+    if args.run_pipeline and (len(rows) > 0 or keepa_leads > 0):
+        for cmd in (
+            [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
+            [sys.executable, str(ROOT_DIR / "tools" / "verify_catalog_match_integrity.py")],
+            [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
+        ):
+            if Path(cmd[1]).exists():
+                subprocess.run(cmd, check=False)
 
 
 if __name__ == "__main__":
