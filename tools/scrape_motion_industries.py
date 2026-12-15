@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
-tools/scrape_motion_industries.py (v3.2 — Headless Chromium + Live JSON Interception + SPA DOM Harvester)
+tools/scrape_motion_industries.py (v3.3 — Headless Chromium + tRPC Search Input + Live JSON Interception)
 ----------------------------------------------------------------------------------------------------------
-Authenticates to Motion Industries (motion.com) inside headless Chromium (`W1028784`), intercepts
-live XHR product-search JSON payloads (`page.on("response", ...)`), extracts JavaScript-rendered
-MRO/bearing/power-transmission product cards and PDP specs, filters out `ip_blocklist.json` brands,
-and writes `Motion_Industries_Catalog.csv` + `motion_industries_normalized.csv/.parquet` to `indexed/`.
+Authenticates to Motion Industries (motion.com) inside headless Chromium (`W1028784`), types search
+terms directly into the live SPA search bar so Motion's `/api/trpc/products...` endpoints fire,
+intercepts all tRPC JSON product payloads (`page.on("response", ...)`), extracts rendered MRO cards
+and PDP specs, filters out `ip_blocklist.json` brands, and writes `Motion_Industries_Catalog.csv` +
+`motion_industries_normalized.csv/.parquet` to `indexed/`.
 """
 
 import argparse
@@ -102,6 +103,12 @@ def is_blocked(brand: str, title: str, blocked: Set[str]) -> bool:
 def parse_price(text: Any) -> float:
     if isinstance(text, (int, float)):
         return float(text) if float(text) > 0 else 0.0
+    if isinstance(text, dict):
+        for k in ("customerPrice", "netPrice", "unitPrice", "listPrice", "price", "value", "amount"):
+            if text.get(k) is not None:
+                v = parse_price(text[k])
+                if v > 0:
+                    return v
     m = re.search(r"\$?\s*([\d,]+(?:\.\d{1,2})?)", str(text or ""))
     if not m:
         return 0.0
@@ -125,7 +132,7 @@ def parse_pack_qty(text: str) -> int:
 
 
 def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[Dict[str, Any]]:
-    """Extracts Motion Industries SKU objects from intercepted XHR search/pricing JSON responses."""
+    """Extracts Motion Industries SKU objects from intercepted `/api/trpc/` JSON responses."""
     found: List[Dict[str, Any]] = []
 
     def _walk(node: Any) -> None:
@@ -162,6 +169,7 @@ def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[D
             or node.get("netPrice")
             or node.get("unitPrice")
             or node.get("listPrice")
+            or node.get("pricing")
             or node.get("price")
         )
 
@@ -218,26 +226,25 @@ def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[D
 
 
 def harvest_rendered_cards(html: str, blocked: Set[str]) -> tuple[List[Dict[str, Any]], List[str]]:
-    """Extracts hydrated Motion search cards and `/products/sku/` PDP links from rendered SPA HTML."""
     soup = BeautifulSoup(html, "html.parser")
     cards_found: List[Dict[str, Any]] = []
     pdp_urls: List[str] = []
 
     for a in soup.find_all("a", href=True):
         href = urljoin(BASE_URL, a["href"].split("?")[0].split("#")[0])
-        if "motion.com/products/sku/" in href.lower() and href not in pdp_urls:
+        if "motion.com/products/" in href.lower() and "/search" not in href.lower() and href not in pdp_urls:
             pdp_urls.append(href)
 
-    for card in soup.select("[class*='product'], [class*='search-result'], [data-testid*='product'], article, li"):
+    for card in soup.select("[class*='product'], [class*='search'], [data-testid*='product'], article, li"):
         link = card.find("a", href=True)
         if not link:
             continue
         href = urljoin(BASE_URL, link["href"].split("?")[0].split("#")[0])
-        if "motion.com/products/sku/" not in href.lower():
+        if "motion.com/products/" not in href.lower() or "/search" in href.lower():
             continue
         card_text = re.sub(r"\s+", " ", card.get_text(" ", strip=True))
         price = parse_price(card_text)
-        if price <= 0 or len(card_text) < 12 or len(card_text) > 650:
+        if price <= 0 or len(card_text) < 12 or len(card_text) > 700:
             continue
 
         title_el = card.find(["h2", "h3", "h4"]) or link
@@ -348,7 +355,7 @@ def save_catalog(rows: List[Dict[str, Any]]) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Motion Industries B2B Catalog Scraper (v3.2)")
+    parser = argparse.ArgumentParser(description="Motion Industries B2B Catalog Scraper (v3.3)")
     parser.add_argument("--max-items", type=int, default=3000)
     parser.add_argument("--max-pages", type=int, default=4)
     args = parser.parse_args()
@@ -385,14 +392,14 @@ def main() -> None:
                 if "json" not in ct or resp.status >= 400:
                     return
                 url_l = resp.url.lower()
-                if not any(k in url_l for k in ("product", "search", "catalog", "sku", "price", "graphql", "query")):
+                if not any(k in url_l for k in ("trpc", "product", "search", "catalog", "sku", "price", "graphql", "query")):
                     return
                 body = resp.json()
                 extracted = extract_records_from_json_payload(body, blocked)
                 if extracted:
                     added = _add_records(extracted)
                     if added > 0:
-                        logger.info("Intercepted +%d SKUs from Motion JSON (%s) | total=%d", added, resp.url[:75], len(records_by_key))
+                        logger.info("Intercepted +%d SKUs from Motion JSON (%s) | total=%d", added, resp.url[:80], len(records_by_key))
             except Exception:
                 pass
 
@@ -420,36 +427,52 @@ def main() -> None:
             except Exception as exc:
                 logger.warning("Motion Industries Chromium login fallback (using public B2B catalog): %s", exc)
 
-        # 2) Navigate hydrated React search pages so XHR JSON + rendered DOM cards fire
+        # 2) Type directly into Motion's on-page search input to trigger `/api/trpc/products...` queries
+        page.goto(BASE_URL, timeout=30000, wait_until="domcontentloaded")
+        page.wait_for_timeout(2000)
+
         for term in SEARCH_TERMS:
             if len(records_by_key) >= args.max_items:
                 break
-            for pg_num in range(1, args.max_pages + 1):
-                if len(records_by_key) >= args.max_items:
-                    break
-                search_url = f"{BASE_URL}/products/search?q={quote_plus(term)}&page={pg_num}"
-                try:
-                    resp = page.goto(search_url, timeout=30000, wait_until="networkidle")
-                    if not resp or resp.status >= 400:
+            try:
+                search_box = page.locator(
+                    "input[type='search']:visible, input[placeholder*='Search' i]:visible, input[aria-label*='Search' i]:visible"
+                ).first
+                if search_box.count() > 0:
+                    search_box.click(timeout=8000)
+                    search_box.fill(term, timeout=8000)
+                    page.keyboard.press("Enter")
+                else:
+                    page.goto(f"{BASE_URL}/products?q={quote_plus(term)}", timeout=30000, wait_until="domcontentloaded")
+
+                page.wait_for_timeout(3200)
+                cards, pdps = harvest_rendered_cards(page.content(), blocked)
+                discovered_pdps.update(pdps)
+                added = _add_records(cards)
+                logger.info(
+                    "Motion Search '%s' -> +%d card SKUs, %d PDPs (total=%d)",
+                    term,
+                    added,
+                    len(pdps),
+                    len(records_by_key),
+                )
+
+                for pg_num in range(2, args.max_pages + 1):
+                    if len(records_by_key) >= args.max_items:
                         break
-                    page.wait_for_timeout(1800)
-                    html = page.content()
-                    cards, pdps = harvest_rendered_cards(html, blocked)
-                    discovered_pdps.update(pdps)
-                    added = _add_records(cards)
-                    logger.info(
-                        "Motion Chromium '%s' p.%d -> +%d card SKUs, %d PDPs (total=%d)",
-                        term,
-                        pg_num,
-                        added,
-                        len(pdps),
-                        len(records_by_key),
-                    )
-                    if not cards and not pdps and added == 0:
+                    next_btn = page.locator(
+                        "button:has-text('Next'):visible, a:has-text('Next'):visible, [aria-label*='Next' i]:visible"
+                    ).first
+                    if next_btn.count() == 0:
                         break
-                except Exception as exc:
-                    logger.warning("Motion Chromium search notice on '%s' p.%d: %s", term, pg_num, exc)
-                    break
+                    next_btn.click(timeout=8000)
+                    page.wait_for_timeout(2800)
+                    cards, p_next = harvest_rendered_cards(page.content(), blocked)
+                    discovered_pdps.update(p_next)
+                    _add_records(cards)
+            except Exception as exc:
+                logger.warning("Motion search notice on '%s': %s", term, exc)
+                continue
 
         # 3) Visit discovered PDPs inside Chromium if cards lacked full B2B pricing
         if len(records_by_key) < 50 and discovered_pdps:
