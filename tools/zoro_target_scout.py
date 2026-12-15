@@ -1,35 +1,33 @@
 #!/usr/bin/env python3
 """
-tools/zoro_target_scout.py (v3.0 — Strict SKU/MPN Match + Full 2026 Blocklist + DB Queue + Safe 40-Row Sync)
--------------------------------------------------------------------------------------------------------------
+tools/zoro_target_scout.py (v3.1 — HTTP/1.1 Akamai Bypass + Direct Parquet Export + 60 u/mo Gate)
+---------------------------------------------------------------------------------------------------
 Authenticated Zoro.com MRO Web Portal Scanner & Wholesale Matcher:
 1. Logs into Zoro.com using ZORO_USER / ZORO_PASS (or ZORO_EMAIL / ZORO_PASSWORD) with validated ZORO_PROXY
-   support and automatic headless Playwright browser fallback if bot protection blocks HTTP search.
-2. Enforces the full NFD-normalized 2026.12.13 IP/conglomerate blocklist (`permanent_blocks` + structured
-   entries) and hazmat/oversize guards (45-lb parcel ceiling, <=48 pack-qty normalization).
-3. Validates that the matched Zoro product's MPN/UPC/brand actually corresponds to the queried candidate
-   (eliminating false-positive `$50.00` free-shipping banner or unrelated search-result price scrapes).
-4. Exports verified Zoro catalog hits to `incoming/Zoro_Catalog.csv` & `indexed/Zoro_Catalog.csv`,
-   registers them in `catalog_ingest_queue`, evaluates `AmazonGatekeeper.evaluate_asin_approval(asin)`,
-   promotes qualified deals into SQLite `verified_deals`, and optionally pushes to Google Sheets in safe
-   40-row batches (`sort_ungated_roi: is_last`).
+   support and headless Playwright Chromium (`--disable-http2`) fallback.
+2. Enforces the NFD-normalized IP blocklist (`permanent_blocks` + structured entries) and weight/pack guards.
+3. Validates that the matched Zoro product's MPN/UPC/brand matches the queried candidate.
+4. Enforces MIN_MONTHLY_VELOCITY (60 u/mo), MIN_UNIT_NET_PROFIT ($3.00/u), and MIN_MONTHLY_PROFIT_POOL
+   ($500.00/mo on our rotational share) before promoting deals to `verified_deals` or Google Sheets.
+5. Exports verified Zoro hits to `incoming/Zoro_Catalog.csv`, `indexed/Zoro_Catalog.csv`, and
+   `indexed/zoro_normalized.csv/.parquet`, and registers them in `catalog_ingest_queue`.
 """
 
+import argparse
+import fcntl
+import json
+import logging
 import os
 import re
+import shutil
+import sqlite3
 import sys
 import time
-import json
-import fcntl
-import shutil
-import logging
-import sqlite3
-import argparse
 import unicodedata
-from pathlib import Path
 from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set
 from urllib.parse import urlparse
-from typing import Any, Dict, List, Optional, Set, Tuple
 
 import pandas as pd
 import requests
@@ -42,9 +40,16 @@ if str(ROOT_DIR) not in sys.path:
 
 load_dotenv(ROOT_DIR / ".env", override=True)
 
+from config import get_logistics_profile
 from core.amazon_gatekeeper import AmazonGatekeeper
 from core.engine import is_over_weight_limit
-from config import get_logistics_profile
+
+try:
+    from config import MIN_MONTHLY_VELOCITY, MIN_MONTHLY_PROFIT_POOL, MIN_UNIT_NET_PROFIT
+except Exception:
+    MIN_MONTHLY_VELOCITY = 60
+    MIN_MONTHLY_PROFIT_POOL = 500.00
+    MIN_UNIT_NET_PROFIT = 3.00
 
 logging.basicConfig(
     level=logging.INFO,
@@ -68,6 +73,8 @@ INDEXED_DIR.mkdir(parents=True, exist_ok=True)
 
 OUT_CSV = INCOMING_DIR / "Zoro_Catalog.csv"
 INDEXED_CSV = INDEXED_DIR / "Zoro_Catalog.csv"
+NORM_CSV = INDEXED_DIR / "zoro_normalized.csv"
+NORM_PQ = INDEXED_DIR / "zoro_normalized.parquet"
 
 BLOCKLIST_PATH = Path(os.getenv("IP_BLOCKLIST_PATH", str(DATA_DIR / "ip_blocklist.json")))
 if not BLOCKLIST_PATH.exists():
@@ -224,15 +231,26 @@ class ZoroWholesaleSession:
 
         try:
             with sync_playwright() as p:
-                browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
-                ctx = browser.new_context(user_agent=USER_AGENT)
+                browser = p.chromium.launch(
+                    headless=True,
+                    args=[
+                        "--no-sandbox",
+                        "--disable-dev-shm-usage",
+                        "--disable-http2",
+                        "--disable-blink-features=AutomationControlled",
+                    ],
+                )
+                ctx = browser.new_context(user_agent=USER_AGENT, ignore_https_errors=True)
                 page = ctx.new_page()
                 page.goto("https://www.zoro.com/login/", wait_until="domcontentloaded", timeout=35000)
                 page.wait_for_timeout(2000)
-                page.fill("input[type='email'], input[name*='user' i], input[name*='email' i]", self.username)
-                page.fill("input[type='password']", self.password)
-                page.click("button[type='submit']")
-                page.wait_for_timeout(4000)
+                u_loc = page.locator("input[type='email']:visible, input[name*='user' i]:visible, input[name*='email' i]:visible").first
+                p_loc = page.locator("input[type='password']:visible").first
+                if u_loc.count() > 0 and p_loc.count() > 0:
+                    u_loc.fill(self.username, timeout=12000)
+                    p_loc.fill(self.password, timeout=12000)
+                    page.locator("button[type='submit']:visible").first.click(timeout=12000)
+                    page.wait_for_timeout(4000)
                 cookies = ctx.cookies()
                 html_low = page.content().lower()
                 browser.close()
@@ -240,7 +258,7 @@ class ZoroWholesaleSession:
                     for c in cookies:
                         self.session.cookies.set(c["name"], c["value"], domain=c.get("domain", ".zoro.com"))
                     self.is_authenticated = True
-                    logger.info("Zoro contracted account session active via Playwright.")
+                    logger.info("Zoro contracted account session active via HTTP/1.1 Playwright.")
                     return True
         except Exception as exc:
             logger.debug(f"Playwright Zoro login fallback skipped: {exc}")
@@ -329,7 +347,6 @@ class ZoroWholesaleSession:
                         if item_url.startswith("/"):
                             item_url = f"https://www.zoro.com{item_url}"
 
-                        # Verify the JSON-LD product actually matches our target UPC or MPN
                         upc_match = bool(exp_upc_clean and gtin and exp_upc_clean == gtin)
                         mpn_match = bool(
                             exp_mpn_clean
@@ -355,7 +372,6 @@ class ZoroWholesaleSession:
                 except Exception:
                     continue
 
-            # Strict product-card fallback (never scrape generic page-wide $ amounts like "$50 free shipping")
             soup = BeautifulSoup(html, "html.parser")
             for card in soup.select("[data-za='search-product-card'], .product-card, [data-sku]"):
                 card_txt = card.get_text(" ", strip=True)
@@ -400,6 +416,11 @@ def flush_zoro_catalog_and_queue(records: List[Dict[str, Any]]) -> None:
     df = pd.DataFrame(records).drop_duplicates(subset=["mpn"], keep="last")
     df.to_csv(OUT_CSV, index=False)
     shutil.copy2(OUT_CSV, INDEXED_CSV)
+    df.to_csv(NORM_CSV, index=False)
+    try:
+        df.to_parquet(NORM_PQ, index=False)
+    except Exception:
+        pass
 
     if not os.path.exists(DB_PATH):
         return
@@ -535,19 +556,22 @@ def run_zoro_mro_scan(max_items: int = 0, min_roi_pct: float = 15.0, sync_sheet:
         vel_col = "COALESCE(monthly_sold, 0)" if "monthly_sold" in cc_cols else "0"
         d90_col = "COALESCE(drops_90, 0)" if "drops_90" in cc_cols else "0"
         rank_col = "COALESCE(sales_rank, 25000)" if "sales_rank" in cc_cols else "25000"
+        sellers_col = "COALESCE(num_sellers, 3)" if "num_sellers" in cc_cols else "3"
 
         cur.execute(f"""
             SELECT asin, title, brand, mpn, upc, avg90_bb, current_bb, fba_fee,
                    referral_pct, weight_lbs, amazon_pack_qty, is_hazmat,
                    {vel_col} AS monthly_sold,
                    {d90_col} AS drops_90,
-                   {rank_col} AS sales_rank
+                   {rank_col} AS sales_rank,
+                   {sellers_col} AS num_sellers
             FROM candidate_cache
             WHERE (mpn IS NOT NULL OR upc IS NOT NULL)
               AND COALESCE(is_hazmat, 0) = 0
               AND COALESCE(status, '') NOT IN ('BLOCKED_IP_BRAND', 'REJECTED', 'HARD_BLOCKED')
               AND COALESCE(avg90_bb, current_bb, 0) >= 20.0
-            ORDER BY COALESCE(zoro_scanned_at, '') ASC, COALESCE(avg90_bb, current_bb, 0) DESC
+              AND COALESCE(monthly_sold, 0) >= {int(MIN_MONTHLY_VELOCITY)}
+            ORDER BY COALESCE(zoro_scanned_at, '') ASC, COALESCE(monthly_sold, 0) DESC, COALESCE(avg90_bb, current_bb, 0) DESC
         """)
         rows = cur.fetchall()
 
@@ -604,13 +628,16 @@ def run_zoro_mro_scan(max_items: int = 0, min_roi_pct: float = 15.0, sync_sheet:
             catalog_records.append({
                 "vendor": "ZORO",
                 "brand": norm_brand(brand),
+                "sku": (mpn or res["sku"]).upper(),
                 "mpn": (mpn or res["sku"]).upper(),
+                "clean_mpn": clean_alnum(mpn or res["sku"]),
                 "upc": upc,
                 "gtin14": upc.zfill(14) if upc else "",
                 "title": (res.get("title") or title)[:180],
                 "wholesale_cost": unit_ws_cost,
                 "unit_cost": unit_ws_cost,
                 "pack_qty": zoro_pack,
+                "case_qty": zoro_pack,
                 "direct_url": res.get("url", ""),
             })
 
@@ -626,13 +653,23 @@ def run_zoro_mro_scan(max_items: int = 0, min_roi_pct: float = 15.0, sync_sheet:
             net_profit = round(bb - landed_bundle_cogs - (bb * ref_pct) - fba_fee - prep, 2)
             roi_pct = round((net_profit / landed_bundle_cogs) * 100.0, 1)
 
-            if net_profit < 5.0 or roi_pct < min_roi_pct or roi_pct > 300.0:
-                time.sleep(0.35)
-                continue
-
             ms = int(row["monthly_sold"] or 0)
             d90 = int(row["drops_90"] or 0)
             vel = ms if ms > 0 else (max(1, round((d90 / 3.0) * 1.15)) if d90 > 0 else 5)
+            sellers = max(2, int(row["num_sellers"] or 3))
+            our_share = max(1, round(vel / float(sellers)))
+            your_pool = round(our_share * net_profit, 2)
+
+            if (
+                vel < int(MIN_MONTHLY_VELOCITY)
+                or net_profit < max(5.0, float(MIN_UNIT_NET_PROFIT))
+                or your_pool < float(MIN_MONTHLY_PROFIT_POOL)
+                or roi_pct < min_roi_pct
+                or roi_pct > 300.0
+            ):
+                time.sleep(0.35)
+                continue
+
             rank = int(row["sales_rank"] or 25000)
             monthly_pool = round(vel * net_profit, 2)
 
@@ -645,7 +682,7 @@ def run_zoro_mro_scan(max_items: int = 0, min_roi_pct: float = 15.0, sync_sheet:
             notes = (
                 f"{gate_tag} SKU #{res['sku']} | "
                 f"{amz_pack}-pk COGS ${landed_bundle_cogs:.2f} | "
-                f"${net_profit:.2f} net ({roi_pct:.1f}% ROI)"
+                f"${net_profit:.2f} net ({roi_pct:.1f}% ROI) | Your Pool ${your_pool:.2f}/mo"
             )
 
             cur.execute("""
@@ -733,7 +770,7 @@ def run_zoro_mro_scan(max_items: int = 0, min_roi_pct: float = 15.0, sync_sheet:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Authenticated Zoro.com MRO Web Portal Scanner v3.0")
+    parser = argparse.ArgumentParser(description="Authenticated Zoro.com MRO Web Portal Scanner v3.1")
     parser.add_argument("--max-items", type=int, default=0, help="Max candidate items to scan on Zoro.com")
     parser.add_argument("--min-roi", type=float, default=15.0, help="Minimum Net ROI % threshold")
     parser.add_argument("--sync-sheet", action="store_true", help="Push newly matched Zoro leads to Google Sheets in 40-row batches")
