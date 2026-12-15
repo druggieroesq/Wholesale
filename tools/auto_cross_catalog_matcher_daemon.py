@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
-tools/auto_cross_catalog_matcher_daemon.py (v2.8 - Full Unmapped Hydration + Title MPN + Fair Pool Gate)
--------------------------------------------------------------------------------------------------------
+tools/auto_cross_catalog_matcher_daemon.py (v2.9 - Protected NEEDS_KEEPA_HYDRATION Staging)
+------------------------------------------------------------------------------------------
 Universal Cross-Catalog Matcher Daemon:
 - Dynamically loads all normalized distributor & manufacturer catalogs from
   data/catalogs/wholesale_catalogs/indexed/ (*.parquet / *.csv).
 - Extracts MPNs from both `candidate_cache.mpn` AND alphanumeric part tokens inside `title`.
 - Matches `UNMAPPED_CANDIDATE` and `NaN` rows whose velocity hasn't been hydrated yet (`monthly_sold=0`)
-  and queues them as `MANUAL_REVIEW` (`[NEEDS KEEPA VELOCITY CHECK]`) so valid catalog hits are never
-  silently discarded before Keepa hydration.
-- Evaluates `monthly_profit_pool >= MIN_MONTHLY_PROFIT_POOL ($500/mo)` across the listing's total
-  monthly profit pool alongside `MIN_MONTHLY_VELOCITY (60 u/mo)` and `MIN_UNIT_NET_PROFIT ($3.00/u)`.
+  and stages them with protected status `NEEDS_KEEPA_HYDRATION` so `weekly_catalog_refresh.py` and
+  `push_full_backlog_to_sheet.py` never prune them before Keepa hydration runs.
+- Evaluates `monthly_profit_pool >= MIN_MONTHLY_PROFIT_POOL ($500/mo)` alongside
+  `MIN_MONTHLY_VELOCITY (60 u/mo)` and `MIN_UNIT_NET_PROFIT ($3.00/u)`.
 """
 
 import argparse
@@ -492,8 +492,8 @@ def run_cross_catalog_match() -> int:
                 continue
 
             rank = int(row["sales_rank"] or 0)
-            target_status = "ACTIVE" if (vel >= int(MIN_MONTHLY_VELOCITY) and bb >= 12.0) else "MANUAL_REVIEW"
-            if target_status == "MANUAL_REVIEW":
+            target_status = "ACTIVE" if (vel >= int(MIN_MONTHLY_VELOCITY) and bb >= 12.0) else "NEEDS_KEEPA_HYDRATION"
+            if target_status == "NEEDS_KEEPA_HYDRATION":
                 unhydrated_queued += 1
 
             notes = _build_verification_notes(
@@ -507,7 +507,7 @@ def run_cross_catalog_match() -> int:
                 roi_pct=best_offer["roi_pct"],
                 sales_rank=rank,
                 gating_status=row["gating_status"],
-                unhydrated=(target_status == "MANUAL_REVIEW"),
+                unhydrated=(target_status == "NEEDS_KEEPA_HYDRATION"),
             )
 
             cur.execute("""
@@ -564,7 +564,7 @@ def run_cross_catalog_match() -> int:
         conn.close()
         logger.info(
             f"Cross-catalog match pass complete: {matched_updates:,} matches upserted "
-            f"({unhydrated_queued:,} staged for Keepa velocity hydration | skipped {skipped_low_velocity:,} low-velocity)."
+            f"({unhydrated_queued:,} staged in NEEDS_KEEPA_HYDRATION | skipped {skipped_low_velocity:,} low-velocity)."
         )
         return matched_updates
     finally:
@@ -576,7 +576,7 @@ def run_cross_catalog_match() -> int:
 
 
 def run_daemon(interval_seconds: int = 1800) -> None:
-    logger.info(f"Auto Cross-Catalog Matcher Daemon v2.8 ACTIVE (interval: {interval_seconds}s)...")
+    logger.info(f"Auto Cross-Catalog Matcher Daemon v2.9 ACTIVE (interval: {interval_seconds}s)...")
     while True:
         try:
             run_cross_catalog_match()
@@ -589,7 +589,7 @@ def run_daemon(interval_seconds: int = 1800) -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Universal Cross-Catalog Matcher Daemon v2.8")
+    parser = argparse.ArgumentParser(description="Universal Cross-Catalog Matcher Daemon v2.9")
     parser.add_argument("--run-once", action="store_true", help="Run a single match pass and exit")
     parser.add_argument("--interval", type=int, default=1800, help="Loop interval in seconds")
     args = parser.parse_args()
