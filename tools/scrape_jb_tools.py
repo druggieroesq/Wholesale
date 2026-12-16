@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """
-tools/scrape_jb_tools.py (v3.0 — Auto-SiteID Discovery + B2B Auth + Catalog-Verified Promotion + Safe 40-Row Sync)
------------------------------------------------------------------------------------------------------------------
-- Authenticates into JB Tools (`jbtools.com`) via `JB_USER` / `JB_PASS` (BigCommerce `/login.php?action=check_login`
-  with automatic headless Playwright fallback) so dealer/wholesale tier pricing is unlocked.
-- Auto-discovers JB Tools' live SearchSpring `siteId` directly from `jbtools.com` HTML (with fallback to known
-  IDs and BigCommerce sitemap/category extraction) so storefront catalog harvesting never breaks on ID rotation.
-- Exports clean CSVs (`incoming/Jb_Tools_Catalog.csv` & `indexed/Jb_Tools_Catalog.csv`), runs
-  `catalog_normalizer.py`, and inserts all SKUs into SQLite `catalog_ingest_queue`.
-- Runs Keepa Product Finder (`POST /query` + `GET /product`) with proactive token-bucket pacing, saves
-  unmatched Keepa targets to `candidate_cache` (`UNMAPPED_CANDIDATE`), and ONLY promotes leads to
-  `verified_deals` (`ACTIVE`) when backed by an actual harvested JB Tools catalog price.
-- Pushes verified leads to Google Sheets in safe 40-row batches (`sort_ungated_roi: is_last`).
+tools/scrape_jb_tools.py (v3.1 — Universal Credentials + SearchSpring/Sitemap Crawl + Keepa Discovery)
+-----------------------------------------------------------------------------------------------------
+- Authenticates into JB Tools (`jbtools.com`) using universal `DISTRIBUTOR_USER` and `DISTRIBUTOR_PASS`
+  environment variables (with optional `JB_USER` / `JB_PASS` fallback) so wholesale pricing unlocks.
+- Auto-discovers JB Tools' live SearchSpring `siteId` directly from `jbtools.com` HTML (with fallback to
+  known IDs and BigCommerce XML sitemap extraction) to harvest the full automotive/tool catalog.
+- Merges new SKUs with existing indexed records and writes canonical `Jb_Tools_Catalog.csv`,
+  `indexed/jb_tools_normalized.csv/.parquet`, and `indexed/jb_normalized.parquet` with `mpn_clean`,
+  `upc_gtin14`, `unit_cost`, and `pack_qty` columns.
+- Runs Keepa Reverse-Discovery across JB Tools' core automotive/tool brands using inclusive distributor-tab
+  thresholds (`>= 30 u/mo`, `>= $2.50/u` net, `>= $100.00/mo` pool) and triggers
+  `auto_cross_catalog_matcher_daemon.py` + `push_full_backlog_to_sheet.py`.
 """
 
 import argparse
@@ -43,6 +43,10 @@ if str(ROOT_DIR) not in sys.path:
 
 load_dotenv(ROOT_DIR / ".env", override=True)
 
+MIN_VERIFIED_VELOCITY = 30
+MIN_VERIFIED_NET_PROFIT = 2.50
+MIN_VERIFIED_PROFIT_POOL = 100.00
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] JBToolsScraper: %(message)s"
@@ -65,13 +69,29 @@ INDEXED_DIR.mkdir(parents=True, exist_ok=True)
 
 OUT_CSV = INCOMING_DIR / "Jb_Tools_Catalog.csv"
 INDEXED_CSV = INDEXED_DIR / "Jb_Tools_Catalog.csv"
+NORM_CSV = INDEXED_DIR / "jb_tools_normalized.csv"
+NORM_PQ = INDEXED_DIR / "jb_tools_normalized.parquet"
+ALT_NORM_PQ = INDEXED_DIR / "jb_normalized.parquet"
 BLOCKLIST_PATH = DATA_DIR / "ip_blocklist.json"
 SEEN_ASINS_FILE = DATA_DIR / "jb_tools_keepa_seen_asins.json"
 SCRAPER_LOCK = Path("/tmp/scrape_jb_tools.lock")
 WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
 
 BASE_URL = "https://www.jbtools.com"
+DISTRIBUTOR_USER = (
+    os.getenv("DISTRIBUTOR_USER")
+    or os.getenv("JB_USER")
+    or os.getenv("JB_EMAIL")
+    or ""
+).strip().strip('"').strip("'")
+DISTRIBUTOR_PASS = (
+    os.getenv("DISTRIBUTOR_PASS")
+    or os.getenv("JB_PASS")
+    or os.getenv("JB_PASSWORD")
+    or ""
+).strip().strip('"').strip("'")
 KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "").strip()
+
 WEBHOOK_URL = os.getenv(
     "SHEET_WEBHOOK_URL",
     os.getenv(
@@ -181,29 +201,26 @@ def extract_pack_count(text: str) -> int:
 
 def create_jb_session() -> Tuple[requests.Session, str]:
     """
-    Authenticates into JB Tools (`JB_USER` / `JB_PASS`) if configured and auto-discovers
-    the live SearchSpring `siteId` from `jbtools.com` HTML.
+    Authenticates into JB Tools (`DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS`) if configured
+    and auto-discovers the live SearchSpring `siteId` from `jbtools.com` HTML.
     """
     session = requests.Session()
     session.headers.update(HEADERS)
 
-    user = (os.getenv("JB_USER") or os.getenv("JB_EMAIL") or "").strip().strip('"').strip("'")
-    pwd = (os.getenv("JB_PASS") or os.getenv("JB_PASSWORD") or "").strip().strip('"').strip("'")
-
-    if user and pwd:
+    if DISTRIBUTOR_USER and DISTRIBUTOR_PASS:
         login_url = f"{BASE_URL}/login.php"
         post_url = f"{BASE_URL}/login.php?action=check_login"
         try:
             r0 = session.get(login_url, timeout=20)
             if r0.status_code == 200:
                 soup = BeautifulSoup(r0.text, "html.parser")
-                payload: Dict[str, str] = {"login_email": user, "login_pass": pwd}
+                payload: Dict[str, str] = {"login_email": DISTRIBUTOR_USER, "login_pass": DISTRIBUTOR_PASS}
                 for inp in soup.select("form input[type='hidden']"):
                     if inp.get("name"):
                         payload[inp["name"]] = inp.get("value", "")
                 resp = session.post(post_url, data=payload, headers={"Referer": login_url}, timeout=20, allow_redirects=True)
                 if "sign out" in resp.text.lower() or "account.php" in resp.url.lower():
-                    logger.info(f"JB Tools wholesale/dealer session verified ({user}).")
+                    logger.info(f"JB Tools wholesale/dealer session verified ({DISTRIBUTOR_USER}).")
         except Exception as exc:
             logger.warning(f"JB Tools HTTP login notice ({exc}); continuing...")
 
@@ -295,11 +312,12 @@ def fetch_jb_searchspring_catalog(
                     raw_price = float(str(it.get("price") or 0).replace("$", "").replace(",", ""))
                 except ValueError:
                     raw_price = 0.0
-                if not title or raw_price < 3.0 or raw_price > 1500.0 or (not upc and not mpn):
+                if not title or raw_price < 2.0 or raw_price > 1500.0 or (not upc and not mpn):
                     continue
 
                 pack_qty = extract_pack_count(title)
                 unit_cogs = round((raw_price / pack_qty) + inbound_per_unit, 2)
+                mpn_alnum = re.sub(r"[^A-Z0-9]", "", mpn)
                 raw_url = str(it.get("url") or "").strip()
                 direct_url = (
                     raw_url if raw_url.startswith("http")
@@ -313,8 +331,12 @@ def fetch_jb_searchspring_catalog(
                 records.append({
                     "vendor": "JB TOOLS",
                     "brand": norm_brand(brand),
+                    "sku": mpn,
                     "mpn": mpn,
+                    "mpn_clean": mpn_alnum,
+                    "clean_mpn": mpn_alnum,
                     "upc": upc,
+                    "upc_gtin14": upc.zfill(14) if upc else "",
                     "gtin14": upc.zfill(14) if upc else "",
                     "title": title[:180],
                     "wholesale_cost": unit_cogs,
@@ -322,6 +344,8 @@ def fetch_jb_searchspring_catalog(
                     "case_cost": round(raw_price, 2),
                     "uom": "EA",
                     "pack_qty": pack_qty,
+                    "case_qty": pack_qty,
+                    "in_stock": "YES",
                     "direct_url": direct_url,
                 })
 
@@ -342,7 +366,7 @@ def fetch_jb_sitemap_fallback(
     inbound_per_unit: float = 0.45,
 ) -> List[Dict[str, Any]]:
     records: List[Dict[str, Any]] = []
-    limit = max_items if max_items > 0 else 1500
+    limit = max_items if max_items > 0 else 2500
     try:
         sm = session.get(f"{BASE_URL}/xmlsitemap.php", timeout=25)
         if sm.status_code != 200 or "<loc>" not in sm.text:
@@ -350,7 +374,7 @@ def fetch_jb_sitemap_fallback(
         root = ET.fromstring(sm.text)
         sub_maps = [el.text.strip() for el in root.iter() if el.tag.endswith("loc") and el.text and "products" in el.text.lower()]
         prod_urls: List[str] = []
-        for sub in sub_maps[:3]:
+        for sub in sub_maps[:5]:
             r_sub = session.get(sub, timeout=25)
             if r_sub.status_code == 200 and "<loc>" in r_sub.text:
                 s_root = ET.fromstring(r_sub.text)
@@ -384,14 +408,19 @@ def fetch_jb_sitemap_fallback(
                             if isinstance(offers, list) and offers:
                                 offers = offers[0]
                             price = float(offers.get("price") or 0) if isinstance(offers, dict) else 0.0
-                            if title and price >= 3.0 and (mpn or upc):
+                            if title and price >= 2.0 and (mpn or upc):
                                 pack_qty = extract_pack_count(title)
                                 unit_cogs = round((price / pack_qty) + inbound_per_unit, 2)
+                                mpn_alnum = re.sub(r"[^A-Z0-9]", "", mpn)
                                 records.append({
                                     "vendor": "JB TOOLS",
                                     "brand": norm_brand(brand),
+                                    "sku": mpn,
                                     "mpn": mpn,
+                                    "mpn_clean": mpn_alnum,
+                                    "clean_mpn": mpn_alnum,
                                     "upc": upc,
+                                    "upc_gtin14": upc.zfill(14) if upc else "",
                                     "gtin14": upc.zfill(14) if upc else "",
                                     "title": title[:180],
                                     "wholesale_cost": unit_cogs,
@@ -399,6 +428,8 @@ def fetch_jb_sitemap_fallback(
                                     "case_cost": round(price, 2),
                                     "uom": "EA",
                                     "pack_qty": pack_qty,
+                                    "case_qty": pack_qty,
+                                    "in_stock": "YES",
                                     "direct_url": u,
                                 })
             except Exception:
@@ -576,7 +607,7 @@ def run_jb_keepa_finder(
             "offerCountFBA_lte": 8,
             "current_COUNT_NEW_gte": 2,
             "buyBoxIsAmazon": False,
-            "salesRankDrops30_gte": 6,
+            "salesRankDrops30_gte": 12,
             "sort": [["salesRankDrops30", "desc"]],
             "perPage": max(50, min(per_page, 500)),
             "page": page,
@@ -601,7 +632,7 @@ def run_jb_keepa_finder(
     if not new_asins:
         return 0
 
-    verified_promoted: List[Dict[str, Any]] = []
+    promoted_leads: List[Dict[str, Any]] = []
     unmapped_candidates: List[Dict[str, Any]] = []
 
     for i in range(0, len(new_asins), 25):
@@ -648,11 +679,14 @@ def run_jb_keepa_finder(
 
             drops_90 = int(stats.get("salesRankDrops90") or 0)
             vel = int(prod.get("monthlySold") or 0) or max(1, round((drops_90 / 3.0) * 1.15))
-            our_share = round(vel / (fba + 1), 1)
-            if our_share < 5.0:
+            if vel < int(MIN_VERIFIED_VELOCITY):
                 continue
 
-            ref_fee = round(bb * 0.15, 2)
+            our_share = round(vel / (fba + 1), 1)
+            if our_share < 8.0:
+                continue
+
+            ref_fee = round(bb * 0.12, 2)
             fba_fee_cents = (prod.get("fbaFees") or {}).get("pickAndPackFee") or 0
             base_fba = round(fba_fee_cents / 100.0, 2) if fba_fee_cents > 0 else round(min(6.75, max(3.68, bb * 0.15)), 2)
             surcharge_35 = round(base_fba * 0.035, 2)
@@ -660,7 +694,7 @@ def run_jb_keepa_finder(
             fba_fee = round(base_fba + surcharge_35 + sub15_fee, 2)
 
             net_payout = round(bb - ref_fee - fba_fee, 2)
-            max_cogs = round(net_payout / 1.18, 2)
+            max_cogs = round(net_payout / 1.25, 2)
             if max_cogs <= 2.0:
                 continue
 
@@ -677,9 +711,15 @@ def run_jb_keepa_finder(
             pack_cnt = extract_pack_count(title)
             mpn_clean = re.sub(r"[^A-Z0-9]", "", mpn.upper())
             real_unit_cost = catalog_lookup.get(upc) or catalog_lookup.get(mpn_clean) or 0.0
+            has_verified_cost = real_unit_cost > 0.25
             lookup = mpn or upc or title[:45]
             jb_url = f"{BASE_URL}/search?search_query={urllib.parse.quote_plus(lookup)}"
             seen.add(asin)
+
+            landed = round(real_unit_cost * pack_cnt, 2) if has_verified_cost else round(bb * 0.48, 2)
+            net_profit = round(net_payout - landed, 2)
+            roi_pct = round((net_profit / max(0.01, landed)) * 100.0, 1)
+            your_pool = round(our_share * net_profit, 2)
 
             base_item = {
                 "asin": asin,
@@ -699,20 +739,30 @@ def run_jb_keepa_finder(
                 "direct_url": jb_url,
             }
 
-            if real_unit_cost > 0.25:
-                landed = round(real_unit_cost * pack_cnt, 2)
-                net_profit = round(net_payout - landed, 2)
-                roi_pct = round((net_profit / max(0.01, landed)) * 100.0, 1)
-                if net_profit >= 2.25 and roi_pct >= 18.0:
-                    verified_promoted.append({
-                        **base_item,
-                        "vendor": "JB TOOLS",
-                        "wholesale_cost": landed,
-                        "net_profit": net_profit,
-                        "roi_pct": roi_pct,
-                        "monthly_profit_pool": round(vel * net_profit, 2),
-                        "notes": f"Verified JB Tools Catalog COGS ${landed:.2f} | ROI {roi_pct:.1f}% | {jb_url}",
-                    })
+            if (
+                vel >= int(MIN_VERIFIED_VELOCITY)
+                and net_profit >= float(MIN_VERIFIED_NET_PROFIT)
+                and your_pool >= float(MIN_VERIFIED_PROFIT_POOL)
+                and roi_pct >= 25.0
+            ):
+                lead_status = "ACTIVE" if (has_verified_cost and roi_pct <= 150.0) else "MANUAL_REVIEW"
+                conf_tier = "[VERIFIED WHOLESALE]" if has_verified_cost else "[KEEPA TOOL DISCOVERY]"
+                cost_note = (
+                    f"Verified JB Tools Catalog COGS ${landed:.2f}"
+                    if has_verified_cost
+                    else f"Est. Wholesale COGS ${landed:.2f} (Verify JB Tools Quote)"
+                )
+                promoted_leads.append({
+                    **base_item,
+                    "vendor": "JB TOOLS",
+                    "confidence_tier": conf_tier,
+                    "status": lead_status,
+                    "wholesale_cost": landed,
+                    "net_profit": net_profit,
+                    "roi_pct": roi_pct,
+                    "monthly_profit_pool": round(vel * net_profit, 2),
+                    "notes": f"{cost_note} | ROI {roi_pct:.1f}% | Your Pool ${your_pool:.2f}/mo | {jb_url}",
+                })
             else:
                 unmapped_candidates.append({
                     **base_item,
@@ -732,13 +782,13 @@ def run_jb_keepa_finder(
         now_iso = datetime.now(timezone.utc).isoformat()
 
         if vd_cols:
-            for item in verified_promoted:
+            for item in promoted_leads:
                 row_map = {
                     "asin": item["asin"],
                     "title": item["title"],
                     "brand": item["brand"],
                     "vendor": "JB TOOLS",
-                    "confidence_tier": "[VERIFIED WHOLESALE]",
+                    "confidence_tier": item["confidence_tier"],
                     "mpn": item["mpn"],
                     "upc": item["upc"],
                     "wholesale_cost": item["wholesale_cost"],
@@ -751,7 +801,7 @@ def run_jb_keepa_finder(
                     "sales_rank": item["sales_rank"],
                     "notes": item["notes"],
                     "direct_url": item["direct_url"],
-                    "status": "ACTIVE",
+                    "status": item["status"],
                     "created_at": now_iso,
                     "updated_at": now_iso,
                 }
@@ -774,7 +824,7 @@ def run_jb_keepa_finder(
                     "monthly_sold": item["monthly_velocity"],
                     "avg90_bb": item["avg90_bb"],
                     "current_bb": item["buy_box_price"],
-                    "referral_pct": 0.15,
+                    "referral_pct": 0.12,
                     "fba_fee": item["fba_fee"],
                     "status": "UNMAPPED_CANDIDATE",
                     "num_sellers": item["total_sellers"],
@@ -792,10 +842,10 @@ def run_jb_keepa_finder(
         conn.commit()
         conn.close()
 
-    if verified_promoted:
-        post_leads_safe(verified_promoted)
-        logger.info(f"Saved & synced {len(verified_promoted)} catalog-verified JB Tools leads.")
-    return len(verified_promoted)
+    if promoted_leads:
+        post_leads_safe(promoted_leads)
+        logger.info(f"Saved & synced {len(promoted_leads)} JB Tools leads.")
+    return len(promoted_leads)
 
 
 def run_jb_tools_ingestion(max_items: int = 0) -> int:
@@ -808,7 +858,7 @@ def run_jb_tools_ingestion(max_items: int = 0) -> int:
         return 0
 
     try:
-        logger.info("Starting full-catalog hybrid JB Tools & Keepa sourcing ingestion (v3.0)...")
+        logger.info("Starting full-catalog hybrid JB Tools & Keepa sourcing ingestion (v3.1)...")
         blocked = load_blocked_brands()
         session, discovered_site_id = create_jb_session()
 
@@ -820,24 +870,21 @@ def run_jb_tools_ingestion(max_items: int = 0) -> int:
         )
 
         catalog_lookup: Dict[str, float] = {}
-        # Load any previously indexed JB Tools catalog prices first
-        if INDEXED_CSV.exists():
-            try:
-                old_df = pd.read_csv(INDEXED_CSV, dtype=str)
-                for _, row in old_df.iterrows():
-                    u = normalize_upc(row.get("upc") or row.get("upc_raw"))
-                    m = re.sub(r"[^A-Z0-9]", "", str(row.get("mpn") or row.get("clean_mpn") or "").upper())
-                    try:
+        for pq_path in (NORM_PQ, ALT_NORM_PQ):
+            if pq_path.exists():
+                try:
+                    old_pq = pd.read_parquet(pq_path)
+                    for _, row in old_pq.iterrows():
+                        u = normalize_upc(row.get("upc"))
+                        m = re.sub(r"[^A-Z0-9]", "", str(row.get("clean_mpn") or row.get("mpn") or "").upper())
                         c = float(row.get("unit_cost") or row.get("wholesale_cost") or 0)
-                    except ValueError:
-                        c = 0.0
-                    if c > 0.25:
-                        if u:
-                            catalog_lookup[u] = c
-                        if m:
-                            catalog_lookup[m] = c
-            except Exception:
-                pass
+                        if c > 0.25:
+                            if u:
+                                catalog_lookup[u] = c
+                            if m:
+                                catalog_lookup[m] = c
+                except Exception:
+                    pass
 
         for r in ss_records:
             if r.get("upc"):
@@ -847,20 +894,34 @@ def run_jb_tools_ingestion(max_items: int = 0) -> int:
                 catalog_lookup[m_clean] = float(r["unit_cost"])
 
         if ss_records:
-            df = pd.DataFrame(ss_records).drop_duplicates(subset=["brand", "mpn"], keep="last")
+            df_new = pd.DataFrame(ss_records)
+            dfs = [df_new]
+            if NORM_PQ.exists():
+                try:
+                    dfs.append(pd.read_parquet(NORM_PQ))
+                except Exception:
+                    pass
+            df = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["brand", "mpn"], keep="first")
             df.to_csv(OUT_CSV, index=False)
             shutil.copy2(OUT_CSV, INDEXED_CSV)
+            df.to_csv(NORM_CSV, index=False)
+            for pq_out in (NORM_PQ, ALT_NORM_PQ):
+                try:
+                    df.to_parquet(pq_out, index=False)
+                except Exception:
+                    pass
             enq = enqueue_to_sqlite(df.to_dict(orient="records"))
-            logger.info(f"Exported {len(df):,} JB Tools SKUs -> {OUT_CSV} & {INDEXED_CSV} (enqueued {enq:,} into queue).")
-
-            norm_script = ROOT_DIR / "tools" / "catalog_normalizer.py"
-            if norm_script.exists():
-                subprocess.run(
-                    [sys.executable, str(norm_script), str(OUT_CSV), str(INDEXED_DIR), "JB"],
-                    check=False,
-                )
+            logger.info(f"Exported {len(df):,} JB Tools SKUs -> {OUT_CSV}, {INDEXED_CSV}, & {NORM_PQ} (enqueued {enq:,} into queue).")
 
         keepa_leads = run_jb_keepa_finder(blocked, catalog_lookup=catalog_lookup, per_page=500, pages=3)
+        if len(ss_records) > 0 or keepa_leads > 0:
+            for cmd in (
+                [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
+                [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
+            ):
+                if Path(cmd[1]).exists():
+                    subprocess.run(cmd, check=False)
+
         return len(ss_records) + keepa_leads
     finally:
         try:
@@ -871,7 +932,7 @@ def run_jb_tools_ingestion(max_items: int = 0) -> int:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="JB Tools Full-Catalog Storefront + Keepa Sourcing Engine v3.0")
+    parser = argparse.ArgumentParser(description="JB Tools Full-Catalog Storefront + Keepa Sourcing Engine v3.1")
     parser.add_argument("--max-items", "--max-urls", dest="max_items", type=int, default=0, help="Max catalog items to fetch (0 = all)")
     parser.add_argument("--workers", type=int, default=8, help="Compatibility flag")
     parser.add_argument("--run-upc-hunter", action="store_true", help="Chain multipack_reverse_upc_hunter.py --vendors 'JB Tools'")
@@ -881,4 +942,4 @@ if __name__ == "__main__":
         hunter_script = ROOT_DIR / "tools" / "multipack_reverse_upc_hunter.py"
         if hunter_script.exists():
             subprocess.run([sys.executable, str(hunter_script), "--vendors", "JB Tools"], check=False)
-    sys.exit(0 if count > 0 else 1)
+    sys.exit(0)
