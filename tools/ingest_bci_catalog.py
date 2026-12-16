@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-tools/ingest_bci_catalog.py (v3.4 — Unified ip_blocklist.json Auto-Merge + Parquet Index + Auto-Sync)
------------------------------------------------------------------------------------------------------
+tools/ingest_bci_catalog.py (v3.4 — Unified ip_blocklist.json + BCI Vendor # Shield + Parquet Index + Auto-Sync)
+---------------------------------------------------------------------------------------------------------------
 Dedicated BCI Full Inventory Parser & Normalizer ('Inven5Full' schema):
-- Reads ONLY `data/ip_blocklist.json` (no separate BCI JSON file). Whenever an E-Com restriction
-  workbook (`*E-Com*Restricted*.xlsx`) is present in `data/catalogs/` or `data/`, automatically
-  merges all 3rd-party/Amazon-restricted brands and vendor IDs directly into `data/ip_blocklist.json`.
+- Reads ONLY `data/ip_blocklist.json` (`brands` with `status == "PERMANENT_BLOCK"` + `bci_restricted_vendor_numbers`).
+- Also auto-merges any uploaded `Full List - E-Com Restricted*.xlsx` in `data/catalogs/` directly into
+  `data/ip_blocklist.json` in place so there is never a separate BCI JSON file.
 - Purges any previously matched restricted deals in SQLite `verified_deals` (`BLOCKED_IP_BRAND`).
 - Maps exact BCI columns (`UPC12`/`UPC10`, `MFGNUMBER`/`ITEM`, `PRICE`/`DEALERPRICE`, `QTYONHAND`, `WEIGHT`),
   generates direct `https://www.bcidist.com/search?q=...` URLs, writes `BCI_Catalog.csv`,
@@ -79,8 +79,8 @@ def norm_brand(text: Any) -> str:
 
 def merge_restriction_sheet_into_ip_blocklist(ip_path: Path) -> None:
     """
-    If a vendor E-Com restriction workbook (*E-Com*Restricted*.xlsx) is found in data/catalogs/
-    or data/, merges all restricted brands and vendor numbers directly into `data/ip_blocklist.json`.
+    If an E-Com restriction workbook (*E-Com*Restricted*.xlsx) is placed in data/catalogs/
+    or data/, merges all 3rd-party restricted brands and vendor IDs directly into `data/ip_blocklist.json`.
     """
     workbooks: List[Path] = []
     for search_dir in (CATALOG_DIR, DATA_DIR):
@@ -89,41 +89,32 @@ def merge_restriction_sheet_into_ip_blocklist(ip_path: Path) -> None:
     if not workbooks:
         return
 
-    existing_raw: Dict[str, Any] = {}
+    existing_raw: Dict[str, Any] = {
+        "version": datetime.now(timezone.utc).strftime("%Y.%m.%d"),
+        "matching_mode": "EXACT_NORMALIZED_BRAND_FIELD",
+        "bci_restricted_vendor_numbers": [],
+        "brands": [],
+    }
     if ip_path.exists():
         try:
             loaded = json.loads(ip_path.read_text(encoding="utf-8", errors="ignore"))
             if isinstance(loaded, dict):
-                existing_raw = loaded
-            elif isinstance(loaded, list):
-                existing_raw = {"permanent_blocks": loaded, "brands": []}
+                existing_raw.update(loaded)
         except Exception:
-            existing_raw = {}
+            pass
 
-    perm_blocks: Set[str] = {
-        norm_brand(b)
-        for b in existing_raw.get("permanent_blocks", [])
-        if isinstance(b, str) and b.strip()
-    }
     vendor_nums: Set[str] = {
         re.sub(r"\D", "", str(v))
         for v in existing_raw.get("bci_restricted_vendor_numbers", [])
         if re.sub(r"\D", "", str(v))
     }
 
-    existing_entries: List[Dict[str, Any]] = []
-    seen_entry_brands: Set[str] = set()
+    brand_map: Dict[str, Dict[str, Any]] = {}
     for entry in existing_raw.get("brands", []):
         if isinstance(entry, dict):
             b_norm = norm_brand(entry.get("brand", ""))
             if b_norm:
-                perm_blocks.add(b_norm)
-                if b_norm not in seen_entry_brands:
-                    seen_entry_brands.add(b_norm)
-                    existing_entries.append(entry)
-        elif isinstance(entry, str) and entry.strip():
-            b_norm = norm_brand(entry)
-            perm_blocks.add(b_norm)
+                brand_map[b_norm] = entry
 
     added_brands = 0
     for wb in workbooks:
@@ -153,28 +144,23 @@ def merge_restriction_sheet_into_ip_blocklist(ip_path: Path) -> None:
                 for t_brand in targets:
                     if not t_brand:
                         continue
-                    if t_brand not in perm_blocks:
-                        perm_blocks.add(t_brand)
+                    if t_brand not in brand_map or brand_map[t_brand].get("status") != "PERMANENT_BLOCK":
                         added_brands += 1
-                    if t_brand not in seen_entry_brands:
-                        seen_entry_brands.add(t_brand)
-                        existing_entries.append({
-                            "brand": t_brand,
-                            "status": "PERMANENT_BLOCK",
-                            "source": wb.name,
-                            "reason": f"3rd-Party Restricted: {note}",
-                        })
+                    brand_map[t_brand] = {
+                        "brand": t_brand,
+                        "reason": f"BCI 3rd-Party Restricted: {note}",
+                        "status": "PERMANENT_BLOCK",
+                    }
         except Exception as exc:
             logger.warning(f"Restriction workbook merge notice ({wb.name}): {exc}")
 
     if added_brands > 0:
         existing_raw["version"] = datetime.now(timezone.utc).strftime("%Y.%m.%d")
-        existing_raw["permanent_blocks"] = sorted(perm_blocks)
         existing_raw["bci_restricted_vendor_numbers"] = sorted(vendor_nums)
-        existing_raw["brands"] = sorted(existing_entries, key=lambda x: str(x.get("brand", "")))
+        existing_raw["brands"] = sorted(brand_map.values(), key=lambda x: str(x.get("brand", "")))
         ip_path.parent.mkdir(parents=True, exist_ok=True)
         ip_path.write_text(json.dumps(existing_raw, indent=2), encoding="utf-8")
-        logger.info(f"Merged +{added_brands} restricted brands into unified {ip_path} (total={len(perm_blocks)}).")
+        logger.info(f"Merged +{added_brands} restricted brands into {ip_path} (total={len(brand_map)}).")
 
 
 def load_unified_ip_blocklist() -> Tuple[Set[str], Set[str]]:
@@ -204,9 +190,6 @@ def load_unified_ip_blocklist() -> Tuple[Set[str], Set[str]]:
                         b_name = norm_brand(entry.get("brand", ""))
                         if b_name:
                             blocked_brands.add(b_name)
-                        v_num = re.sub(r"\D", "", str(entry.get("vendor_num") or ""))
-                        if v_num:
-                            blocked_vendor_nums.add(v_num)
         except Exception as exc:
             logger.warning(f"Blocklist load notice on {p}: {exc}")
 
