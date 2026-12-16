@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """
-tools/ingest_contarmarket_catalog.py (v3.0 — DB Queue + Verified Deals + IP Blocklist + Safe 40-Row Sync)
----------------------------------------------------------------------------------------------------------
+tools/ingest_contarmarket_catalog.py (v3.1 — Canonical Parquet Index + 30 u/mo Gate + Auto-Sync)
+-----------------------------------------------------------------------------------------------
 Contarmarket Catalog Spreadsheet Ingestor (CSV / XLSX):
-- Auto-discovered every 7 days by tools/weekly_catalog_refresh.py.
-- Accepts an explicit filepath OR automatically scans /app/data/catalogs/wholesale_catalogs/incoming/*contar*.
+- Auto-discovered by `tools/weekly_catalog_refresh.py` or invoked directly on an uploaded file.
+- Accepts an explicit filepath OR automatically scans `incoming/*contar*`.
 - Auto-maps Contarmarket catalog export columns (UPC, SKU, Brand, Title, Pack Qty, Regular/ContarPlus Price),
-  enforces NFD-normalized 2026.12.13 IP blocklist, exports clean CSVs to incoming/ & indexed/, and registers
-  all SKUs into SQLite `catalog_ingest_queue`.
-- Queries Keepa `GET /product` with `history=0` and proactive token-bucket pacing (HTTP 429 backoff +
-  `tokensLeft <= 35` pause), enforces <=10 lb standard-size and >=2 total seller guards, saves qualified
-  deals to SQLite `verified_deals` (`ACTIVE`), and pushes to Google Sheets in safe 40-row batches.
+  enforces NFD-normalized IP blocklist, merges with existing indexed records, exports canonical
+  `incoming/Contarmarket_Catalog.csv`, `indexed/Contarmarket_Catalog.csv`, and
+  `indexed/contarmarket_normalized.csv/.parquet`, and registers all SKUs into SQLite `catalog_ingest_queue`.
+- Queries Keepa `GET /product` with `history=0` and proactive token-bucket pacing, enforces
+  `>= 30 u/mo` velocity, `>= $2.50/u` net profit, and `>= $100.00/mo` rotational pool, saves
+  qualified deals to SQLite `verified_deals` (`ACTIVE`), and triggers `auto_cross_catalog_matcher_daemon.py`
+  + `push_full_backlog_to_sheet.py --batch-size 75`.
 """
 
 import argparse
@@ -40,6 +42,10 @@ if str(ROOT_DIR) not in sys.path:
 
 load_dotenv(ROOT_DIR / ".env", override=True)
 
+MIN_VERIFIED_VELOCITY = 30
+MIN_VERIFIED_NET_PROFIT = 2.50
+MIN_VERIFIED_PROFIT_POOL = 100.00
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] ContarmarketIngestor: %(message)s"
@@ -62,6 +68,8 @@ INDEXED_DIR.mkdir(parents=True, exist_ok=True)
 
 OUT_CSV = INCOMING_DIR / "Contarmarket_Catalog.csv"
 INDEXED_CSV = INDEXED_DIR / "Contarmarket_Catalog.csv"
+NORM_CSV = INDEXED_DIR / "contarmarket_normalized.csv"
+NORM_PQ = INDEXED_DIR / "contarmarket_normalized.parquet"
 IP_BLOCKLIST_FILE = DATA_DIR / "ip_blocklist.json"
 WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
 INGEST_LOCK = Path("/tmp/ingest_contarmarket.lock")
@@ -446,7 +454,7 @@ def resolve_catalog_files(explicit_path: Optional[str]) -> List[str]:
     )
 
 
-def process_catalog_file(filepath: str, blocked: Set[str], args: argparse.Namespace) -> None:
+def process_catalog_file(filepath: str, blocked: Set[str], args: argparse.Namespace) -> int:
     logger.info(f"Processing Contarmarket catalog: {filepath}")
     df = load_catalog(filepath)
     upc_col = pick_column(df, ["upc", "barcode", "ean", "gtin"])
@@ -459,7 +467,7 @@ def process_catalog_file(filepath: str, blocked: Set[str], args: argparse.Namesp
 
     if not upc_col or not reg_price_col:
         logger.warning(f"Skipping {filepath}: missing UPC or Price column. Found: {list(df.columns)}")
-        return
+        return 0
 
     catalog_rows: List[Dict[str, Any]] = []
     for _, row in df.iterrows():
@@ -488,40 +496,53 @@ def process_catalog_file(filepath: str, blocked: Set[str], args: argparse.Namesp
         single_unit_cost = (net_pack_cost / pack_qty) + args.inbound_per_unit
         lookup = sku or upc
         direct_url = f"https://contarmarket.com/search?q={urllib.parse.quote_plus(lookup)}"
+        mpn_val = (sku or upc).upper()
+        mpn_alnum = re.sub(r"[^A-Z0-9]", "", mpn_val)
 
         catalog_rows.append({
             "vendor": "CONTARMARKET",
             "upc": upc,
+            "upc_gtin14": upc.zfill(14),
             "gtin14": upc.zfill(14),
-            "sku": sku,
-            "mpn": sku or upc,
+            "sku": sku or mpn_val,
+            "mpn": mpn_val,
+            "mpn_clean": mpn_alnum,
+            "clean_mpn": mpn_alnum,
             "title": title,
             "brand": norm_brand(brand) if brand else "CONTARMARKET",
             "pack_qty": pack_qty,
+            "case_qty": pack_qty,
             "base_pack_price": base_pack_price,
             "single_unit_cost": round(single_unit_cost, 4),
             "unit_cost": round(single_unit_cost, 4),
             "wholesale_cost": round(single_unit_cost, 4),
+            "in_stock": "YES",
             "direct_url": direct_url,
         })
 
     if not catalog_rows:
         logger.warning(f"No valid IP-clean UPC rows found in {filepath}.")
-        return
+        return 0
 
-    norm_df = pd.DataFrame(catalog_rows).drop_duplicates(subset=["upc"], keep="last")
+    df_new = pd.DataFrame(catalog_rows)
+    dfs = [df_new]
+    if NORM_PQ.exists():
+        try:
+            dfs.append(pd.read_parquet(NORM_PQ))
+        except Exception:
+            pass
+
+    norm_df = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["upc", "mpn_clean"], keep="first")
     if not args.dry_run:
         norm_df.to_csv(OUT_CSV, index=False)
         shutil.copy2(OUT_CSV, INDEXED_CSV)
+        norm_df.to_csv(NORM_CSV, index=False)
+        try:
+            norm_df.to_parquet(NORM_PQ, index=False)
+        except Exception:
+            pass
         enq = enqueue_to_sqlite(catalog_rows)
-        logger.info(f"Exported {len(norm_df):,} Contarmarket SKUs -> {INDEXED_CSV} (enqueued {enq:,} into SQLite queue).")
-
-        norm_script = ROOT_DIR / "tools" / "catalog_normalizer.py"
-        if norm_script.exists():
-            subprocess.run(
-                [sys.executable, str(norm_script), str(OUT_CSV), str(INDEXED_DIR), "CONTARMARKET"],
-                check=False,
-            )
+        logger.info(f"Exported {len(norm_df):,} Contarmarket SKUs -> {INDEXED_CSV} & {NORM_PQ} (enqueued {enq:,} into SQLite queue).")
 
     logger.info(f"Loaded {len(catalog_rows)} valid Contarmarket UPC rows. Querying Keepa...")
     keepa_map = fetch_keepa_by_upcs([r["upc"] for r in catalog_rows], blocked=blocked)
@@ -546,17 +567,17 @@ def process_catalog_file(filepath: str, blocked: Set[str], args: argparse.Namesp
         base_fba = kp["fba_fee"] if kp["fba_fee"] > 0 else round(min(6.75, max(3.68, bb * 0.15)), 2)
         fba_fee = round(base_fba + (base_fba * 0.035) + (0.38 if bb < 15.0 else 0.0), 2)
         net_profit = round(bb - ref_fee - fba_fee - landed_bundle_cogs, 2)
-        if net_profit < 2.25:
+        if net_profit < float(MIN_VERIFIED_NET_PROFIT):
             continue
 
         roi_pct = round((net_profit / landed_bundle_cogs) * 100.0, 1)
-        if roi_pct < 18.0 or roi_pct > 350.0:
+        if roi_pct < 25.0 or roi_pct > 350.0:
             continue
 
         vel = kp["monthly_velocity"] if kp["monthly_velocity"] > 0 else max(1, round((kp["drops_90"] / 3.0) * 1.15))
-        our_share = round(vel / (kp["competitive_fba"] + 1), 1)
+        our_share = max(1, round(vel / float(max(2, kp["competitive_fba"] + 1))))
         our_monthly_profit = round(our_share * net_profit, 2)
-        if our_share < 6.0 or our_monthly_profit < 180.0:
+        if vel < int(MIN_VERIFIED_VELOCITY) or our_monthly_profit < float(MIN_VERIFIED_PROFIT_POOL):
             continue
 
         qualified_leads.append({
@@ -589,16 +610,16 @@ def process_catalog_file(filepath: str, blocked: Set[str], args: argparse.Namesp
             ),
         })
 
-    logger.info(f"{len(qualified_leads)} leads passed the 18% ROI & $180/mo Our-Share gate.")
-    if args.dry_run or not qualified_leads:
-        return
+    logger.info(f"{len(qualified_leads)} leads passed the 30 u/mo, $2.50/u net, 25% ROI & $100/mo Our-Share gate.")
+    if not args.dry_run and qualified_leads:
+        save_verified_deals_to_sqlite(qualified_leads)
+        push_to_sheets_safe(qualified_leads)
 
-    save_verified_deals_to_sqlite(qualified_leads)
-    push_to_sheets_safe(qualified_leads)
+    return len(catalog_rows) + len(qualified_leads)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Ingest Contarmarket CSV/XLSX catalog into pipeline v3.0")
+    parser = argparse.ArgumentParser(description="Ingest Contarmarket CSV/XLSX catalog into pipeline v3.1")
     parser.add_argument("filepath", nargs="?", default=None, help="Optional path to Contarmarket CSV or XLSX file")
     parser.add_argument(
         "--no-contarplus",
@@ -627,8 +648,17 @@ def main() -> None:
             logger.info(f"No Contarmarket catalog files found in {INCOMING_DIR}; skipping until catalog is uploaded.")
             return
 
+        total_processed = 0
         for fpath in files:
-            process_catalog_file(fpath, blocked, args)
+            total_processed += process_catalog_file(fpath, blocked, args)
+
+        if not args.dry_run and total_processed > 0:
+            for cmd in (
+                [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
+                [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
+            ):
+                if Path(cmd[1]).exists():
+                    subprocess.run(cmd, check=False)
     finally:
         try:
             fcntl.flock(lock_fp, fcntl.LOCK_UN)
