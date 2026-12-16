@@ -1,40 +1,39 @@
 #!/usr/bin/env python3
 """
-tools/ingest_eedistribution_catalog.py (v3.1)
----------------------------------------------
-Full-Catalog Authenticated EE Distribution All-Brand & Strict Marketplace-Restriction Scraper
-- Authenticates via POST https://www.eedistribution.com/Account/Login with __RequestVerificationToken
-- Fail-closed authentication guard (aborts immediately if login fails)
-- Auto-discovers ALL sellable brand slugs on eedistribution.com when --all-brands is passed
-  (or no --brands restriction is specified), filtered by NFD-normalized IP blocklist
-- Defaults to --max-pages 0 (up to 100 pages/brand) and --max-pdps-per-brand 0 (unlimited SKUs/brand)
-- Polite 2.2s PDP pacing + adaptive 429 backoff
-- Incremental crash-safe CSV saves every 10 verified SKUs + finally-block flush + catalog_normalizer.py
-- 5-Layer 3rd-Party / Amazon / eBay Restriction Detector on both listing cards and PDPs
-- Automatically inserts verified ALLOWED_3RD_PARTY SKUs into SQLite `catalog_ingest_queue`
-  using the exact `(vendor, gtin14, raw_upc, mpn, title, wholesale_cost, pack_qty, direct_url)` schema
-- Optional --run-pipeline flag chains auto_cross_catalog_matcher_daemon.py ->
-  multipack_reverse_upc_hunter.py --vendors "EE Distribution" -> push_full_backlog_to_sheet.py
+tools/ingest_eedistribution_catalog.py (v3.2 — Universal Credentials + Parquet Index + 5-Layer Marketplace Gate)
+-----------------------------------------------------------------------------------------------------------------
+Full-Catalog Authenticated EE Distribution All-Brand & Strict Marketplace-Restriction Scraper:
+- Authenticates via POST https://www.eedistribution.com/Account/Login with `__RequestVerificationToken`
+  using universal `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS` (with optional `EE_DIST_EMAIL` / `EE_DIST_PASSWORD` fallback).
+- Fail-closed authentication guard (aborts immediately if login fails so restricted items are never misclassified).
+- Auto-discovers ALL sellable brand slugs on eedistribution.com when `--all-brands` is passed
+  (or no `--brands` restriction is specified), filtered by NFD-normalized IP blocklist.
+- Enforces the 5-Layer 3rd-Party / Amazon / eBay Restriction Detector on both listing cards and PDPs.
+- Exports canonical `incoming/EEDistribution_Catalog.csv`, `indexed/EEDistribution_Catalog.csv`, and
+  `indexed/eedistribution_normalized.csv/.parquet` with `mpn_clean`, `upc_gtin14`, `unit_cost`, and `pack_qty`.
+- Inserts verified `ALLOWED_3RD_PARTY` SKUs into SQLite `catalog_ingest_queue` and automatically triggers
+  `auto_cross_catalog_matcher_daemon.py --run-once` + `push_full_backlog_to_sheet.py --batch-size 75`.
 """
 
+import argparse
+import fcntl
+import json
+import logging
 import os
 import re
-import sys
-import json
-import time
 import shutil
 import sqlite3
-import logging
-import argparse
 import subprocess
+import sys
+import time
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urljoin
 
-import requests
 import pandas as pd
+import requests
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
@@ -42,7 +41,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-load_dotenv(ROOT_DIR / ".env", override=False)
+load_dotenv(ROOT_DIR / ".env", override=True)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -50,8 +49,12 @@ logging.basicConfig(
 )
 logger = logging.getLogger("EEDistIngest")
 
-DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data"))
-if not DATA_DIR.exists():
+_env_data_dir = os.getenv("DATA_DIR", "").strip()
+if _env_data_dir and Path(_env_data_dir).exists():
+    DATA_DIR = Path(_env_data_dir)
+elif Path("/app/data").exists():
+    DATA_DIR = Path("/app/data")
+else:
     DATA_DIR = ROOT_DIR / "data"
 
 DB_PATH = os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db"))
@@ -62,13 +65,31 @@ INDEXED_DIR.mkdir(parents=True, exist_ok=True)
 
 OUT_CSV = INCOMING_DIR / "EEDistribution_Catalog.csv"
 INDEXED_CSV = INDEXED_DIR / "EEDistribution_Catalog.csv"
+NORM_CSV = INDEXED_DIR / "eedistribution_normalized.csv"
+NORM_PQ = INDEXED_DIR / "eedistribution_normalized.parquet"
 REJECT_LOG_CSV = DATA_DIR / "reports" / "ee_marketplace_restricted_skipped.csv"
 REJECT_LOG_CSV.parent.mkdir(parents=True, exist_ok=True)
 BLOCKLIST_PATH = DATA_DIR / "ip_blocklist.json"
+INGEST_LOCK = Path("/tmp/ingest_eedistribution.lock")
 
 BASE_URL = "https://www.eedistribution.com"
 HOME_URL = f"{BASE_URL}/"
 LOGIN_POST_URL = f"{BASE_URL}/Account/Login"
+
+DISTRIBUTOR_USER = (
+    os.getenv("DISTRIBUTOR_USER")
+    or os.getenv("DISTRIBUTOR_EMAIL")
+    or os.getenv("EE_DIST_EMAIL")
+    or os.getenv("EE_USER")
+    or ""
+).strip().strip('"').strip("'")
+DISTRIBUTOR_PASS = (
+    os.getenv("DISTRIBUTOR_PASS")
+    or os.getenv("DISTRIBUTOR_PASSWORD")
+    or os.getenv("EE_DIST_PASSWORD")
+    or os.getenv("EE_PASS")
+    or ""
+).strip().strip('"').strip("'")
 
 HEADERS = {
     "User-Agent": (
@@ -130,7 +151,7 @@ def normalize_upc(val: Any) -> str:
     digits = re.sub(r"\D", "", str(val or ""))
     if len(digits) == 11:
         digits = "0" + digits
-    return digits if len(digits) in (12, 13, 14) else ""
+    return digits if len(digits) in (12, 13, 14) and len(set(digits)) > 1 else ""
 
 
 def load_blocked_brands() -> Tuple[Set[str], List[str]]:
@@ -187,10 +208,10 @@ def get_with_backoff(session: requests.Session, url: str, timeout: int = 25) -> 
 
 
 def create_authenticated_session() -> requests.Session:
-    email = os.getenv("EE_DIST_EMAIL", "").strip()
-    password = os.getenv("EE_DIST_PASSWORD", "").strip()
-    if not email or not password:
-        raise RuntimeError("FAIL-CLOSED: Missing EE_DIST_EMAIL or EE_DIST_PASSWORD in Railway environment variables.")
+    if not DISTRIBUTOR_USER or not DISTRIBUTOR_PASS:
+        raise RuntimeError(
+            "FAIL-CLOSED: Missing DISTRIBUTOR_USER/DISTRIBUTOR_PASS (or EE_DIST_EMAIL/EE_DIST_PASSWORD) in environment variables."
+        )
 
     session = requests.Session()
     session.headers.update(HEADERS)
@@ -213,8 +234,8 @@ def create_authenticated_session() -> requests.Session:
         if name:
             payload[name] = inp.get("value", "")
 
-    payload["AccNumOrEmail"] = email
-    payload["Password"] = password
+    payload["AccNumOrEmail"] = DISTRIBUTOR_USER
+    payload["Password"] = DISTRIBUTOR_PASS
     payload["RememberMe"] = "true"
     payload.setdefault("ReturnUrl", "/")
 
@@ -236,11 +257,11 @@ def create_authenticated_session() -> requests.Session:
 
     if not is_logged_in:
         raise RuntimeError(
-            "FAIL-CLOSED: EE Distribution /Account/Login authentication failed (AccNumOrEmail/Password rejected or token invalid). "
+            f"FAIL-CLOSED: EE Distribution /Account/Login authentication failed for {DISTRIBUTOR_USER}. "
             "Refusing to scrape unauthenticated pages where marketplace restrictions may be hidden."
         )
 
-    logger.info("Authenticated EE Distribution wholesale session verified via /Account/Login (FAIL-CLOSED guard passed).")
+    logger.info(f"Authenticated EE Distribution wholesale session verified ({DISTRIBUTOR_USER}) via /Account/Login.")
     return session
 
 
@@ -509,12 +530,18 @@ def parse_ee_product_page(
 
     unit_cogs = round((raw_price / pack_qty) + freight_per_unit, 2)
     gtin14 = upc.zfill(14) if upc else ""
+    mpn_up = mpn.upper()
+    mpn_alnum = re.sub(r"[^A-Z0-9]", "", mpn_up)
 
     return {
         "vendor": "EE DISTRIBUTION",
         "brand": norm_brand(brand),
-        "mpn": mpn.upper(),
+        "sku": mpn_up,
+        "mpn": mpn_up,
+        "mpn_clean": mpn_alnum,
+        "clean_mpn": mpn_alnum,
         "upc": upc,
+        "upc_gtin14": gtin14,
         "gtin14": gtin14,
         "title": title[:180],
         "wholesale_cost": unit_cogs,
@@ -522,16 +549,14 @@ def parse_ee_product_page(
         "case_cost": round(raw_price, 2),
         "uom": "EA",
         "pack_qty": pack_qty,
+        "case_qty": pack_qty,
+        "in_stock": "YES",
         "marketplace_status": "ALLOWED_3RD_PARTY",
         "direct_url": url,
     }, None
 
 
 def enqueue_records_to_sqlite(records: List[Dict[str, Any]]) -> int:
-    """
-    Inserts verified EE Distribution records into SQLite `catalog_ingest_queue`
-    using exact schema `(vendor, gtin14, raw_upc, mpn, title, wholesale_cost, pack_qty, direct_url)`.
-    """
     if not records or not os.path.exists(DB_PATH):
         return 0
     conn = sqlite3.connect(DB_PATH, timeout=60.0)
@@ -611,15 +636,27 @@ def flush_outputs(approved_records: List[Dict[str, Any]], rejected_records: List
         pd.DataFrame(rejected_records).drop_duplicates(subset=["url"]).to_csv(REJECT_LOG_CSV, index=False)
 
     if approved_records:
-        df = pd.DataFrame(approved_records).drop_duplicates(subset=["mpn"])
-        if OUT_CSV.exists():
+        df_new = pd.DataFrame(approved_records)
+        dfs = [df_new]
+        if NORM_PQ.exists():
             try:
-                old_df = pd.read_csv(OUT_CSV, dtype=str)
-                df = pd.concat([old_df, df.astype(str)], ignore_index=True).drop_duplicates(subset=["mpn"], keep="last")
+                dfs.append(pd.read_parquet(NORM_PQ))
             except Exception:
                 pass
+        elif OUT_CSV.exists():
+            try:
+                dfs.append(pd.read_csv(OUT_CSV))
+            except Exception:
+                pass
+
+        df = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["mpn"], keep="first")
         df.to_csv(OUT_CSV, index=False)
         shutil.copy2(OUT_CSV, INDEXED_CSV)
+        df.to_csv(NORM_CSV, index=False)
+        try:
+            df.to_parquet(NORM_PQ, index=False)
+        except Exception:
+            pass
         enq = enqueue_records_to_sqlite(df.to_dict(orient="records"))
         if enq > 0:
             logger.info(f"Enqueued {enq:,} new EE Distribution SKUs into SQLite catalog_ingest_queue.")
@@ -680,24 +717,16 @@ def run_ee_ingestion(
         if rejected_records:
             logger.info(f"Saved {len(rejected_records):,} excluded EE restricted SKUs -> {REJECT_LOG_CSV}")
         if final_cnt > 0:
-            logger.info(f"Saved {final_cnt:,} verified 3rd-party-eligible EE Distribution SKUs -> {OUT_CSV} & {INDEXED_CSV}")
-
-            norm_script = ROOT_DIR / "tools" / "catalog_normalizer.py"
-            if norm_script.exists():
-                subprocess.run(
-                    [sys.executable, str(norm_script), str(OUT_CSV), str(INDEXED_DIR), "EEDISTRIBUTION"],
-                    check=False,
-                )
+            logger.info(f"Saved {final_cnt:,} verified 3rd-party-eligible EE Distribution SKUs -> {OUT_CSV}, {INDEXED_CSV}, & {NORM_PQ}")
 
     return len(approved_records)
 
 
 def trigger_downstream_match_and_sync():
-    logger.info("Triggering Keepa UPC/Multipack matching and Google Sheets backlog sync...")
+    logger.info("Triggering Cross-Catalog Matcher and Google Sheets backlog sync for EE Distribution...")
     for cmd in (
         [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
-        [sys.executable, str(ROOT_DIR / "tools" / "multipack_reverse_upc_hunter.py"), "--vendors", "EE Distribution"],
-        [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "200", "--max-modeled", "10500"],
+        [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
     ):
         script_path = Path(cmd[1])
         if script_path.exists():
@@ -706,7 +735,7 @@ def trigger_downstream_match_and_sync():
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Authenticated EE Distribution Full-Catalog Scraper v3.1 with 5-Layer Marketplace Gate")
+    parser = argparse.ArgumentParser(description="Authenticated EE Distribution Full-Catalog Scraper v3.2 with 5-Layer Marketplace Gate")
     parser.add_argument(
         "--brands",
         nargs="+",
@@ -720,25 +749,40 @@ if __name__ == "__main__":
     parser.add_argument("--pdp-delay", type=float, default=2.2, help="Delay in seconds between PDP requests (avoids 429)")
     parser.add_argument("--include-preorders", action="store_true", help="Include pre-order items as well as In Stock Now")
     parser.add_argument("--enqueue-existing", action="store_true", help="Immediately enqueue existing EEDistribution_Catalog.csv into catalog_ingest_queue without re-scraping")
-    parser.add_argument("--run-pipeline", action="store_true", help="Run Cross-Catalog Matcher, Keepa UPC matcher, and Google Sheets sync after scraping")
+    parser.add_argument("--run-pipeline", action="store_true", help="Run Cross-Catalog Matcher and Google Sheets sync after scraping")
     args = parser.parse_args()
 
-    if args.enqueue_existing and OUT_CSV.exists():
-        existing_rows = pd.read_csv(OUT_CSV, dtype=str).fillna("").to_dict(orient="records")
-        added = enqueue_records_to_sqlite(existing_rows)
-        logger.info(f"Enqueued {added:,} existing EE Distribution SKUs from {OUT_CSV} into catalog_ingest_queue.")
+    lock_fp = open(INGEST_LOCK, "w")
+    try:
+        fcntl.flock(lock_fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        logger.info("Another EEDistIngest instance is already active; skipping.")
+        lock_fp.close()
         sys.exit(0)
 
-    use_all = args.all_brands or (not args.brands)
-    count = run_ee_ingestion(
-        brands=args.brands,
-        all_brands=use_all,
-        max_pages=args.max_pages,
-        max_pdps_per_brand=args.max_pdps_per_brand,
-        freight_per_unit=args.freight_per_unit,
-        in_stock_only=(not args.include_preorders),
-        pdp_delay=args.pdp_delay,
-    )
-    if args.run_pipeline and count > 0:
-        trigger_downstream_match_and_sync()
-    sys.exit(0 if count > 0 else 1)
+    try:
+        if args.enqueue_existing and OUT_CSV.exists():
+            existing_rows = pd.read_csv(OUT_CSV, dtype=str).fillna("").to_dict(orient="records")
+            added = enqueue_records_to_sqlite(existing_rows)
+            logger.info(f"Enqueued {added:,} existing EE Distribution SKUs from {OUT_CSV} into catalog_ingest_queue.")
+            sys.exit(0)
+
+        use_all = args.all_brands or (not args.brands)
+        count = run_ee_ingestion(
+            brands=args.brands,
+            all_brands=use_all,
+            max_pages=args.max_pages,
+            max_pdps_per_brand=args.max_pdps_per_brand,
+            freight_per_unit=args.freight_per_unit,
+            in_stock_only=(not args.include_preorders),
+            pdp_delay=args.pdp_delay,
+        )
+        if count > 0:
+            trigger_downstream_match_and_sync()
+        sys.exit(0)
+    finally:
+        try:
+            fcntl.flock(lock_fp, fcntl.LOCK_UN)
+            lock_fp.close()
+        except Exception:
+            pass
