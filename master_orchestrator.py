@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Master Orchestrator & Centralized Telegram Gateway (v7.9.13 Unblocked Scrapers + 30k Non-Contending Sheet Sync)
-------------------------------------------------------------------------------------------------------------
+Master Orchestrator & Centralized Telegram Gateway (v7.9.14 Unblocked Scrapers + 30k Non-Contending Sheet Sync + AI Distributor Scout)
+--------------------------------------------------------------------------------------------------------------------------------------
 Supervises dedicated background workers, persistent volume state, and continuous sheet growth:
 1. ReverseAmazonHunter         (tools/reverse_amazon_finder.py — paused when Priority Gate or Scraper is active)
 2. CrossCatalogMatcher         (tools/auto_cross_catalog_matcher_daemon.py --interval 1800)
@@ -18,6 +18,7 @@ Supervises dedicated background workers, persistent volume state, and continuous
   - PeriodicEEDistributionWorker (guarded by Priority Gate + Exclusive Keepa Lock)
   - PeriodicZoroScoutWorker (guarded by Priority Gate + Exclusive Keepa Lock)
   - PeriodicBeautyMultipackWorker (guarded by Priority Gate + Exclusive Keepa Lock)
+  - PeriodicAIDistributorScoutWorker (Gemini Search grounding, 0 Keepa tokens, runs every 4h)
   - PeriodicBacklogSheetSyncWorker (single-instance /proc + threading.Lock guarded, 75-row safe batching, 30k modeled cap)
   - PeriodicReorderWorker
 """
@@ -102,6 +103,7 @@ HUNTER_LOG_FILE = DATA_DIR / "hunter_live.log"
 SHEET_SYNC_LOG_FILE = REPORTS_DIR / "sheet_sync.log"
 CROSS_CATALOG_LOG_FILE = REPORTS_DIR / "cross_catalog_daemon.log"
 SCOUT_LOG_FILE = DATA_DIR / "scout_live.log"
+AI_SCOUT_LOG_FILE = DATA_DIR / "ai_distributor_scout.log"
 RECRUITER_LOG_FILE = DATA_DIR / "recruiter_live.log"
 DRIVE_SYNC_LOG_FILE = DATA_DIR / "drive_sync.log"
 REORDER_LOG_FILE = DATA_DIR / "reorder_po.log"
@@ -113,6 +115,7 @@ EE_DIST_INTERVAL_SECONDS = int(os.getenv("EE_DIST_INTERVAL_SECONDS", 43200))
 ZORO_INTERVAL_SECONDS = int(os.getenv("ZORO_INTERVAL_SECONDS", 43200))
 SPECIALTY_INTERVAL_SECONDS = int(os.getenv("SPECIALTY_INTERVAL_SECONDS", 21600))
 BEAUTY_MULTIPACK_INTERVAL_SECONDS = int(os.getenv("BEAUTY_MULTIPACK_INTERVAL_SECONDS", 43200))
+AI_SCOUT_INTERVAL_SECONDS = int(os.getenv("AI_SCOUT_INTERVAL_SECONDS", 14400))
 BACKLOG_SYNC_INTERVAL_SECONDS = int(os.getenv("BACKLOG_SYNC_INTERVAL_SECONDS", 1800))
 MAX_MODELED_SHEET_LEADS = int(os.getenv("MAX_MODELED_SHEET_LEADS", 30000))
 SHEET_BATCH_SIZE = int(os.getenv("SHEET_BATCH_SIZE", 75))
@@ -311,7 +314,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(b'{"status":"healthy","service":"wholesale_mro_engine","engine":"v7_9_13_unified"}')
+            self.wfile.write(b'{"status":"healthy","service":"wholesale_mro_engine","engine":"v7_9_14_unified"}')
         elif parsed.path == "/sheet-callback":
             qs = parse_qs(parsed.query)
             action = (qs.get("action") or [""])[0]
@@ -944,6 +947,43 @@ def run_periodic_backlog_sheet_sync_worker():
             logger.warning(f"Periodic backlog sync notice: {exc}")
 
 
+def run_periodic_ai_distributor_scout_worker():
+    """Runs Gemini Search-grounded AI Distributor Scout every 4h (0 Keepa tokens used)."""
+    scout_script = ROOT_DIR / "tools" / "ai_distributor_scout.py"
+    if not scout_script.exists():
+        logger.info("tools/ai_distributor_scout.py not found. AI Distributor Scout worker in standby.")
+        return
+
+    logger.info(f"Periodic AI Distributor Scout Worker ACTIVE (Interval: {AI_SCOUT_INTERVAL_SECONDS}s).")
+    time.sleep(60)
+
+    while True:
+        try:
+            if not os.getenv("GEMINI_API_KEY", "").strip():
+                logger.warning("GEMINI_API_KEY not set in Railway Variables; skipping AI Distributor Scout cycle.")
+            elif is_script_running("ai_distributor_scout.py"):
+                logger.info("AI Distributor Scout already running; skipping overlapping cycle.")
+            else:
+                logger.info("Running scheduled AI Distributor Scout cycle (Gemini Search grounding)...")
+                with open(AI_SCOUT_LOG_FILE, "a") as log_fp:
+                    env = os.environ.copy()
+                    env["PYTHONUNBUFFERED"] = "1"
+                    env["DATA_DIR"] = str(DATA_DIR)
+                    env["GOOGLE_SHEETS_WEBHOOK_URL"] = get_verified_webhook_url()
+                    subprocess.run(
+                        [sys.executable, "-u", str(scout_script)],
+                        stdout=log_fp,
+                        stderr=log_fp,
+                        env=env,
+                        check=False,
+                        timeout=1800,
+                    )
+        except Exception as exc:
+            logger.warning(f"AI Distributor Scout worker exception: {exc}")
+
+        time.sleep(AI_SCOUT_INTERVAL_SECONDS)
+
+
 def trigger_candidate_rescore():
     logger.info("Triggering cross-catalog matcher, Keepa hydration, and incremental sheet sync...")
     matcher_script = ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"
@@ -1414,7 +1454,7 @@ def spawn_worker(cmd_args: list, log_file: Path) -> subprocess.Popen:
 
 
 def main():
-    logger.info(f"Initializing Master Pipeline Orchestrator v7.9.13 (DATA_DIR={DATA_DIR} | Webhook={get_verified_webhook_url()})...")
+    logger.info(f"Initializing Master Pipeline Orchestrator v7.9.14 (DATA_DIR={DATA_DIR} | Webhook={get_verified_webhook_url()})...")
 
     load_ip_blocklist_cached()
 
@@ -1442,6 +1482,9 @@ def main():
 
     beauty_multipack_thread = threading.Thread(target=run_periodic_beauty_multipack_worker, daemon=True)
     beauty_multipack_thread.start()
+
+    ai_scout_thread = threading.Thread(target=run_periodic_ai_distributor_scout_worker, daemon=True)
+    ai_scout_thread.start()
 
     backlog_sync_thread = threading.Thread(target=run_periodic_backlog_sheet_sync_worker, daemon=True)
     backlog_sync_thread.start()
