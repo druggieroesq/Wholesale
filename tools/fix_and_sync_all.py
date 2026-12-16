@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
-tools/fix_and_sync_all.py (v20.41 — Strict Verified-Only + 60 u/mo & $500/mo Gate + Safe Sheet Lock)
----------------------------------------------------------------------------------------------------
-Sends ONLY catalog-verified leads (`verified_deals` with real distributor COGS) meeting:
-  - Monthly velocity >= 60 units/mo (MIN_MONTHLY_VELOCITY)
-  - Net profit >= $3.00/unit (MIN_UNIT_NET_PROFIT)
-  - Your-share monthly profit pool >= $500.00/mo (MIN_MONTHLY_PROFIT_POOL)
-  - Standard parcel weight <= 10.0 lbs
-Never fabricates synthetic wholesale costs for unmapped candidates, acquires `/tmp/sheet_webhook.lock`,
+tools/fix_and_sync_all.py (v20.42 — Full Distributor Coverage + Vendor Alias Normalization + Protected POs)
+---------------------------------------------------------------------------------------------------------
+Sends catalog-verified leads (`verified_deals` with real distributor COGS) meeting inclusive
+distributor-tab thresholds:
+- Monthly velocity >= 30 units/mo (MIN_VERIFIED_VELOCITY)
+- Net profit >= $2.50/unit (MIN_VERIFIED_NET_PROFIT)
+- Your-share monthly profit pool >= $100.00/mo (MIN_VERIFIED_PROFIT_POOL)
+- Standard parcel weight <= 10.0 lbs (except finalized PO rows)
+Normalizes all vendor aliases to exact Google Sheet distributor tab names, acquires `/tmp/sheet_webhook.lock`,
 and posts in safe 75-row batches (`skip_sync=True` until the final batch).
 """
 
@@ -21,6 +22,7 @@ import sqlite3
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -28,12 +30,9 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-try:
-    from config import MIN_MONTHLY_VELOCITY, MIN_MONTHLY_PROFIT_POOL, MIN_UNIT_NET_PROFIT
-except Exception:
-    MIN_MONTHLY_VELOCITY = 60
-    MIN_MONTHLY_PROFIT_POOL = 500.00
-    MIN_UNIT_NET_PROFIT = 3.00
+MIN_VERIFIED_VELOCITY = 30
+MIN_VERIFIED_NET_PROFIT = 2.50
+MIN_VERIFIED_PROFIT_POOL = 100.00
 
 DB_PATH = Path("/app/data/hunter_engine.db")
 DEFAULT_WEBHOOK_URL = (
@@ -61,6 +60,44 @@ ALLOWED_ACTIVE_STATUSES = {
     "READY FOR ORDER",
     "MANUAL_REVIEW",
     "LOW_CONFIDENCE",
+    "PO #1 FINALIZED",
+}
+
+VENDOR_ALIASES = {
+    "EEDISTRIBUTION": "EE DISTRIBUTION",
+    "EE DISTRIBUTION": "EE DISTRIBUTION",
+    "JB": "JB TOOLS",
+    "JB TOOLS": "JB TOOLS",
+    "FRONTIER": "FRONTIER CO-OP",
+    "FRONTIER CO-OP": "FRONTIER CO-OP",
+    "FRONTIER COOP": "FRONTIER CO-OP",
+    "MARLO": "MARLO BEAUTY SUPPLY",
+    "MARLO BEAUTY": "MARLO BEAUTY SUPPLY",
+    "MARLO BEAUTY SUPPLY": "MARLO BEAUTY SUPPLY",
+    "MIDLAND": "MIDLAND METAL",
+    "MIDLAND METAL": "MIDLAND METAL",
+    "MOTION": "MOTION INDUSTRIES",
+    "MOTION INDUSTRIES": "MOTION INDUSTRIES",
+    "GLOBAL": "GLOBAL INDUSTRIAL",
+    "GLOBAL INDUSTRIAL": "GLOBAL INDUSTRIAL",
+    "MSC": "MSC DIRECT",
+    "MSC DIRECT": "MSC DIRECT",
+    "ATLANTIC": "ATLANTIC SPICE",
+    "ATLANTIC SPICE": "ATLANTIC SPICE",
+    "LOLLICUP": "LOLLICUPSTORE",
+    "LOLLICUPSTORE": "LOLLICUPSTORE",
+    "PETEDGE": "PETEDGE",
+    "IMPERIAL": "IMPERIAL DADE",
+    "IMPERIAL DADE": "IMPERIAL DADE",
+    "PRIME NATIONAL": "PRIME NATIONAL",
+    "CLEARBRAND": "CLEARBRAND",
+    "AFFIRMA": "AFFIRMA",
+    "CONTARMARKET": "CONTARMARKET",
+    "FASTENAL": "FASTENAL",
+    "FERGUSON": "FERGUSON",
+    "GRAINGER": "GRAINGER",
+    "ZORO": "ZORO",
+    "BCI": "BCI",
 }
 
 
@@ -78,6 +115,66 @@ def resolve_webhook_url() -> str:
         if val.startswith("http"):
             return val
     return DEFAULT_WEBHOOK_URL
+
+
+def normalize_vendor_name(vendor: str) -> str:
+    if not vendor:
+        return ""
+    v = str(vendor).strip()
+    if re.match(r"^GRAINGER\s*\(", v, re.I):
+        return "GRAINGER"
+    v_up = re.sub(r"\s+", " ", v.upper()).strip()
+    return VENDOR_ALIASES.get(v_up, v)
+
+
+def build_direct_vendor_url(vendor: str, mpn: str, upc: str, title: str, existing_url: str = "") -> str:
+    if existing_url and existing_url.startswith("http"):
+        return existing_url
+    v_up = normalize_vendor_name(vendor).upper()
+    q = urllib.parse.quote_plus((mpn or upc or title[:45] or "").strip())
+    if not q:
+        return ""
+    if "GRAINGER" in v_up:
+        return f"https://www.grainger.com/search?searchQuery={q}"
+    if "ZORO" in v_up:
+        return f"https://www.zoro.com/search?q={q}"
+    if "FASTENAL" in v_up:
+        return f"https://www.fastenal.com/product/all?term={q}"
+    if "FERGUSON" in v_up:
+        return f"https://www.ferguson.com/search/{q}"
+    if "JB TOOLS" in v_up:
+        return f"https://www.jbtools.com/search?q={q}"
+    if "PETEDGE" in v_up:
+        return f"https://www.petedge.com/catalogsearch/result/?q={q}"
+    if "MARLO" in v_up:
+        return f"https://www.marlobeauty.com/search?q={q}"
+    if "EE DISTRIBUTION" in v_up:
+        return f"https://www.eedistribution.com/search?q={q}"
+    if "FRONTIER" in v_up:
+        return f"https://www.frontiercoop.com/catalogsearch/result/?q={q}"
+    if "ATLANTIC SPICE" in v_up:
+        return f"https://www.atlanticspice.com/search?q={q}"
+    if "MSC" in v_up:
+        return f"https://www.mscdirect.com/browse/tn?searchterm={q}"
+    if "MIDLAND" in v_up:
+        return f"https://www.midlandindustries.com/search?q={q}"
+    if "MOTION" in v_up:
+        return f"https://www.motion.com/products/search?q={q}"
+    if "IMPERIAL" in v_up:
+        return f"https://www.imperialdade.com/search?q={q}"
+    if "GLOBAL INDUSTRIAL" in v_up:
+        return f"https://www.globalindustrial.com/searchResult?q={q}"
+    if "CLEARBRAND" in v_up:
+        return f"https://www.clearbrand.com/search?q={q}"
+    if "LOLLICUP" in v_up:
+        return f"https://lollicupstore.com/search?q={q}"
+    if "BCI" in v_up:
+        return f"https://www.bcidist.com/search?q={q}"
+    if "AFFIRMA" in v_up:
+        return f"https://affirmadistribution.com/search?q={q}"
+    if "CONTARMARKET" in v_up:
+        return f"https://contarmarket.com/search?q={q}"
+    return ""
 
 
 def load_blocked_brands() -> set[str]:
@@ -156,6 +253,23 @@ def collect_code_gs_payload_leads() -> list[dict]:
         conn.close()
         return []
 
+    # Normalize vendor names and resurrect valid secondary-distributor leads pruned by the old $500 gate
+    for raw_v, canonical_v in VENDOR_ALIASES.items():
+        cur.execute(
+            "UPDATE verified_deals SET vendor = ? WHERE UPPER(TRIM(COALESCE(vendor, ''))) = ? AND vendor != ?",
+            (canonical_v, raw_v, canonical_v),
+        )
+    cur.execute("""
+        UPDATE verified_deals
+        SET status = 'ACTIVE'
+        WHERE status = 'LOW_VELOCITY_PRUNED'
+          AND COALESCE(wholesale_cost, 0) > 0
+          AND COALESCE(monthly_velocity, 0) >= ?
+          AND COALESCE(net_profit, 0) >= ?
+          AND (COALESCE(net_profit, 0) * (COALESCE(monthly_velocity, 0) / 3.0)) >= ?
+    """, (int(MIN_VERIFIED_VELOCITY), float(MIN_VERIFIED_NET_PROFIT), float(MIN_VERIFIED_PROFIT_POOL)))
+    conn.commit()
+
     cc_by_asin: dict[str, dict] = {}
     if "candidate_cache" in tables:
         for row in cur.execute("SELECT * FROM candidate_cache").fetchall():
@@ -176,23 +290,27 @@ def collect_code_gs_payload_leads() -> list[dict]:
         if raw_status not in ALLOWED_ACTIVE_STATUSES:
             continue
 
+        notes_str = str(first_val(r, ("notes",), ""))
+        is_finalized_po = ("FINALIZED" in raw_status) or ("FINALIZED" in notes_str.upper())
+
         brand = str(first_val(r, ("brand", "manufacturer", "brand_name", "Brand"), "")).strip()
         if not brand or len(brand) < 2 or is_brand_blocked(brand, blocked_brands):
             continue
 
-        vendor = str(first_val(r, ("vendor", "matched_vendor", "supplier_name", "distributor"), "")).strip()
-        if not vendor or "UNMAPPED" in vendor.upper() or "NEEDS CATALOG" in vendor.upper():
+        raw_vendor = str(first_val(r, ("vendor", "matched_vendor", "supplier_name", "distributor"), "")).strip()
+        vendor = normalize_vendor_name(raw_vendor)
+        if not vendor or "UNMAPPED" in vendor.upper() or "NEEDS CATALOG" in vendor.upper() or vendor.upper().startswith("TARGET BRAND:"):
             continue
 
         wt = to_float(first_val(r, ("weight_lbs", "item_weight", "package_weight_lbs", "weight"), 1.0))
-        if wt > MAX_PARCEL_WEIGHT_LBS:
+        if not is_finalized_po and wt > MAX_PARCEL_WEIGHT_LBS:
             continue
 
         bb = to_float(first_val(r, ("buy_box_price", "effective_bb", "current_bb", "bb_price", "buy_box"), 0.0))
         fbm_price = to_float(first_val(r, ("lowest_fbm_price", "fbm_price"), 0.0))
         avg90_bb = to_float(first_val(r, ("avg90_bb", "avg_90_bb"), 0.0))
         active_price = min([p for p in (bb, fbm_price) if p > 0], default=0.0)
-        if active_price < MIN_BUY_BOX:
+        if not is_finalized_po and active_price < MIN_BUY_BOX:
             continue
 
         ws_cost = round(to_float(first_val(r, ("wholesale_cost", "landed_bundle_cogs", "unit_cost"), 0.0)), 2)
@@ -203,7 +321,7 @@ def collect_code_gs_payload_leads() -> list[dict]:
         drops_90 = to_int(first_val(r, ("drops_90", "sales_rank_drops_90"), 0))
         if vel <= 0 and drops_90 > 0:
             vel = max(1, round((drops_90 / 3.0) * 1.15))
-        if vel < int(MIN_MONTHLY_VELOCITY):
+        if not is_finalized_po and vel < int(MIN_VERIFIED_VELOCITY):
             continue
 
         comp_fba = max(0, to_int(first_val(r, ("competitive_fba", "fba_sellers", "num_fba_sellers"), 0), 0))
@@ -215,12 +333,12 @@ def collect_code_gs_payload_leads() -> list[dict]:
             ref_fee = round(active_price * 0.15, 2)
             fba_fee = to_float(first_val(r, ("fba_fee",), round(min(6.75, max(3.68, active_price * 0.15)), 2)))
             net_profit = round(active_price - ref_fee - fba_fee - ws_cost, 2)
-        if net_profit < float(MIN_UNIT_NET_PROFIT):
+        if not is_finalized_po and net_profit < float(MIN_VERIFIED_NET_PROFIT):
             continue
 
         our_share = max(1, round(vel / float(max(2, total_sellers))))
         your_pool = round(our_share * net_profit, 2)
-        if your_pool < float(MIN_MONTHLY_PROFIT_POOL):
+        if not is_finalized_po and your_pool < float(MIN_VERIFIED_PROFIT_POOL):
             continue
 
         bsr = to_int(first_val(r, ("sales_rank", "bsr", "rank"), 0))
@@ -235,7 +353,10 @@ def collect_code_gs_payload_leads() -> list[dict]:
         if is_hazmat not in ("YES", "NO"):
             is_hazmat = "NO"
 
-        tier_rank = 0 if raw_status in ("MANUAL_REVIEW", "LOW_CONFIDENCE") else 1
+        mpn = str(first_val(r, ("mpn",), ""))
+        upc = str(first_val(r, ("upc",), ""))
+        direct_url = build_direct_vendor_url(vendor, mpn, upc, title, str(first_val(r, ("direct_url",), "")))
+        tier_rank = 2 if is_finalized_po else (0 if raw_status in ("MANUAL_REVIEW", "LOW_CONFIDENCE") else 1)
 
         formatted_leads.append({
             "asin": asin,
@@ -260,10 +381,11 @@ def collect_code_gs_payload_leads() -> list[dict]:
             "sales_rank": bsr,
             "is_ungated": is_ungated,
             "is_hazmat": is_hazmat,
-            "mpn": str(first_val(r, ("mpn",), "")),
-            "upc": str(first_val(r, ("upc",), "")),
-            "direct_url": str(first_val(r, ("direct_url",), "")),
-            "notes": str(first_val(r, ("notes",), "")),
+            "mpn": mpn,
+            "upc": upc,
+            "direct_url": direct_url,
+            "status": "PO #1 FINALIZED" if is_finalized_po else "Ready for Order",
+            "notes": notes_str,
             "_tier": tier_rank,
             "_pool": your_pool,
         })
@@ -309,11 +431,11 @@ def run_sync() -> None:
     webhook_url = resolve_webhook_url()
     leads = collect_code_gs_payload_leads()
     if not leads:
-        print("[SYNC] 0 verified high-velocity (>=60 u/mo, >=$500/mo pool) leads to sync.")
+        print(f"[SYNC] 0 verified leads (>={MIN_VERIFIED_VELOCITY} u/mo, >=${MIN_VERIFIED_PROFIT_POOL:.0f}/mo pool) to sync.")
         return
 
     total_batches = max(1, math.ceil(len(leads) / BATCH_SIZE))
-    print(f"[SYNC] Sending {len(leads)} verified high-velocity leads across {total_batches} batches...")
+    print(f"[SYNC] Sending {len(leads)} verified leads across {total_batches} batches...")
 
     lock_fp = open(WEBHOOK_LOCK, "w")
     try:
@@ -343,7 +465,7 @@ def run_sync() -> None:
         except Exception:
             pass
 
-    print("[DONE] Sync complete. All 40 columns and summary tabs updated.")
+    print("[DONE] Sync complete. All distributor tabs and summary tabs updated.")
 
 
 if __name__ == "__main__":
