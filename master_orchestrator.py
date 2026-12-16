@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-Master Orchestrator & Centralized Telegram Gateway (v7.9.11 Ordered Matcher->Hydrate->ResetSync)
------------------------------------------------------------------------------------------------
+Master Orchestrator & Centralized Telegram Gateway (v7.9.12 Unblocked Scrapers + Immediate Sheet Sync)
+------------------------------------------------------------------------------------------------------
 Supervises dedicated background workers, persistent volume state, and continuous sheet growth:
-1. ReverseAmazonHunter         (tools/reverse_amazon_finder.py — paused automatically when Priority Gate / Hydrator is active)
+1. ReverseAmazonHunter         (tools/reverse_amazon_finder.py — paused when Priority Gate or Scraper is active)
 2. CrossCatalogMatcher         (tools/auto_cross_catalog_matcher_daemon.py --interval 1800)
 3. WebDistributorScout         (tools/web_distributor_scout.py)
 4. AutonomousRecruiter         (tools/autonomous_recruiter.py)
@@ -14,11 +14,11 @@ Supervises dedicated background workers, persistent volume state, and continuous
   - HealthServer (+ /sheet-callback SQLite persistence)
   - MasterTelegramListener
   - TwoTierCatalogWatcher (recursive .rglob -> WHOLESALE_INDEXED + Motion/BCI specialized ingesters)
+  - PeriodicSpecialtyScrapersWorker (auto-discovers ALL tools/scrape_*.py, triggers immediate sheet sync per vendor)
   - PeriodicEEDistributionWorker (guarded by Priority Gate + Exclusive Keepa Lock)
   - PeriodicZoroScoutWorker (guarded by Priority Gate + Exclusive Keepa Lock)
-  - PeriodicSpecialtyScrapersWorker (auto-discovers ALL tools/scrape_*.py, guarded by Priority Gate + Exclusive Keepa Lock)
   - PeriodicBeautyMultipackWorker (guarded by Priority Gate + Exclusive Keepa Lock)
-  - PeriodicBacklogSheetSyncWorker (single-instance /proc guarded, 75-row safe batching)
+  - PeriodicBacklogSheetSyncWorker (single-instance /proc guarded, 50-row safe batching)
   - PeriodicReorderWorker
 """
 
@@ -111,7 +111,7 @@ SP_API_RESTRICTIONS_LOG_FILE = REPORTS_DIR / "sp_api_restrictions.log"
 REORDER_INTERVAL_SECONDS = int(os.getenv("REORDER_INTERVAL_SECONDS", 21600))
 EE_DIST_INTERVAL_SECONDS = int(os.getenv("EE_DIST_INTERVAL_SECONDS", 43200))
 ZORO_INTERVAL_SECONDS = int(os.getenv("ZORO_INTERVAL_SECONDS", 43200))
-SPECIALTY_INTERVAL_SECONDS = int(os.getenv("SPECIALTY_INTERVAL_SECONDS", 43200))
+SPECIALTY_INTERVAL_SECONDS = int(os.getenv("SPECIALTY_INTERVAL_SECONDS", 21600))
 BEAUTY_MULTIPACK_INTERVAL_SECONDS = int(os.getenv("BEAUTY_MULTIPACK_INTERVAL_SECONDS", 43200))
 BACKLOG_SYNC_INTERVAL_SECONDS = int(os.getenv("BACKLOG_SYNC_INTERVAL_SECONDS", 1800))
 
@@ -151,8 +151,9 @@ def is_script_running(script_fragment: str) -> bool:
 
 def is_keepa_priority_gate_active() -> tuple[bool, str]:
     """
-    Returns (True, reason) whenever catalog_priority_gate.py is actively hydrating
-    pending_keepa items so background scrapers never bleed Keepa tokens.
+    Returns (True, reason) ONLY when catalog_priority_gate.py is actively hydrating
+    a live priority upload (state file updated within the last 15 minutes).
+    Never deadlocks on historical backlog rows in catalog_ingest_queue.
     """
     if PRIORITY_GATE_STATE_FILE.exists():
         try:
@@ -160,33 +161,14 @@ def is_keepa_priority_gate_active() -> tuple[bool, str]:
             pending_keepa = int(state.get("pending_keepa", 0) or 0)
             if state.get("active") is True and pending_keepa > 0:
                 updated_raw = str(state.get("updated_at") or "").strip()
-                is_fresh = True
                 if updated_raw:
                     try:
                         ts = datetime.datetime.fromisoformat(updated_raw.replace("Z", "+00:00"))
                         age_sec = (datetime.datetime.now(datetime.timezone.utc) - ts).total_seconds()
-                        if age_sec > 900:
-                            is_fresh = False
+                        if age_sec <= 900:
+                            return True, f"Priority catalog gate active ({pending_keepa} pending Keepa items)"
                     except Exception:
                         pass
-                if is_fresh:
-                    return True, f"Priority catalog gate active ({pending_keepa} pending Keepa items)"
-        except Exception:
-            pass
-
-    if Path(DB_PATH).exists():
-        try:
-            conn = sqlite3.connect(DB_PATH, timeout=5)
-            cur = conn.cursor()
-            cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='catalog_ingest_queue'")
-            if cur.fetchone():
-                cur.execute("SELECT COUNT(*) FROM catalog_ingest_queue WHERE COALESCE(keepa_checked, 0) = 0")
-                pending = int(cur.fetchone()[0] or 0)
-                conn.close()
-                if pending > 0:
-                    return True, f"catalog_ingest_queue has {pending} unchecked Keepa rows"
-            else:
-                conn.close()
         except Exception:
             pass
 
@@ -200,7 +182,6 @@ def is_another_keepa_worker_running(exclude_script: str = "") -> tuple[bool, str
         "zoro_target_scout.py",
         "ingest_eedistribution_catalog.py",
         "beauty_multipack_scout.py",
-        "auto_cross_catalog_matcher_daemon.py",
         "run_chained_distributors.sh",
     )
     my_pid = str(os.getpid())
@@ -327,7 +308,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(b'{"status":"healthy","service":"wholesale_mro_engine","engine":"v7_9_11_unified"}')
+            self.wfile.write(b'{"status":"healthy","service":"wholesale_mro_engine","engine":"v7_9_12_unified"}')
         elif parsed.path == "/sheet-callback":
             qs = parse_qs(parsed.query)
             action = (qs.get("action") or [""])[0]
@@ -888,7 +869,7 @@ def run_startup_match_and_hydration():
 
 
 def trigger_incremental_sheet_append(reset_sync: bool = False):
-    """Launches a single-instance sheet sync pass in safe 75-row batches."""
+    """Launches a single-instance sheet sync pass in safe 50-row batches."""
     if is_script_running("push_full_backlog_to_sheet.py"):
         logger.debug("Skipping duplicate push_full_backlog_to_sheet.py spawn (already running).")
         return
@@ -896,7 +877,7 @@ def trigger_incremental_sheet_append(reset_sync: bool = False):
     backlog_script = ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"
     if backlog_script.exists():
         try:
-            cmd = [sys.executable, "-u", str(backlog_script), "--batch-size", "75", "--max-modeled", "10500"]
+            cmd = [sys.executable, "-u", str(backlog_script), "--batch-size", "50", "--max-modeled", "10500"]
             if reset_sync:
                 cmd.append("--reset-sync")
             log_fp = open(SHEET_SYNC_LOG_FILE, "a")
@@ -909,7 +890,7 @@ def run_startup_backlog_backfill():
     """Streams all qualifying distributor & Keepa leads on startup with --reset-sync so every tab populates cleanly."""
     if not get_verified_webhook_url():
         return
-    logger.info("Launching Full Distributor Backlog Streamer on startup (--reset-sync --batch-size 75 --max-modeled 10500)...")
+    logger.info("Launching Full Distributor Backlog Streamer on startup (--reset-sync --batch-size 50 --max-modeled 10500)...")
     trigger_incremental_sheet_append(reset_sync=True)
 
 
@@ -926,10 +907,10 @@ def run_periodic_backlog_sheet_sync_worker():
             logger.info("Skipping scheduled backlog sync: push_full_backlog_to_sheet.py is already running.")
             continue
         try:
-            logger.info("Running scheduled distributor backlog sync to Google Sheets (75-row batches)...")
+            logger.info("Running scheduled distributor backlog sync to Google Sheets (50-row batches)...")
             with open(SHEET_SYNC_LOG_FILE, "a") as log_fp:
                 subprocess.run(
-                    [sys.executable, "-u", str(backlog_script), "--batch-size", "75", "--max-modeled", "10500"],
+                    [sys.executable, "-u", str(backlog_script), "--batch-size", "50", "--max-modeled", "10500"],
                     stdout=log_fp,
                     stderr=log_fp,
                     check=False,
@@ -1120,9 +1101,9 @@ def discover_specialty_scrapers():
 
 
 def run_periodic_specialty_scrapers_worker():
-    """Automatically runs all auto-discovered plug-and-play web distributor scrapers sequentially every 12h."""
+    """Automatically runs all auto-discovered plug-and-play web distributor scrapers sequentially and syncs the sheet after each."""
     logger.info(f"Periodic Plug-and-Play Web Scrapers ACTIVE (Interval: {SPECIALTY_INTERVAL_SECONDS}s).")
-    time.sleep(150)
+    time.sleep(30)
 
     while True:
         gate_active, gate_reason = is_keepa_priority_gate_active()
@@ -1167,12 +1148,13 @@ def run_periodic_specialty_scrapers_worker():
                         timeout=3600,
                     )
                     if res.returncode == 0:
-                        logger.info(f"{name} live catalog scrape completed; CSV queued for auto-normalization.")
+                        logger.info(f"{name} live catalog scrape completed; triggering immediate sheet sync...")
+                        trigger_incremental_sheet_append(reset_sync=True)
                     else:
                         logger.warning(f"{name} scraper exited with code {res.returncode}:\n{res.stderr or res.stdout}")
                 except Exception as exc:
                     logger.warning(f"{name} scraper exception: {exc}")
-                time.sleep(65)
+                time.sleep(30)
         finally:
             release_keepa_exclusive_lock(lock_fh)
 
@@ -1408,7 +1390,7 @@ def spawn_worker(cmd_args: list, log_file: Path) -> subprocess.Popen:
 
 
 def main():
-    logger.info(f"Initializing Master Pipeline Orchestrator v7.9.11 (DATA_DIR={DATA_DIR} | Webhook={get_verified_webhook_url()})...")
+    logger.info(f"Initializing Master Pipeline Orchestrator v7.9.12 (DATA_DIR={DATA_DIR} | Webhook={get_verified_webhook_url()})...")
 
     load_ip_blocklist_cached()
 
