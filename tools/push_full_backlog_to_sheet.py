@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """
-tools/push_full_backlog_to_sheet.py (v20.76 — Full Distributor Coverage + Protected POs)
-----------------------------------------------------------------------------------------
-- Resurrects and syncs all verified distributor deals meeting distributor-tab thresholds:
+tools/push_full_backlog_to_sheet.py (v20.78 — True POST Verification + Keepa Discovery Routing + All 21 Distributor Tabs)
+------------------------------------------------------------------------------------------------------------------------
+- Fixes Google Apps Script 302 redirect silent-drop bug (never treats `doGet` `"online"` response as a
+  successful `doPost` write; verifies `status in ("ok", "success")` and `action` confirmation).
+- Preserves `[KEEPA ... DISCOVERY]` and `[CATALOG TITLE MATCH]` tiers on `MANUAL_REVIEW` rows instead of
+  overwriting them with `[LOW SCORE - MANUAL MATCH]`, and passes explicit `cost_source` (`CATALOG_EXACT` /
+  `DISTRIBUTOR_DISCOVERY` / `MODELED_ESTIMATE`) to `Code.gs` v20.78.
+- Syncs all verified & discovery distributor deals meeting distributor-tab thresholds:
   MIN_VERIFIED_VELOCITY = 30 u/mo, MIN_VERIFIED_NET = $2.50/u, MIN_VERIFIED_POOL = $100.00/mo
-  so secondary distributor tabs (EE Distribution, Affirma, Frontier Co-op, Contarmarket,
-  JB Tools, Marlo Beauty Supply, Atlantic Spice, LollicupStore, Motion Industries, Zoro, etc.)
-  never starve due to the $500/mo single-SKU pool cap.
-- Keeps strict unmapped candidate_cache gates (60 u/mo, $3.00/u, $500/mo pool) so unmapped rows
-  do not flood the pipeline.
-- Normalizes all vendor aliases to exact Google Sheet distributor tab names.
-- Protects `NEEDS_KEEPA_HYDRATION` rows and `PO #1 FINALIZED` orders from pruning.
-- Coordinates via `/tmp/sheet_webhook.lock` and caps batch size to <= 75 rows.
+  so every distributor tab (Fastenal, Ferguson, Midland Metal, MSC Direct, Imperial Dade, BCI,
+  EE Distribution, Affirma, Frontier Co-op, Contarmarket, JB Tools, Marlo Beauty Supply,
+  Atlantic Spice, LollicupStore, Motion Industries, Zoro, Grainger, Clearbrand, etc.) populates immediately.
 """
 
 import argparse
@@ -29,10 +29,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Set
 
 import requests
+from dotenv import load_dotenv
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
+
+load_dotenv(ROOT_DIR / ".env", override=True)
 
 try:
     from config import MIN_MONTHLY_VELOCITY, MIN_MONTHLY_PROFIT_POOL, MIN_UNIT_NET_PROFIT
@@ -41,8 +44,6 @@ except Exception:
     MIN_MONTHLY_PROFIT_POOL = 500.00
     MIN_UNIT_NET_PROFIT = 3.00
 
-# Verified distributor leads use inclusive thresholds so every profitable distributor SKU populates its tab;
-# unmapped candidate_cache leads continue using the strict config thresholds above.
 MIN_VERIFIED_VELOCITY = 30
 MIN_VERIFIED_NET_PROFIT = 2.50
 MIN_VERIFIED_PROFIT_POOL = 100.00
@@ -51,7 +52,10 @@ WEBHOOK_URL = os.getenv(
     "SHEET_WEBHOOK_URL",
     os.getenv(
         "BUY_LIST_WEBHOOK_URL",
-        "https://script.google.com/macros/s/AKfycbwwRsM3DWfYtE0D_Tr6cmayvo-twV8gXMLo0MzT8bvqbqsIRFbWIJpoQRW7TzDcxR9Y/exec"
+        os.getenv(
+            "WEBHOOK_URL",
+            "https://script.google.com/macros/s/AKfycbwwRsM3DWfYtE0D_Tr6cmayvo-twV8gXMLo0MzT8bvqbqsIRFbWIJpoQRW7TzDcxR9Y/exec"
+        )
     )
 ).strip()
 
@@ -64,7 +68,7 @@ else:
     DATA_DIR = ROOT_DIR / "data"
 
 DB_PATH = os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db"))
-IP_FILE = DATA_DIR / "ip_blocklist.json"
+IP_FILE = Path(os.getenv("IP_BLOCKLIST_PATH", str(DATA_DIR / "ip_blocklist.json")))
 WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
 PROCESS_LOCK = Path("/tmp/push_full_backlog.lock")
 
@@ -195,6 +199,16 @@ def is_verified_vendor(vendor: str) -> bool:
     return True
 
 
+def is_discovery_lead(conf_tier: str, notes: str) -> bool:
+    blob = f"{conf_tier} {notes}".upper()
+    return (
+        "KEEPA" in blob
+        or "DISCOVERY" in blob
+        or "CATALOG TITLE MATCH" in blob
+        or "VERIFY " in blob
+    )
+
+
 def build_direct_vendor_url(vendor: str, mpn: str, upc: str, title: str, existing_url: str = "") -> str:
     if existing_url and existing_url.startswith("http"):
         return existing_url
@@ -260,14 +274,12 @@ def collect_backlog_leads(
             )
         """)
 
-        # Normalize vendor aliases in-place so DB and Google Sheet tabs match 1:1
         for raw_v, canonical_v in VENDOR_ALIASES.items():
             c.execute(
                 "UPDATE verified_deals SET vendor = ? WHERE UPPER(TRIM(COALESCE(vendor, ''))) = ? AND vendor != ?",
                 (canonical_v, raw_v, canonical_v),
             )
 
-        # Resurrect valid verified deals that were previously pruned under the $500/mo single-SKU pool rule
         c.execute("""
             UPDATE verified_deals
             SET status = 'ACTIVE'
@@ -278,7 +290,6 @@ def collect_backlog_leads(
               AND (COALESCE(net_profit, 0) * (COALESCE(monthly_velocity, 0) / 3.0)) >= ?
         """, (int(MIN_VERIFIED_VELOCITY), float(MIN_VERIFIED_NET_PROFIT), float(MIN_VERIFIED_PROFIT_POOL)))
 
-        # Only prune active verified deals below the inclusive distributor-tab floor (never prune NEEDS_KEEPA_HYDRATION or PO FINALIZED)
         c.execute("""
             UPDATE verified_deals
             SET status = 'LOW_VELOCITY_PRUNED'
@@ -334,6 +345,7 @@ def collect_backlog_leads(
         your_monthly_pool = round(our_share * net, 2)
 
         raw_notes = str(r.get("notes") or f"Your Pool: ${your_monthly_pool:.2f}/mo | Vendor: {r.get('vendor') or ''}")
+        raw_tier = str(r.get("confidence_tier") or "").strip()
         is_finalized_po = ("FINALIZED" in status_up) or ("FINALIZED" in raw_notes.upper())
 
         if not is_finalized_po:
@@ -353,25 +365,33 @@ def collect_backlog_leads(
         upc = str(r.get("upc") or "").strip()
         direct_url = build_direct_vendor_url(vendor, mpn, upc, title, str(r.get("direct_url") or ""))
 
-        is_manual_review = (status_up == "MANUAL_REVIEW") or ("[LOW SCORE - MANUAL MATCH]" in raw_notes.upper())
-        if is_manual_review and "[LOW SCORE - MANUAL MATCH]" not in raw_notes.upper():
-            raw_notes = f"[LOW SCORE - MANUAL MATCH] {raw_notes}"
+        is_disc = is_discovery_lead(raw_tier, raw_notes)
+        is_low_score_manual = (status_up == "MANUAL_REVIEW") and not is_disc and not is_verified_vendor(vendor)
 
         if is_finalized_po:
             conf_tier = "[VERIFIED WHOLESALE - PO #1]"
             sheet_status = "PO #1 FINALIZED"
+            cost_source = "CATALOG_EXACT"
             prio = -1
-        elif is_manual_review:
+        elif is_verified_vendor(vendor) and is_disc:
+            conf_tier = raw_tier or "[KEEPA DISCOVERY — VERIFY QUOTE]"
+            sheet_status = "Distributor Discovery (Verify Quote)"
+            cost_source = "DISTRIBUTOR_DISCOVERY"
+            prio = 0 if vendor.upper() in PRIORITY_NEW_VENDORS else 1
+        elif is_verified_vendor(vendor):
+            conf_tier = raw_tier or "[VERIFIED WHOLESALE]"
+            sheet_status = "Ready for Order"
+            cost_source = "CATALOG_EXACT"
+            prio = 0 if vendor.upper() in PRIORITY_NEW_VENDORS else 1
+        elif is_low_score_manual:
             conf_tier = "[LOW SCORE - MANUAL MATCH]"
             sheet_status = "Manual Match Needed (Low Score)"
+            cost_source = "MODELED_ESTIMATE"
             prio = 2
-        elif is_verified_vendor(vendor):
-            conf_tier = str(r.get("confidence_tier") or "[VERIFIED WHOLESALE]")
-            sheet_status = "Ready for Order"
-            prio = 0 if vendor.upper() in PRIORITY_NEW_VENDORS else 1
         else:
             conf_tier = "[UNMAPPED CANDIDATE]"
             sheet_status = "Candidate Cache Target"
+            cost_source = "MODELED_ESTIMATE"
             prio = 3
 
         leads_by_asin[asin] = {
@@ -380,6 +400,7 @@ def collect_backlog_leads(
             "brand": brand,
             "confidence_tier": conf_tier,
             "vendor": vendor,
+            "cost_source": cost_source,
             "sales_rank": bsr,
             "monthly_velocity": vel,
             "competitive_fba": comp_fba,
@@ -480,6 +501,7 @@ def collect_backlog_leads(
                 "brand": brand,
                 "confidence_tier": "[VERIFIED WHOLESALE]" if has_vendor else "[UNMAPPED CANDIDATE]",
                 "vendor": vendor_label,
+                "cost_source": "CATALOG_EXACT" if has_vendor else "MODELED_ESTIMATE",
                 "sales_rank": int(bsr or 0),
                 "monthly_velocity": vel,
                 "competitive_fba": max(0, sellers - 1),
@@ -539,10 +561,15 @@ def post_batch_with_retry(
             txt = (resp.text or "").strip()
             if resp.status_code == 200 and txt.startswith("{"):
                 data = resp.json()
-                if data.get("status") in ("ok", "success", "online"):
+                # Strictly require `doPost` success status ("ok" or "success") and an `action` field;
+                # never accept `doGet` `"online"` fallback!
+                if data.get("status") in ("ok", "success") and data.get("action"):
                     return True
             wait_s = min(60, 8 * attempt)
-            print(f"  [WARN] Apps Script rate-limit/HTML response (attempt {attempt}/{max_retries}); retrying in {wait_s}s...", flush=True)
+            print(
+                f"  [WARN] Apps Script non-POST/rate-limit response (status={resp.status_code}, attempt {attempt}/{max_retries}); retrying in {wait_s}s...",
+                flush=True,
+            )
             time.sleep(wait_s)
         except Exception as exc:
             wait_s = min(60, 8 * attempt)
@@ -552,13 +579,13 @@ def post_batch_with_retry(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Push full qualified & modeled backlog to Google Sheets (v20.76)")
+    parser = argparse.ArgumentParser(description="Push full qualified & modeled backlog to Google Sheets (v20.78)")
     parser.add_argument("--batch-size", type=int, default=75, help="Rows per Apps Script webhook batch (capped at 75)")
     parser.add_argument("--max-modeled", type=int, default=10500, help="Maximum total leads to collect and push")
     parser.add_argument("--max-leads", type=int, default=None, help="Alias for --max-modeled from legacy callers")
     parser.add_argument("--skip-first", type=int, default=0, help="Skip first N leads when resuming")
     parser.add_argument("--reset-sync", action="store_true", help="Clear sheet_synced_leads and force full re-sync")
-    parser.add_argument("--purge-sheet", action="store_true", help="Wipe old low-velocity rows from Google Sheet on Batch 1")
+    parser.add_argument("--purge-sheet", action="store_true", help="Wipe old rows from Google Sheet on Batch 1 and rebuild cleanly")
     args = parser.parse_args()
 
     proc_lock = open(PROCESS_LOCK, "w")
@@ -584,8 +611,9 @@ def main():
             leads = leads[args.skip_first:]
 
         total = len(leads)
+        verified_cnt = sum(1 for l in leads if is_verified_vendor(l["vendor"]))
         print(
-            f"[INFO] Collected {total:,} leads (verified >= {MIN_VERIFIED_VELOCITY} u/mo & >= ${MIN_VERIFIED_PROFIT_POOL:.0f}/mo pool). "
+            f"[INFO] Collected {total:,} leads ({verified_cnt:,} verified/discovery distributor leads >= {MIN_VERIFIED_VELOCITY} u/mo & >= ${MIN_VERIFIED_PROFIT_POOL:.0f}/mo pool). "
             f"Pushing in batches of {safe_batch_size} (purge_sheet={args.purge_sheet})...",
             flush=True,
         )
