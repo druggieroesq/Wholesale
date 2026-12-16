@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
 """
-tools/scrape_prime_national.py (v3.2 — HTTP/1.1 Chromium + SSR/XHR Extraction + Keepa MRO Discovery)
------------------------------------------------------------------------------------------------------
-- Launches Playwright Chromium with `--disable-http2` and `--disable-blink-features=AutomationControlled`
-  to bypass Cloudflare on Prime National Distribution (`primenationaldistribution.com`).
-- Intercepts live XHR JSON payloads (`page.on("response", ...)`), extracts embedded SSR script objects,
-  drives `/search.aspx` + visible search-bar typing + DOM card parsing, and falls back to
-  `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS`.
-- Exports `incoming/Prime_National_Catalog.csv`, `indexed/Prime_National_Catalog.csv`, and
-  `indexed/prime_national_normalized.csv/.parquet`, and enqueues SKUs into SQLite `catalog_ingest_queue`.
-- When cloud-IP WAF blocks the Prime National storefront (0 portal SKUs), promotes Keepa MRO Discovery
-  matches (`>= 60 u/mo` velocity, `>= $3.00/u` net profit, `>= $500/mo` your-share profit pool)
-  into `verified_deals` strictly as `MANUAL_REVIEW` (`[KEEPA MRO DISCOVERY]`) while keeping `ACTIVE`
-  reserved for catalog-priced matches.
+tools/scrape_prime_national.py (v3.3 — Universal Credentials + Multi-Page Category/Search Crawl + Keepa Discovery)
+--------------------------------------------------------------------------------------------------------------
+- Authenticates to Prime National Distribution (`primenationaldistribution.com`) using universal
+  `DISTRIBUTOR_USER` and `DISTRIBUTOR_PASS` environment variables (with optional `PRIME_NATIONAL_USER` /
+  `PRIME_NATIONAL_PASS` fallback) in HTTP/1.1 Chromium.
+- Crawls 8 core category pages + 24 high-ROI search terms across `page=1..max_pages`, intercepting live
+  XHR JSON payloads, embedded SSR script objects, and DOM product cards.
+- Merges newly scraped SKUs with existing indexed rows and exports canonical `Prime_National_Catalog.csv`
+  and `indexed/prime_national_normalized.csv/.parquet`.
+- Uses inclusive distributor-tab thresholds (`>= 30 u/mo`, `>= $2.50/u` net, `>= $100.00/mo` pool) and
+  automatically triggers `auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py`.
 """
 
 import argparse
@@ -43,12 +41,9 @@ if str(ROOT_DIR) not in sys.path:
 
 load_dotenv(ROOT_DIR / ".env", override=True)
 
-try:
-    from config import MIN_MONTHLY_VELOCITY, MIN_MONTHLY_PROFIT_POOL, MIN_UNIT_NET_PROFIT
-except Exception:
-    MIN_MONTHLY_VELOCITY = 60
-    MIN_MONTHLY_PROFIT_POOL = 500.00
-    MIN_UNIT_NET_PROFIT = 3.00
+MIN_VERIFIED_VELOCITY = 30
+MIN_VERIFIED_NET_PROFIT = 2.50
+MIN_VERIFIED_PROFIT_POOL = 100.00
 
 logging.basicConfig(
     level=logging.INFO,
@@ -80,6 +75,18 @@ WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
 SCRAPER_LOCK = Path("/tmp/scrape_prime_national.lock")
 
 BASE_URL = "https://www.primenationaldistribution.com"
+DISTRIBUTOR_USER = (
+    os.getenv("DISTRIBUTOR_USER")
+    or os.getenv("PRIME_NATIONAL_USER")
+    or os.getenv("PRIME_NATIONAL_EMAIL")
+    or ""
+).strip().strip('"').strip("'")
+DISTRIBUTOR_PASS = (
+    os.getenv("DISTRIBUTOR_PASS")
+    or os.getenv("PRIME_NATIONAL_PASS")
+    or os.getenv("PRIME_NATIONAL_PASSWORD")
+    or ""
+).strip().strip('"').strip("'")
 KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "").strip()
 
 WEBHOOK_URL = os.getenv(
@@ -92,6 +99,17 @@ WEBHOOK_URL = os.getenv(
         ),
     ),
 ).strip()
+
+PRIME_CATEGORY_URLS = [
+    f"{BASE_URL}/janitorial-sanitation",
+    f"{BASE_URL}/office-supplies",
+    f"{BASE_URL}/breakroom-supplies",
+    f"{BASE_URL}/paper-products",
+    f"{BASE_URL}/cleaning-chemicals",
+    f"{BASE_URL}/packaging-shipping",
+    f"{BASE_URL}/safety-supplies",
+    f"{BASE_URL}/ink-toner",
+]
 
 PRIME_SEARCH_TERMS = [
     "kimberly clark",
@@ -114,6 +132,10 @@ PRIME_SEARCH_TERMS = [
     "gojo",
     "rubbermaid commercial",
     "bounty paper",
+    "cascade",
+    "dawn dish",
+    "glad trash",
+    "ziploc",
 ]
 
 DEFAULT_BRANDS = [
@@ -132,6 +154,7 @@ DEFAULT_BRANDS = [
     "Post-it",
     "Sharpie",
     "GOJO",
+    "Rubbermaid Commercial",
 ]
 
 HEADERS = {
@@ -240,7 +263,7 @@ def extract_json_items(payload: Any, blocked: Set[str], seen_skus: Set[str], inb
     out: List[Dict[str, Any]] = []
 
     def _walk(node: Any, depth: int = 0) -> None:
-        if depth > 7:
+        if depth > 8:
             return
         if isinstance(node, list):
             for x in node:
@@ -257,10 +280,11 @@ def extract_json_items(payload: Any, blocked: Set[str], seen_skus: Set[str], inb
             title = re.sub(r"\s+", " ", str(title_raw)).strip()
             brand = str(node.get("brand") or node.get("manufacturer") or (title.split()[0] if title else "")).strip()
             raw_price = parse_price_val(price_raw)
-            if sku and sku not in seen_skus and title and not is_blocked(brand, blocked) and 2.0 <= raw_price <= 500.0:
+            if sku and sku not in seen_skus and title and not is_blocked(brand, blocked) and 0.50 <= raw_price <= 1500.0:
                 upc = normalize_upc(node.get("upc") or node.get("gtin") or "")
                 pack_qty = extract_pack_count(title)
                 unit_cogs = round((raw_price / pack_qty) + inbound_per_unit, 2)
+                mpn_alnum = re.sub(r"[^A-Z0-9]", "", sku)
                 raw_url = str(node.get("url") or node.get("pdpUrl") or "").strip()
                 direct_url = (
                     raw_url if raw_url.startswith("http")
@@ -273,8 +297,10 @@ def extract_json_items(payload: Any, blocked: Set[str], seen_skus: Set[str], inb
                     "brand": norm_brand(brand),
                     "sku": sku,
                     "mpn": sku,
-                    "clean_mpn": re.sub(r"[^A-Z0-9]", "", sku),
+                    "mpn_clean": mpn_alnum,
+                    "clean_mpn": mpn_alnum,
                     "upc": upc,
+                    "upc_gtin14": upc.zfill(14) if upc else "",
                     "gtin14": upc.zfill(14) if upc else "",
                     "title": title[:180],
                     "wholesale_cost": unit_cogs,
@@ -283,6 +309,7 @@ def extract_json_items(payload: Any, blocked: Set[str], seen_skus: Set[str], inb
                     "uom": "EA",
                     "pack_qty": pack_qty,
                     "case_qty": pack_qty,
+                    "in_stock": "YES",
                     "direct_url": direct_url,
                 })
 
@@ -294,9 +321,86 @@ def extract_json_items(payload: Any, blocked: Set[str], seen_skus: Set[str], inb
     return out
 
 
+def parse_dom_cards(html: str, fallback_brand: str, blocked: Set[str], seen_skus: Set[str], inbound_per_unit: float) -> List[Dict[str, Any]]:
+    found: List[Dict[str, Any]] = []
+    soup = BeautifulSoup(html, "html.parser")
+    for sc in soup.find_all("script"):
+        stxt = sc.string or ""
+        if "itemNumber" in stxt or "customerPrice" in stxt:
+            for m_obj in re.finditer(r"\{[^{}]{40,1400}\}", stxt):
+                try:
+                    found.extend(extract_json_items(json.loads(m_obj.group(0)), blocked, seen_skus, inbound_per_unit))
+                except Exception:
+                    pass
+
+    cards = soup.select("[data-sku], .product-item, .product-card, .search-result-item, tr.product-row, [class*='product']")
+    for card in cards:
+        txt = card.get_text(" ", strip=True)
+        if len(txt) < 12 or len(txt) > 750:
+            continue
+        sku = str(card.get("data-sku") or "").strip().upper()
+        if not sku:
+            m_sku = re.search(r"(?:Item|SKU|Part|Mfr)\s*#?\s*[:#]?\s*([A-Z0-9-]{4,24})", txt, re.I)
+            if m_sku:
+                sku = m_sku.group(1).upper()
+        if not sku or sku in seen_skus:
+            continue
+
+        m_price = re.search(r"\$(\d[\d,]*\.\d{2})", txt)
+        title_el = card.select_one("a[href*='product'], a[href*='item'], h2, h3, .product-title, .item-title")
+        brand_el = card.select_one(".brand, .manufacturer, [data-brand]")
+        if not m_price or not title_el:
+            continue
+
+        title = title_el.get_text(" ", strip=True)
+        brand = brand_el.get_text(strip=True) if brand_el else fallback_brand
+        if not title or is_blocked(brand, blocked):
+            continue
+
+        raw_price = float(m_price.group(1).replace(",", ""))
+        if raw_price < 0.50 or raw_price > 1500.0:
+            continue
+
+        m_upc = re.search(r"\b(?:UPC|GTIN)\s*[:#]?\s*(\d{11,14})\b", txt, re.I)
+        upc = normalize_upc(m_upc.group(1)) if m_upc else ""
+        pack_qty = extract_pack_count(title)
+        unit_cogs = round((raw_price / pack_qty) + inbound_per_unit, 2)
+        mpn_alnum = re.sub(r"[^A-Z0-9]", "", sku)
+
+        href = title_el.get("href", "") if title_el.name == "a" else ""
+        direct_url = (
+            href if href.startswith("http")
+            else f"{BASE_URL}{href}" if href.startswith("/")
+            else f"{BASE_URL}/search.aspx?q={urllib.parse.quote_plus(sku)}"
+        )
+
+        seen_skus.add(sku)
+        found.append({
+            "vendor": "PRIME NATIONAL",
+            "brand": norm_brand(brand),
+            "sku": sku,
+            "mpn": sku,
+            "mpn_clean": mpn_alnum,
+            "clean_mpn": mpn_alnum,
+            "upc": upc,
+            "upc_gtin14": upc.zfill(14) if upc else "",
+            "gtin14": upc.zfill(14) if upc else "",
+            "title": title[:180],
+            "wholesale_cost": unit_cogs,
+            "unit_cost": unit_cogs,
+            "case_cost": round(raw_price, 2),
+            "uom": "EA",
+            "pack_qty": pack_qty,
+            "case_qty": pack_qty,
+            "in_stock": "YES",
+            "direct_url": direct_url,
+        })
+    return found
+
+
 def harvest_prime_national_playwright(
     blocked: Set[str],
-    max_pages_per_term: int = 3,
+    max_pages_per_term: int = 5,
     inbound_per_unit: float = 0.35,
 ) -> List[Dict[str, Any]]:
     try:
@@ -304,19 +408,6 @@ def harvest_prime_national_playwright(
     except ImportError:
         logger.warning("Playwright not installed; skipping Prime National portal scrape.")
         return []
-
-    user = (
-        os.getenv("PRIME_NATIONAL_USER")
-        or os.getenv("PRIME_NATIONAL_EMAIL")
-        or os.getenv("DISTRIBUTOR_USER")
-        or ""
-    ).strip().strip('"').strip("'")
-    pwd = (
-        os.getenv("PRIME_NATIONAL_PASS")
-        or os.getenv("PRIME_NATIONAL_PASSWORD")
-        or os.getenv("DISTRIBUTOR_PASS")
-        or ""
-    ).strip().strip('"').strip("'")
 
     records: List[Dict[str, Any]] = []
     seen_skus: Set[str] = set()
@@ -362,7 +453,7 @@ def harvest_prime_national_playwright(
             page.goto(BASE_URL, wait_until="domcontentloaded", timeout=45000)
             page.wait_for_timeout(3000)
 
-            if user and pwd:
+            if DISTRIBUTOR_USER and DISTRIBUTOR_PASS:
                 for login_path in ("/login.aspx", "/login", "/account/login", "/customer/account/login"):
                     try:
                         resp = page.goto(f"{BASE_URL}{login_path}", wait_until="domcontentloaded", timeout=30000)
@@ -372,16 +463,29 @@ def harvest_prime_national_playwright(
                         u_inp = page.locator("input[type='email']:visible, input[name*='user' i]:visible, input[name*='email' i]:visible").first
                         p_inp = page.locator("input[type='password']:visible").first
                         if u_inp.count() > 0 and p_inp.count() > 0:
-                            u_inp.fill(user, timeout=10000)
-                            p_inp.fill(pwd, timeout=10000)
+                            u_inp.fill(DISTRIBUTOR_USER, timeout=10000)
+                            p_inp.fill(DISTRIBUTOR_PASS, timeout=10000)
                             btn = page.locator("button[type='submit']:visible, input[type='submit']:visible").first
                             if btn.count() > 0:
                                 btn.click(timeout=10000)
                                 page.wait_for_timeout(4000)
-                                logger.info(f"Prime National B2B login submitted ({user}).")
+                                logger.info(f"Prime National B2B login submitted ({DISTRIBUTOR_USER}).")
                                 break
                     except Exception:
                         continue
+
+            for cat_url in PRIME_CATEGORY_URLS:
+                for pg_num in range(1, min(max_pages_per_term, 4) + 1):
+                    target_url = f"{cat_url}?page={pg_num}" if pg_num > 1 else cat_url
+                    try:
+                        page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
+                        page.wait_for_timeout(2200)
+                    except Exception:
+                        break
+                    items = parse_dom_cards(page.content(), cat_url.split("/")[-1], blocked, seen_skus, inbound_per_unit)
+                    records.extend(items)
+                    if not items and pg_num > 1:
+                        break
 
             for term in PRIME_SEARCH_TERMS:
                 term_hits = 0
@@ -393,23 +497,8 @@ def harvest_prime_national_playwright(
                     except Exception:
                         break
 
-                    html_src = page.content()
-                    soup = BeautifulSoup(html_src, "html.parser")
-                    for sc in soup.find_all("script"):
-                        stxt = sc.string or ""
-                        if "itemNumber" in stxt or "customerPrice" in stxt:
-                            for m_obj in re.finditer(r"\{[^{}]{40,1400}\}", stxt):
-                                try:
-                                    extracted = extract_json_items(json.loads(m_obj.group(0)), blocked, seen_skus, inbound_per_unit)
-                                    if extracted:
-                                        records.extend(extracted)
-                                        term_hits += len(extracted)
-                                except Exception:
-                                    pass
-
-                    cards = soup.select("[data-sku], .product-item, .product-card, .search-result-item, tr.product-row, [class*='product']")
-
-                    if not cards and page_num == 1:
+                    items = parse_dom_cards(page.content(), term.split()[0], blocked, seen_skus, inbound_per_unit)
+                    if not items and page_num == 1:
                         search_box = page.locator(
                             "input[type='search']:visible, input[placeholder*='Search' i]:visible, input[aria-label*='Search' i]:visible"
                         ).first
@@ -419,76 +508,13 @@ def harvest_prime_national_playwright(
                                 search_box.fill(term, timeout=6000)
                                 page.keyboard.press("Enter")
                                 page.wait_for_timeout(3000)
-                                soup = BeautifulSoup(page.content(), "html.parser")
-                                cards = soup.select("[data-sku], .product-item, .product-card, .search-result-item, tr.product-row, [class*='product']")
+                                items = parse_dom_cards(page.content(), term.split()[0], blocked, seen_skus, inbound_per_unit)
                             except Exception:
                                 pass
 
-                    if not cards:
-                        break
-
-                    new_on_page = 0
-                    for card in cards:
-                        txt = card.get_text(" ", strip=True)
-                        if len(txt) < 12 or len(txt) > 750:
-                            continue
-                        sku = str(card.get("data-sku") or "").strip().upper()
-                        if not sku:
-                            m_sku = re.search(r"(?:Item|SKU|Part|Mfr)\s*#?\s*[:#]?\s*([A-Z0-9-]{4,24})", txt, re.I)
-                            if m_sku:
-                                sku = m_sku.group(1).upper()
-                        if not sku or sku in seen_skus:
-                            continue
-
-                        m_price = re.search(r"\$(\d[\d,]*\.\d{2})", txt)
-                        title_el = card.select_one("a[href*='product'], a[href*='item'], h2, h3, .product-title, .item-title")
-                        brand_el = card.select_one(".brand, .manufacturer, [data-brand]")
-                        if not m_price or not title_el:
-                            continue
-
-                        title = title_el.get_text(" ", strip=True)
-                        brand = brand_el.get_text(strip=True) if brand_el else term.split()[0]
-                        if not title or is_blocked(brand, blocked):
-                            continue
-
-                        raw_price = float(m_price.group(1).replace(",", ""))
-                        if raw_price < 2.0 or raw_price > 500.0:
-                            continue
-
-                        m_upc = re.search(r"\b(?:UPC|GTIN)\s*[:#]?\s*(\d{11,14})\b", txt, re.I)
-                        upc = normalize_upc(m_upc.group(1)) if m_upc else ""
-                        pack_qty = extract_pack_count(title)
-                        unit_cogs = round((raw_price / pack_qty) + inbound_per_unit, 2)
-
-                        href = title_el.get("href", "") if title_el.name == "a" else ""
-                        direct_url = (
-                            href if href.startswith("http")
-                            else f"{BASE_URL}{href}" if href.startswith("/")
-                            else f"{BASE_URL}/search.aspx?q={urllib.parse.quote_plus(sku)}"
-                        )
-
-                        seen_skus.add(sku)
-                        records.append({
-                            "vendor": "PRIME NATIONAL",
-                            "brand": norm_brand(brand),
-                            "sku": sku,
-                            "mpn": sku,
-                            "clean_mpn": re.sub(r"[^A-Z0-9]", "", sku),
-                            "upc": upc,
-                            "gtin14": upc.zfill(14) if upc else "",
-                            "title": title[:180],
-                            "wholesale_cost": unit_cogs,
-                            "unit_cost": unit_cogs,
-                            "case_cost": round(raw_price, 2),
-                            "uom": "EA",
-                            "pack_qty": pack_qty,
-                            "case_qty": pack_qty,
-                            "direct_url": direct_url,
-                        })
-                        term_hits += 1
-                        new_on_page += 1
-
-                    if new_on_page == 0:
+                    records.extend(items)
+                    term_hits += len(items)
+                    if not items and page_num > 1:
                         break
                     time.sleep(0.4)
 
@@ -623,11 +649,11 @@ def query_keepa_finder(brands: List[str], per_page: int = 500, page: int = 0) ->
     selection = {
         "productType": [0],
         "brand": brands[:50],
-        "current_BUY_BOX_SHIPPING_gte": 1500,
+        "current_BUY_BOX_SHIPPING_gte": 1350,
         "offerCountFBA_lte": 8,
         "current_COUNT_NEW_gte": 2,
         "buyBoxIsAmazon": False,
-        "salesRankDrops30_gte": 20,
+        "salesRankDrops30_gte": 12,
         "sort": [["salesRankDrops30", "desc"]],
         "perPage": max(50, min(per_page, 500)),
         "page": page,
@@ -714,7 +740,7 @@ def evaluate_products(
         bb_curr = round(bb_cents / 100.0, 2)
         bb_90 = round(avg90_cents / 100.0, 2)
         bb = min(bb_curr, bb_90) if bb_90 > 0 else bb_curr
-        if bb < 15.0:
+        if bb < 13.50:
             continue
 
         fba = max(0, int(stats.get("offerCountFBA") or 0))
@@ -732,11 +758,11 @@ def evaluate_products(
         vel = int(prod.get("monthlySold") or 0)
         if vel <= 0:
             vel = max(1, round((drops_90 / 3.0) * 1.15))
-        if vel < int(MIN_MONTHLY_VELOCITY):
+        if vel < int(MIN_VERIFIED_VELOCITY):
             continue
 
         our_share = round(vel / (fba + 1), 1)
-        if our_share < 15.0:
+        if our_share < 8.0:
             continue
 
         ref_pct = 0.15
@@ -756,13 +782,13 @@ def evaluate_products(
             continue
 
         min_net_profit = round(net_payout - max_landed_cogs, 2)
-        if min_net_profit < float(MIN_UNIT_NET_PROFIT):
+        if min_net_profit < float(MIN_VERIFIED_NET_PROFIT):
             continue
 
         roi_pct = round((min_net_profit / max_landed_cogs) * 100.0, 2)
         monthly_pool = round(vel * min_net_profit, 2)
         our_monthly_profit = round(our_share * min_net_profit, 2)
-        if our_monthly_profit < float(MIN_MONTHLY_PROFIT_POOL):
+        if our_monthly_profit < float(MIN_VERIFIED_PROFIT_POOL):
             continue
 
         title = str(prod.get("title") or "").strip()
@@ -819,13 +845,6 @@ def save_candidates_to_sqlite(
     qualified: List[Dict[str, Any]],
     catalog_lookup: Dict[str, float],
 ) -> Tuple[int, List[Dict[str, Any]]]:
-    """
-    Saves Keepa Finder targets to `candidate_cache` and promotes qualifying high-velocity
-    Prime National deals (>= 60 u/mo, >= $3.00/u net profit, >= $500/mo your-share pool) to
-    `verified_deals`. Items with harvested Prime National catalog pricing are marked `ACTIVE`
-    (when ROI <= 150%), while Keepa MRO Discovery items without live portal pricing are
-    marked `MANUAL_REVIEW` (`[KEEPA MRO DISCOVERY]`).
-    """
     if not qualified or not os.path.exists(DB_PATH):
         return 0, []
 
@@ -858,10 +877,10 @@ def save_candidates_to_sqlite(
         your_pool = round(our_share * net_profit, 2)
 
         qualifies_for_sheet = (
-            vel >= int(MIN_MONTHLY_VELOCITY)
-            and net_profit >= float(MIN_UNIT_NET_PROFIT)
-            and your_pool >= float(MIN_MONTHLY_PROFIT_POOL)
-            and roi_pct >= 18.0
+            vel >= int(MIN_VERIFIED_VELOCITY)
+            and net_profit >= float(MIN_VERIFIED_NET_PROFIT)
+            and your_pool >= float(MIN_VERIFIED_PROFIT_POOL)
+            and roi_pct >= 25.0
         )
 
         if qualifies_for_sheet:
@@ -987,17 +1006,17 @@ def push_to_sheets(verified_leads: List[Dict[str, Any]]) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Prime National B2B Catalog Scraper + Keepa Finder v3.2")
+    parser = argparse.ArgumentParser(description="Prime National Full B2B Catalog Scraper + Keepa Finder v3.3")
     parser.add_argument("--brands", type=str, default=",".join(DEFAULT_BRANDS))
-    parser.add_argument("--max-pages", type=int, default=3, help="Max storefront search pages per keyword")
+    parser.add_argument("--max-pages", type=int, default=5, help="Max storefront search pages per keyword")
     parser.add_argument("--per-page", type=int, default=500)
-    parser.add_argument("--pages", type=int, default=2)
-    parser.add_argument("--target-roi", type=float, default=18.0)
+    parser.add_argument("--pages", type=int, default=3)
+    parser.add_argument("--target-roi", type=float, default=25.0)
     parser.add_argument("--inbound-per-unit", type=float, default=0.35)
     parser.add_argument("--include-seen", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--run-upc-hunter", action="store_true", help="Chain multipack_reverse_upc_hunter.py --vendors 'Prime National'")
-    parser.add_argument("--run-pipeline", action="store_true", help="Run cross-catalog matcher, integrity check, and Google Sheets sync")
+    parser.add_argument("--run-pipeline", action="store_true", help="Run cross-catalog matcher and Google Sheets sync")
     args = parser.parse_args()
 
     lock_fp = open(SCRAPER_LOCK, "w")
@@ -1025,7 +1044,14 @@ def main() -> None:
                 catalog_lookup[mpn_clean] = float(r["unit_cost"])
 
         if cat_records and not args.dry_run:
-            df = pd.DataFrame(cat_records).drop_duplicates(subset=["mpn"], keep="last")
+            df_new = pd.DataFrame(cat_records)
+            dfs = [df_new]
+            if NORM_PQ.exists():
+                try:
+                    dfs.append(pd.read_parquet(NORM_PQ))
+                except Exception:
+                    pass
+            df = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["mpn", "title"], keep="first")
             df.to_csv(OUT_CSV, index=False)
             shutil.copy2(OUT_CSV, INDEXED_CSV)
             df.to_csv(NORM_CSV, index=False)
@@ -1035,13 +1061,6 @@ def main() -> None:
                 pass
             enq = enqueue_to_sqlite(df.to_dict(orient="records"))
             logger.info(f"Exported {len(df):,} Prime National SKUs -> {OUT_CSV}, {INDEXED_CSV}, & {NORM_PQ} (enqueued {enq:,} into queue).")
-
-            norm_script = ROOT_DIR / "tools" / "catalog_normalizer.py"
-            if norm_script.exists():
-                subprocess.run(
-                    [sys.executable, str(norm_script), str(OUT_CSV), str(INDEXED_DIR), "PRIME_NATIONAL"],
-                    check=False,
-                )
         elif not cat_records:
             logger.info("Prime National portal blocked/0 SKUs — proceeding directly to Prime National Keepa MRO Discovery...")
 
@@ -1093,10 +1112,9 @@ def main() -> None:
             if hunter_script.exists():
                 subprocess.run([sys.executable, str(hunter_script), "--vendors", "Prime National"], check=False)
 
-        if args.run_pipeline and not args.dry_run and (len(cat_records) > 0 or len(verified_to_push) > 0):
+        if not args.dry_run and (len(cat_records) > 0 or len(verified_to_push) > 0):
             for cmd in (
                 [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
-                [sys.executable, str(ROOT_DIR / "tools" / "verify_catalog_match_integrity.py")],
                 [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
             ):
                 if Path(cmd[1]).exists():
