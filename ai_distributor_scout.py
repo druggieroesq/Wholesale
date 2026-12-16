@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
-AI Unmapped-Lead Distributor Scout Bot (v1.0)
-File path: tools/ai_distributor_scout.py
+AI Unmapped-Lead Distributor Scout Bot (v1.1)
+GitHub path: tools/ai_distributor_scout.py
 
 What it does:
-1. Uses Google GenAI SDK (`google-genai`) with `gemini-2.5-flash` and `google_search` grounding.
-2. Reads unmapped leads from `/app/data/hunter_engine.db` (`verified_deals`) sorted by highest monthly profit pool.
-3. Batches leads by Brand (queries top 3 representative SKUs per brand -> propagates to sibling unmapped SKUs).
-4. Strictly excludes ALL existing onboarded distributors + retail marketplaces (Amazon, Walmart, eBay, Target, etc.).
-5. Captures UP TO TOP 3 net-new B2B wholesale distributors per lead with provisional public web pricing.
-6. Automatically invalidates provisional pricing (`SUPERSEDED_BY_CATALOG`) the moment an ASIN maps to a real catalog scrape.
-7. Pushes results directly to the `AI Distributor Discovery` tab via your existing Google Sheets webhook.
+- Uses Google GenAI SDK (`google-genai`) with `gemini-2.5-flash` and `google_search` grounding.
+- Groups unmapped leads (`vendor` is NULL/empty/'unmapped') by Brand, querying the top 3 SKUs per brand
+  and propagating discovered authorized B2B distributors to sibling unmapped SKUs.
+- Strictly excludes ALL existing onboarded distributors + retail marketplaces (Amazon, Walmart, eBay, etc.).
+- Captures UP TO TOP 3 net-new B2B wholesale distributors per lead with provisional public web pricing.
+- Automatically invalidates provisional pricing (`SUPERSEDED_BY_CATALOG`) once an ASIN maps to a real vendor.
+- Syncs results directly to the `AI Distributor Discovery` tab via your Google Sheets webhook.
 """
 
 import json
@@ -25,7 +25,6 @@ import requests
 from google import genai
 from google.genai import types
 
-# Paths & Env Vars (matched to your live Railway container)
 DB_PATH = os.getenv("MRO_DB_PATH", "/app/data/hunter_engine.db")
 DEALER_PROFILE_PATH = os.getenv("DEALER_PROFILE_PATH", "/app/data/dealer_profile.json")
 IP_BLOCKLIST_PATH = os.getenv("IP_BLOCKLIST_PATH", "/app/data/ip_blocklist.json")
@@ -37,7 +36,6 @@ SHEET_WEBHOOK_URL = (
 )
 GEMINI_MODEL = os.getenv("GEMINI_SCOUT_MODEL", "gemini-2.5-flash")
 
-# Retail marketplaces & non-B2B sites always excluded
 RETAIL_EXCLUDED_DOMAINS = {
     "amazon.com", "walmart.com", "ebay.com", "target.com", "homedepot.com",
     "lowes.com", "bestbuy.com", "costco.com", "samsclub.com", "wayfair.com",
@@ -46,7 +44,6 @@ RETAIL_EXCLUDED_DOMAINS = {
     "menards.com", "grainger.ca", "amazon.ca", "amazon.co.uk"
 }
 
-# Baseline of existing onboarded distributors (augmented dynamically from dealer_profile.json & SQLite)
 BASELINE_EXISTING_DISTRIBUTORS = {
     "bci", "bci supply", "msc", "msc direct", "mscdirect.com",
     "midland metal", "midlandmetal.com", "motion industries", "motion.com",
@@ -93,8 +90,8 @@ def load_existing_distributor_exclusions(conn: sqlite3.Connection):
 
     try:
         cur = conn.execute(
-            "SELECT DISTINCT distributor FROM verified_deals "
-            "WHERE distributor IS NOT NULL AND distributor != '' AND LOWER(distributor) != 'unmapped'"
+            "SELECT DISTINCT vendor FROM verified_deals "
+            "WHERE vendor IS NOT NULL AND TRIM(vendor) != '' AND LOWER(TRIM(vendor)) != 'unmapped'"
         )
         for (dist,) in cur.fetchall():
             d_clean = str(dist).strip().lower()
@@ -150,11 +147,6 @@ def init_db(conn: sqlite3.Connection):
 
 
 def enforce_catalog_price_precedence(conn: sqlite3.Connection):
-    """
-    STRICT PRICE PRECEDENCE RULE:
-    The moment an ASIN is mapped to a real onboarded distributor catalog/scrape in verified_deals,
-    invalidate & clear any provisional ScoutBot pricing so real distributor pricing is ALWAYS primary.
-    """
     cur = conn.execute("""
         UPDATE ai_distributor_discoveries
         SET ai_estimated_unit_cost = NULL,
@@ -162,16 +154,16 @@ def enforce_catalog_price_precedence(conn: sqlite3.Connection):
         WHERE ai_price_status = 'PROVISIONAL_PUBLIC_WEB'
           AND asin IN (
               SELECT asin FROM verified_deals
-              WHERE distributor IS NOT NULL
-                AND TRIM(distributor) != ''
-                AND LOWER(TRIM(distributor)) != 'unmapped'
+              WHERE vendor IS NOT NULL
+                AND TRIM(vendor) != ''
+                AND LOWER(TRIM(vendor)) != 'unmapped'
           )
     """)
     conn.commit()
     return cur.rowcount
 
 
-def fetch_unmapped_brand_batches(conn: sqlite3.Connection, max_brands: int = 25, reps_per_brand: int = 3):
+def fetch_unmapped_brand_batches(conn: sqlite3.Connection, max_brands: int = 20, reps_per_brand: int = 3):
     blocked_brands = set()
     if os.path.exists(IP_BLOCKLIST_PATH):
         try:
@@ -188,10 +180,10 @@ def fetch_unmapped_brand_batches(conn: sqlite3.Connection, max_brands: int = 25,
         SELECT asin, brand, title, upc, mpn,
                COALESCE(monthly_velocity, 0) AS vel,
                COALESCE(buy_box_price, 0) AS bb,
-               COALESCE(net_profit, 0) * COALESCE(monthly_velocity, 0) AS profit_pool,
-               COALESCE(gating_status, 'UNKNOWN') AS gating
+               COALESCE(monthly_profit_pool, COALESCE(net_profit, 0) * COALESCE(monthly_velocity, 0)) AS profit_pool,
+               COALESCE(status, 'UNKNOWN') AS gating
         FROM verified_deals
-        WHERE (distributor IS NULL OR TRIM(distributor) = '' OR LOWER(TRIM(distributor)) = 'unmapped')
+        WHERE (vendor IS NULL OR TRIM(vendor) = '' OR LOWER(TRIM(vendor)) = 'unmapped')
           AND asin NOT IN (SELECT DISTINCT asin FROM ai_distributor_discoveries)
         ORDER BY profit_pool DESC
         LIMIT 2500
@@ -288,4 +280,105 @@ Return ONLY valid JSON matching this exact structure (no markdown fences):
 
 
 def sync_discoveries_to_sheet(conn: sqlite3.Connection):
-    if not SHEET_
+    if not SHEET_WEBHOOK_URL:
+        print("[WARN] No Google Sheets webhook URL found in env; skipping sheet sync.", flush=True)
+        return
+
+    rows = conn.execute("""
+        SELECT asin, brand, title, match_type, monthly_velocity, buy_box_price,
+               est_monthly_profit_pool, gating_status, hit_rank, suggested_distributor,
+               distributor_domain, product_url, ai_estimated_unit_cost, ai_price_status, b2b_account_signals
+        FROM ai_distributor_discoveries
+        ORDER BY est_monthly_profit_pool DESC, asin, hit_rank ASC
+        LIMIT 750
+    """).fetchall()
+
+    grouped = {}
+    for r in rows:
+        (asin, brand, title, mtype, vel, bb, pool, gating, rank, dist, dom, url, price, pstatus, b2b) = r
+        entry = grouped.setdefault(asin, {
+            "asin": asin, "brand": brand, "title": title, "match_type": mtype,
+            "monthly_velocity": vel, "buy_box_price": bb, "est_monthly_profit_pool": pool,
+            "gating_status": gating, "options": {}, "price_status": pstatus
+        })
+        entry["options"][str(rank)] = {
+            "name": dist, "domain": dom, "url": url, "price": price, "b2b_signals": b2b
+        }
+
+    payload = {
+        "action": "SYNC_AI_DISCOVERY",
+        "leads": list(grouped.values())[:250]
+    }
+    try:
+        resp = requests.post(SHEET_WEBHOOK_URL, json=payload, timeout=30)
+        print(f"[INFO] Synced {len(payload['leads'])} leads to AI Distributor Discovery (HTTP {resp.status_code}).", flush=True)
+    except Exception as e:
+        print(f"[WARN] Webhook sync failed: {e}", flush=True)
+
+
+def run_scout_cycle(max_brands: int = 20, sleep_sec: float = 2.0):
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY environment variable is missing.")
+
+    client = genai.Client(api_key=api_key)
+    conn = sqlite3.connect(DB_PATH)
+    init_db(conn)
+
+    superseded = enforce_catalog_price_precedence(conn)
+    if superseded:
+        print(f"[INFO] Invalidated {superseded} provisional ScoutBot prices now superseded by real catalog mappings.", flush=True)
+
+    excluded_tokens, excluded_domains = load_existing_distributor_exclusions(conn)
+    batches = fetch_unmapped_brand_batches(conn, max_brands=max_brands, reps_per_brand=3)
+    print(f"[INFO] Loaded {len(batches)} unmapped brand batches (excluding {len(excluded_domains)} onboarded/retail domains).", flush=True)
+
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    for brand, rep_skus, sibling_skus in batches:
+        brand_distributor_votes = {}
+        for sku in rep_skus:
+            try:
+                hits = query_gemini_for_sku(client, sku, excluded_tokens, excluded_domains)
+                print(f"[HIT] {brand} | {sku['asin']} -> {[h['name'] for h in hits]}", flush=True)
+                for idx, h in enumerate(hits, start=1):
+                    conn.execute("""
+                        INSERT OR REPLACE INTO ai_distributor_discoveries
+                        (asin, brand, title, upc, mpn, hit_rank, suggested_distributor, distributor_domain,
+                         product_url, ai_estimated_unit_cost, ai_price_status, match_type, b2b_account_signals,
+                         confidence, monthly_velocity, buy_box_price, est_monthly_profit_pool, gating_status, discovered_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PROVISIONAL_PUBLIC_WEB', 'EXACT_SKU_VERIFIED', ?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        sku["asin"], sku["brand"], sku["title"], sku["upc"], sku["mpn"], idx,
+                        h["name"], h["domain"], h["product_url"], h["public_unit_price"],
+                        h["b2b_signals"], h["confidence"], sku["vel"], sku["bb"], sku["pool"], sku["gating"], now_iso
+                    ))
+                    brand_distributor_votes.setdefault(h["domain"], h)
+                conn.commit()
+                time.sleep(sleep_sec)
+            except Exception as e:
+                print(f"[WARN] Scout failed for {sku['asin']} ({brand}): {e}", flush=True)
+
+        top_brand_dists = list(brand_distributor_votes.values())[:3]
+        if top_brand_dists and sibling_skus:
+            for sib in sibling_skus:
+                for idx, h in enumerate(top_brand_dists, start=1):
+                    conn.execute("""
+                        INSERT OR IGNORE INTO ai_distributor_discoveries
+                        (asin, brand, title, upc, mpn, hit_rank, suggested_distributor, distributor_domain,
+                         product_url, ai_estimated_unit_cost, ai_price_status, match_type, b2b_account_signals,
+                         confidence, monthly_velocity, buy_box_price, est_monthly_profit_pool, gating_status, discovered_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'PROVISIONAL_PUBLIC_WEB', 'BRAND_LEVEL_INFERRED', ?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        sib["asin"], sib["brand"], sib["title"], sib["upc"], sib["mpn"], idx,
+                        h["name"], h["domain"], f"https://{h['domain']}", h["b2b_signals"],
+                        round(h["confidence"] * 0.85, 2), sib["vel"], sib["bb"], sib["pool"], sib["gating"], now_iso
+                    ))
+            conn.commit()
+
+    sync_discoveries_to_sheet(conn)
+    conn.close()
+    print("[DONE] AI Distributor Scout cycle completed.", flush=True)
+
+
+if __name__ == "__main__":
+    run_scout_cycle()
