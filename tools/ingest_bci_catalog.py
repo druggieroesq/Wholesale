@@ -1,26 +1,28 @@
 #!/usr/bin/env python3
 """
-tools/ingest_bci_catalog.py (v3.1 — bcidist.com Direct URLs + DB Queue + Full 2026 Blocklist + Weight Guard)
------------------------------------------------------------------------------------------------------------
+tools/ingest_bci_catalog.py (v3.2 — Direct Parquet Index + DB Queue + Synchronous Matcher & Sheets Sync)
+----------------------------------------------------------------------------------------------------------
 Dedicated BCI Full Inventory Parser & Normalizer ('Inven5Full' schema):
 - Reads BCI Full Inventory with Pricing *.xlsx (sheet 'Inven5Full')
 - Maps exact BCI columns:
-  - UPC12 / UPC10 -> normalized 12-digit UPC & 14-digit GTIN14 keys
-  - MFGNUMBER / ITEM -> normalized manufacturer part number + BCI item number
-  - PRICE / DEALERPRICE -> exact unit wholesale cost (uses lowest active tier price)
+  - UPC12 / UPC10 -> normalized 12-digit UPC & 14-digit GTIN14 keys (`upc`, `gtin14`, `upc_gtin14`)
+  - MFGNUMBER / ITEM -> normalized manufacturer part number (`mpn`, `mpn_clean`, `clean_mpn`) + BCI item number
+  - PRICE / DEALERPRICE -> exact unit wholesale cost (uses lowest active positive tier price)
   - STD / CASEQTY / QTYONHAND / WEIGHT / ACTIVERECORDCODE
 - Filters out:
   - Inactive records (ACTIVERECORDCODE != 'A')
   - Store displays / empty racks (STD == 'DS' or 'DISPLAY' in description)
   - Zero-stock items (QTYONHAND < min_qty_on_hand)
   - Heavy/oversize items (> 10.0 lbs standard-size ceiling)
-  - NFD-normalized 2026.12.13 IP-blacklisted brands (permanent_blocks + structured entries)
+  - NFD-normalized IP-blacklisted brands (permanent_blocks + structured entries)
 - Generates direct `https://www.bcidist.com/search?q=...` lookup URLs (`direct_url`), writes
-  `bci_normalized_index.csv` and `bci_normalized.csv`, registers SKUs directly in SQLite
-  `catalog_ingest_queue`, runs `catalog_normalizer.py`, and triggers `auto_cross_catalog_matcher_daemon.py --run-once`.
+  `BCI_Catalog.csv`, `bci_normalized_index.csv`, `bci_normalized.csv`, and `bci_normalized.parquet`
+  to `indexed/`, registers SKUs in SQLite `catalog_ingest_queue`, and synchronously triggers
+  `auto_cross_catalog_matcher_daemon.py --run-once` + `push_full_backlog_to_sheet.py --batch-size 75`.
 """
 
 import argparse
+import fcntl
 import json
 import logging
 import os
@@ -60,8 +62,10 @@ else:
 
 DB_PATH = os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db"))
 CATALOG_DIR = DATA_DIR / "catalogs"
+INCOMING_DIR = CATALOG_DIR / "wholesale_catalogs" / "incoming"
 INDEXED_DIR = CATALOG_DIR / "wholesale_catalogs" / "indexed"
 PRIMARY_IP_FILE = DATA_DIR / "ip_blocklist.json"
+INGEST_LOCK = Path("/tmp/ingest_bci.lock")
 
 
 def norm_brand(text: Any) -> str:
@@ -200,6 +204,7 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
 def ingest_bci_workbook(feed_path: str = "", min_qty_on_hand: int = 1, max_weight_lbs: float = 10.0) -> Path:
     xlsx_path = find_bci_workbook(feed_path)
     blocked_brands = load_blocked_brands()
+    INCOMING_DIR.mkdir(parents=True, exist_ok=True)
     INDEXED_DIR.mkdir(parents=True, exist_ok=True)
 
     logger.info(f"Reading BCI workbook '{xlsx_path.name}' (sheet: Inven5Full)...")
@@ -249,44 +254,53 @@ def ingest_bci_workbook(feed_path: str = "", min_qty_on_hand: int = 1, max_weigh
             continue
 
         upc12 = clean_upc12(row.get("UPC12")) or clean_upc12(row.get("UPC10"))
-        mfg_num = str(row.get("MFGNUMBER", "")).strip()
-        bci_item = str(row.get("ITEM", "")).strip()
+        mfg_num = str(row.get("MFGNUMBER", "")).strip().upper()
+        bci_item = str(row.get("ITEM", "")).strip().upper()
         if not upc12 and not mfg_num:
             continue
 
-        tier_price = 0.0
+        valid_prices: List[float] = []
         for p_col in ("PRICE", "DEALERPRICE"):
             raw_p = str(row.get(p_col, "")).replace("$", "").replace(",", "").strip()
             try:
                 val_p = float(raw_p)
                 if val_p > 0.05:
-                    tier_price = val_p
-                    break
+                    valid_prices.append(val_p)
             except ValueError:
                 continue
 
-        if tier_price <= 0.05:
+        if not valid_prices:
             continue
+        tier_price = min(valid_prices)
 
         try:
             case_qty = int(float(str(row.get("CASEQTY", "1")).strip() or 1))
         except ValueError:
             case_qty = 1
 
+        mpn_val = mfg_num or bci_item
+        mpn_alnum = re.sub(r"[^A-Z0-9]", "", mpn_val)
+        gtin14 = upc12.zfill(14) if upc12 else ""
         lookup_q = urllib.parse.quote_plus((bci_item or mfg_num or upc12).strip())
         direct_url = f"https://www.bcidist.com/search?q={lookup_q}"
 
         normalized_rows.append({
             "vendor": "BCI",
             "bci_item": bci_item,
+            "sku": bci_item or mpn_val,
             "upc": upc12,
-            "gtin14": upc12.zfill(14) if upc12 else "",
-            "mpn": mfg_num,
+            "gtin14": gtin14,
+            "upc_gtin14": gtin14,
+            "mpn": mpn_val,
+            "mpn_clean": mpn_alnum,
+            "clean_mpn": mpn_alnum,
             "brand": norm_brand(brand),
             "title": desc50,
             "unit_cost": round(tier_price, 4),
             "wholesale_cost": round(tier_price, 4),
+            "pack_qty": 1,
             "case_qty": max(1, case_qty),
+            "in_stock": "YES",
             "qty_on_hand": qty_on_hand,
             "weight_lbs": round(weight_lbs, 2),
             "direct_url": direct_url,
@@ -294,36 +308,66 @@ def ingest_bci_workbook(feed_path: str = "", min_qty_on_hand: int = 1, max_weigh
 
     out_csv = INDEXED_DIR / "bci_normalized_index.csv"
     out_norm_csv = INDEXED_DIR / "bci_normalized.csv"
+    out_norm_pq = INDEXED_DIR / "bci_normalized.parquet"
+    out_catalog_csv = INDEXED_DIR / "BCI_Catalog.csv"
+    in_catalog_csv = INCOMING_DIR / "BCI_Catalog.csv"
+
     out_df = pd.DataFrame(normalized_rows)
+    if not out_df.empty:
+        out_df = out_df.drop_duplicates(subset=["upc", "mpn_clean"], keep="first")
+
     out_df.to_csv(out_csv, index=False)
     shutil.copy2(out_csv, out_norm_csv)
+    shutil.copy2(out_csv, out_catalog_csv)
+    shutil.copy2(out_csv, in_catalog_csv)
+    try:
+        out_df.to_parquet(out_norm_pq, index=False)
+    except Exception:
+        pass
 
     enq = enqueue_to_sqlite(normalized_rows)
     logger.info(
-        f"BCI Normalization Complete: {len(out_df):,} in-stock standard-size SKUs saved to {out_csv.name} "
+        f"BCI Normalization Complete: {len(out_df):,} in-stock standard-size SKUs saved to {out_csv.name} & {out_norm_pq.name} "
         f"(enqueued {enq:,} into SQLite queue | Skipped: {skipped_oos:,} OOS, {skipped_display:,} displays, "
         f"{skipped_heavy:,} >{max_weight_lbs}lb, {skipped_ip:,} IP-blocked)."
     )
 
-    norm_script = ROOT_DIR / "tools" / "catalog_normalizer.py"
-    if norm_script.exists() and len(out_df) > 0:
-        subprocess.run(
-            [sys.executable, str(norm_script), str(out_csv), str(INDEXED_DIR), "BCI"],
-            check=False,
-        )
-
-    matcher_script = ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"
-    if matcher_script.exists() and len(out_df) > 0:
-        logger.info("Triggering CrossCatalogMatcher against fresh BCI index...")
-        subprocess.Popen([sys.executable, "-u", str(matcher_script), "--run-once"])
+    if len(out_df) > 0:
+        for cmd in (
+            [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
+            [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
+        ):
+            if Path(cmd[1]).exists():
+                logger.info(f"Running {Path(cmd[1]).name} against fresh BCI index...")
+                subprocess.run(cmd, check=False)
 
     return out_csv
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="BCI Full Inventory ('Inven5Full') Normalizer v3.1")
+def main() -> None:
+    parser = argparse.ArgumentParser(description="BCI Full Inventory ('Inven5Full') Normalizer v3.2")
     parser.add_argument("--feed", type=str, default="", help="Optional path to BCI .xlsx file")
     parser.add_argument("--min-qty", type=int, default=1, help="Minimum QTYONHAND required")
     parser.add_argument("--max-weight", type=float, default=10.0, help="Maximum unit weight in lbs")
     args = parser.parse_args()
-    ingest_bci_workbook(feed_path=args.feed, min_qty_on_hand=args.min_qty, max_weight_lbs=args.max_weight)
+
+    lock_fp = open(INGEST_LOCK, "w")
+    try:
+        fcntl.flock(lock_fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        logger.info("Another BCICatalogIngest instance is already active; skipping.")
+        lock_fp.close()
+        return
+
+    try:
+        ingest_bci_workbook(feed_path=args.feed, min_qty_on_hand=args.min_qty, max_weight_lbs=args.max_weight)
+    finally:
+        try:
+            fcntl.flock(lock_fp, fcntl.LOCK_UN)
+            lock_fp.close()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    main()
