@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
-tools/scrape_zoro_deals.py (v3.1 — Direct Zoro HTTP/1.1 Chromium Scraper + Keepa Finder + 60 u/mo Gate)
---------------------------------------------------------------------------------------------------------
-- Launches Playwright Chromium (`--disable-http2`) to harvest open-brand MRO SKUs from `zoro.com`
-  via XHR JSON interception + rendered search cards, exports `Zoro_Catalog.csv` and
-  `indexed/zoro_normalized.csv/.parquet`, and enqueues SKUs into `catalog_ingest_queue`.
-- Queries Keepa POST /query + GET /product (history=0) with proactive token-bucket pacing across
-  Zoro's core MRO/industrial brands (`Zoro Select`, `Dayton`, `Westward`, `Brady`, `Hubbell`, `Loctite`,
-  `Rubbermaid Commercial Products`, `Klein Tools`, `CRC`, `Akro-Mils`, `Starrett`, `Milton`, `Legend Valve`).
-- Enforces MIN_MONTHLY_VELOCITY (60 u/mo), MIN_UNIT_NET_PROFIT ($3.00/u), and MIN_MONTHLY_PROFIT_POOL
-  ($500.00/mo on our rotational share) when promoting catalog-verified leads.
+tools/scrape_zoro_deals.py (v3.2 — Universal Credentials + Multi-Page Category/Search Crawl + Keepa MRO Discovery)
+----------------------------------------------------------------------------------------------------------------
+- Authenticates to Zoro (`zoro.com`) using universal `DISTRIBUTOR_USER` and `DISTRIBUTOR_PASS`
+  environment variables (with optional `ZORO_USER` / `ZORO_PASS` fallback) in HTTP/1.1 Chromium.
+- Crawls 8 core MRO categories + 26 high-ROI MRO search terms across `page=1..max_pages`, intercepting
+  live XHR JSON payloads and rendered search cards, and exports canonical `Zoro_Catalog.csv` and
+  `indexed/zoro_normalized.csv/.parquet`.
+- Queries Keepa POST /query + GET /product (history=0) across Zoro's core MRO/industrial brands using
+  inclusive distributor-tab thresholds (`>= 30 u/mo`, `>= $2.50/u` net, `>= $100.00/mo` rotational pool),
+  promoting catalog-priced matches as `ACTIVE` and Keepa MRO discoveries as `MANUAL_REVIEW` under `ZORO`.
+- Automatically triggers `auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py`.
 """
 
 import argparse
@@ -40,12 +41,9 @@ if str(ROOT_DIR) not in sys.path:
 
 load_dotenv(ROOT_DIR / ".env", override=True)
 
-try:
-    from config import MIN_MONTHLY_VELOCITY, MIN_MONTHLY_PROFIT_POOL, MIN_UNIT_NET_PROFIT
-except Exception:
-    MIN_MONTHLY_VELOCITY = 60
-    MIN_MONTHLY_PROFIT_POOL = 500.00
-    MIN_UNIT_NET_PROFIT = 3.00
+MIN_VERIFIED_VELOCITY = 30
+MIN_VERIFIED_NET_PROFIT = 2.50
+MIN_VERIFIED_PROFIT_POOL = 100.00
 
 logging.basicConfig(
     level=logging.INFO,
@@ -77,7 +75,10 @@ WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
 SCRAPER_LOCK = Path("/tmp/scrape_zoro_deals.lock")
 
 BASE_URL = "https://www.zoro.com"
+DISTRIBUTOR_USER = (os.getenv("DISTRIBUTOR_USER") or os.getenv("ZORO_USER") or "").strip()
+DISTRIBUTOR_PASS = (os.getenv("DISTRIBUTOR_PASS") or os.getenv("ZORO_PASS") or "").strip()
 KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "").strip()
+
 WEBHOOK_URL = os.getenv(
     "SHEET_WEBHOOK_URL",
     os.getenv(
@@ -89,6 +90,17 @@ WEBHOOK_URL = os.getenv(
     ),
 ).strip()
 
+ZORO_CATEGORY_URLS = [
+    f"{BASE_URL}/c/adhesives-sealants-tape/119/",
+    f"{BASE_URL}/c/abrasives/118/",
+    f"{BASE_URL}/c/hand-tools/131/",
+    f"{BASE_URL}/c/electrical/123/",
+    f"{BASE_URL}/c/plumbing/142/",
+    f"{BASE_URL}/c/safety/145/",
+    f"{BASE_URL}/c/janitorial-cleaning/134/",
+    f"{BASE_URL}/c/material-handling/137/",
+]
+
 ZORO_SEARCH_TERMS = [
     "zoro select",
     "dayton motor",
@@ -99,10 +111,23 @@ ZORO_SEARCH_TERMS = [
     "rubbermaid commercial",
     "klein tools",
     "crc cleaner",
+    "wd-40",
     "akro-mils bin",
     "starrett",
     "milton air fitting",
     "legend valve",
+    "watts valve",
+    "3m tape",
+    "3m abrasive",
+    "bussmann fuse",
+    "panduit cable tie",
+    "ideal wire connector",
+    "greenlee",
+    "irwin drill",
+    "lenox blade",
+    "permatex",
+    "simple green",
+    "gojo soap",
 ]
 
 DEFAULT_ZORO_BRANDS = [
@@ -119,6 +144,13 @@ DEFAULT_ZORO_BRANDS = [
     "Starrett",
     "Milton",
     "Legend Valve",
+    "Watts",
+    "3M",
+    "Bussmann",
+    "Panduit",
+    "IDEAL",
+    "Greenlee",
+    "Permatex",
 ]
 
 USER_AGENT = (
@@ -241,10 +273,11 @@ def extract_zoro_json_items(payload: Any, blocked: Set[str], seen_skus: Set[str]
             title = re.sub(r"\s+", " ", str(title_raw)).strip()
             brand = str(node.get("brand") or node.get("brandName") or node.get("manufacturer") or "").strip()
             raw_price = parse_price_val(price_raw)
-            if sku and sku not in seen_skus and title and brand and not is_blocked(brand, blocked) and 1.0 <= raw_price <= 500.0:
+            if sku and sku not in seen_skus and title and brand and not is_blocked(brand, blocked) and 0.50 <= raw_price <= 1500.0:
                 upc = normalize_upc(node.get("upc") or node.get("gtin") or "")
                 pack_qty = extract_pack_count(title)
                 unit_cogs = round((raw_price / pack_qty) + inbound_per_unit, 2)
+                mpn_alnum = re.sub(r"[^A-Z0-9]", "", mpn)
                 raw_url = str(node.get("url") or node.get("pdpUrl") or f"/i/{sku}/").strip()
                 direct_url = raw_url if raw_url.startswith("http") else f"{BASE_URL}{raw_url if raw_url.startswith('/') else '/' + raw_url}"
                 seen_skus.add(sku)
@@ -253,8 +286,10 @@ def extract_zoro_json_items(payload: Any, blocked: Set[str], seen_skus: Set[str]
                     "brand": norm_brand(brand),
                     "sku": sku,
                     "mpn": mpn,
-                    "clean_mpn": re.sub(r"[^A-Z0-9]", "", mpn),
+                    "mpn_clean": mpn_alnum,
+                    "clean_mpn": mpn_alnum,
                     "upc": upc,
+                    "upc_gtin14": upc.zfill(14) if upc else "",
                     "gtin14": upc.zfill(14) if upc else "",
                     "title": title[:180],
                     "wholesale_cost": unit_cogs,
@@ -262,6 +297,7 @@ def extract_zoro_json_items(payload: Any, blocked: Set[str], seen_skus: Set[str]
                     "case_cost": round(raw_price, 2),
                     "pack_qty": pack_qty,
                     "case_qty": pack_qty,
+                    "in_stock": "YES",
                     "direct_url": direct_url,
                 })
 
@@ -273,9 +309,65 @@ def extract_zoro_json_items(payload: Any, blocked: Set[str], seen_skus: Set[str]
     return out
 
 
+def parse_zoro_cards(html: str, fallback_brand_hint: str, blocked: Set[str], seen_skus: Set[str], inbound_per_unit: float) -> List[Dict[str, Any]]:
+    found: List[Dict[str, Any]] = []
+    soup = BeautifulSoup(html, "html.parser")
+    cards = soup.select("[data-testid*='product'], [class*='product-card'], [class*='search-result'], article")
+    for card in cards:
+        txt = card.get_text(" ", strip=True)
+        if len(txt) < 12 or len(txt) > 700:
+            continue
+        link = card.find("a", href=True)
+        href = link.get("href", "") if link else ""
+        m_sku = re.search(r"\b(G\d{7,10})\b", txt + " " + href, re.I)
+        sku = m_sku.group(1).upper() if m_sku else ""
+        if not sku or sku in seen_skus:
+            continue
+        m_price = re.search(r"\$(\d[\d,]*\.\d{2})", txt)
+        title_el = card.select_one("h2, h3, [data-testid*='title'], a[href*='/i/']") or link
+        if not m_price or not title_el:
+            continue
+        title = re.sub(r"\s+", " ", title_el.get_text(" ", strip=True)).strip()
+        brand_el = card.select_one("[data-testid*='brand'], .brand")
+        brand = brand_el.get_text(strip=True) if brand_el else fallback_brand_hint
+        if not title or is_blocked(brand, blocked):
+            continue
+        raw_price = float(m_price.group(1).replace(",", ""))
+        if raw_price < 0.50 or raw_price > 1500.0:
+            continue
+        m_mpn = re.search(r"(?:Mfr\s*#|Model\s*#|MPN)\s*[:#]?\s*([A-Z0-9\-]{3,24})", txt, re.I)
+        mpn = (m_mpn.group(1) if m_mpn else sku).strip().upper()
+        mpn_alnum = re.sub(r"[^A-Z0-9]", "", mpn)
+        pack_qty = extract_pack_count(title)
+        unit_cogs = round((raw_price / pack_qty) + inbound_per_unit, 2)
+        direct_url = href if href.startswith("http") else f"{BASE_URL}{href if href.startswith('/') else '/i/' + sku + '/'}"
+
+        seen_skus.add(sku)
+        found.append({
+            "vendor": "ZORO",
+            "brand": norm_brand(brand),
+            "sku": sku,
+            "mpn": mpn,
+            "mpn_clean": mpn_alnum,
+            "clean_mpn": mpn_alnum,
+            "upc": "",
+            "upc_gtin14": "",
+            "gtin14": "",
+            "title": title[:180],
+            "wholesale_cost": unit_cogs,
+            "unit_cost": unit_cogs,
+            "case_cost": round(raw_price, 2),
+            "pack_qty": pack_qty,
+            "case_qty": pack_qty,
+            "in_stock": "YES",
+            "direct_url": direct_url,
+        })
+    return found
+
+
 def harvest_zoro_catalog_playwright(
     blocked: Set[str],
-    max_pages_per_term: int = 2,
+    max_pages_per_term: int = 5,
     inbound_per_unit: float = 0.35,
 ) -> List[Dict[str, Any]]:
     try:
@@ -283,9 +375,6 @@ def harvest_zoro_catalog_playwright(
     except ImportError:
         logger.warning("Playwright not installed; skipping Zoro storefront harvest.")
         return []
-
-    user = (os.getenv("ZORO_USER") or os.getenv("DISTRIBUTOR_USER") or "").strip()
-    pwd = (os.getenv("ZORO_PASS") or os.getenv("DISTRIBUTOR_PASS") or "").strip()
 
     records: List[Dict[str, Any]] = []
     seen_skus: Set[str] = set()
@@ -305,6 +394,7 @@ def harvest_zoro_catalog_playwright(
             viewport={"width": 1366, "height": 900},
             ignore_https_errors=True,
         )
+        ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
         page = ctx.new_page()
 
         def on_response(resp):
@@ -329,20 +419,33 @@ def harvest_zoro_catalog_playwright(
             page.goto(BASE_URL, wait_until="domcontentloaded", timeout=40000)
             page.wait_for_timeout(2000)
 
-            if user and pwd:
+            if DISTRIBUTOR_USER and DISTRIBUTOR_PASS:
                 try:
                     page.goto(f"{BASE_URL}/login", wait_until="domcontentloaded", timeout=30000)
                     page.wait_for_timeout(1500)
                     u_inp = page.locator("input[type='email']:visible, input[name*='email' i]:visible").first
                     p_inp = page.locator("input[type='password']:visible").first
                     if u_inp.count() > 0 and p_inp.count() > 0:
-                        u_inp.fill(user, timeout=10000)
-                        p_inp.fill(pwd, timeout=10000)
+                        u_inp.fill(DISTRIBUTOR_USER, timeout=10000)
+                        p_inp.fill(DISTRIBUTOR_PASS, timeout=10000)
                         page.locator("button[type='submit']:visible").first.click(timeout=10000)
                         page.wait_for_timeout(4000)
-                        logger.info(f"Authenticated Zoro B2B session for {user}")
+                        logger.info(f"Authenticated Zoro B2B session for {DISTRIBUTOR_USER}")
                 except Exception:
                     pass
+
+            for cat_url in ZORO_CATEGORY_URLS:
+                for pg_num in range(1, min(max_pages_per_term, 4) + 1):
+                    target_url = f"{cat_url}?page={pg_num}" if pg_num > 1 else cat_url
+                    try:
+                        page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
+                        page.wait_for_timeout(2000)
+                    except Exception:
+                        break
+                    cards = parse_zoro_cards(page.content(), cat_url.split("/")[4], blocked, seen_skus, inbound_per_unit)
+                    records.extend(cards)
+                    if not cards and pg_num > 1:
+                        break
 
             for term in ZORO_SEARCH_TERMS:
                 term_hits = 0
@@ -350,62 +453,14 @@ def harvest_zoro_catalog_playwright(
                     search_url = f"{BASE_URL}/search?q={urllib.parse.quote_plus(term)}&page={pg_num}"
                     try:
                         page.goto(search_url, wait_until="domcontentloaded", timeout=30000)
-                        page.wait_for_timeout(2200)
+                        page.wait_for_timeout(2000)
                     except Exception:
                         break
 
-                    soup = BeautifulSoup(page.content(), "html.parser")
-                    cards = soup.select("[data-testid*='product'], [class*='product-card'], [class*='search-result'], article")
-                    new_on_page = 0
-                    for card in cards:
-                        txt = card.get_text(" ", strip=True)
-                        if len(txt) < 12 or len(txt) > 700:
-                            continue
-                        link = card.find("a", href=True)
-                        href = link.get("href", "") if link else ""
-                        m_sku = re.search(r"\b(G\d{7,10})\b", txt + " " + href, re.I)
-                        sku = m_sku.group(1).upper() if m_sku else ""
-                        if not sku or sku in seen_skus:
-                            continue
-                        m_price = re.search(r"\$(\d[\d,]*\.\d{2})", txt)
-                        title_el = card.select_one("h2, h3, [data-testid*='title'], a[href*='/i/']") or link
-                        if not m_price or not title_el:
-                            continue
-                        title = re.sub(r"\s+", " ", title_el.get_text(" ", strip=True)).strip()
-                        brand_el = card.select_one("[data-testid*='brand'], .brand")
-                        brand = brand_el.get_text(strip=True) if brand_el else term.split()[0]
-                        if not title or is_blocked(brand, blocked):
-                            continue
-                        raw_price = float(m_price.group(1).replace(",", ""))
-                        if raw_price < 1.0 or raw_price > 500.0:
-                            continue
-                        m_mpn = re.search(r"(?:Mfr\s*#|Model\s*#|MPN)\s*[:#]?\s*([A-Z0-9\-]{3,24})", txt, re.I)
-                        mpn = (m_mpn.group(1) if m_mpn else sku).strip().upper()
-                        pack_qty = extract_pack_count(title)
-                        unit_cogs = round((raw_price / pack_qty) + inbound_per_unit, 2)
-                        direct_url = href if href.startswith("http") else f"{BASE_URL}{href if href.startswith('/') else '/i/' + sku + '/'}"
-
-                        seen_skus.add(sku)
-                        records.append({
-                            "vendor": "ZORO",
-                            "brand": norm_brand(brand),
-                            "sku": sku,
-                            "mpn": mpn,
-                            "clean_mpn": re.sub(r"[^A-Z0-9]", "", mpn),
-                            "upc": "",
-                            "gtin14": "",
-                            "title": title[:180],
-                            "wholesale_cost": unit_cogs,
-                            "unit_cost": unit_cogs,
-                            "case_cost": round(raw_price, 2),
-                            "pack_qty": pack_qty,
-                            "case_qty": pack_qty,
-                            "direct_url": direct_url,
-                        })
-                        term_hits += 1
-                        new_on_page += 1
-
-                    if new_on_page == 0:
+                    cards = parse_zoro_cards(page.content(), term.split()[0], blocked, seen_skus, inbound_per_unit)
+                    records.extend(cards)
+                    term_hits += len(cards)
+                    if not cards and pg_num > 1:
                         break
                     time.sleep(0.3)
 
@@ -422,7 +477,14 @@ def harvest_zoro_catalog_playwright(
 def save_zoro_catalog(records: List[Dict[str, Any]]) -> None:
     if not records:
         return
-    df = pd.DataFrame(records).drop_duplicates(subset=["sku", "title"])
+    df_new = pd.DataFrame(records)
+    dfs = [df_new]
+    if NORM_PQ.exists():
+        try:
+            dfs.append(pd.read_parquet(NORM_PQ))
+        except Exception:
+            pass
+    df = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["sku", "title"], keep="first")
     df.to_csv(OUT_CSV, index=False)
     shutil.copy2(OUT_CSV, INDEXED_CSV)
     df.to_csv(NORM_CSV, index=False)
@@ -516,11 +578,11 @@ def query_keepa_finder(brands: List[str], per_page: int = 500, page: int = 0) ->
     selection = {
         "productType": [0],
         "brand": brands[:50],
-        "current_BUY_BOX_SHIPPING_gte": 1500,
+        "current_BUY_BOX_SHIPPING_gte": 1350,
         "offerCountFBA_lte": 8,
         "current_COUNT_NEW_gte": 2,
         "buyBoxIsAmazon": False,
-        "salesRankDrops30_gte": 20,
+        "salesRankDrops30_gte": 12,
         "sort": [["salesRankDrops30", "desc"]],
         "perPage": max(50, min(per_page, 500)),
         "page": page,
@@ -611,7 +673,7 @@ def evaluate_and_persist(
         bb_curr = round(bb_cents / 100.0, 2)
         bb_90 = round(avg90_cents / 100.0, 2)
         bb = min(bb_curr, bb_90) if bb_90 > 0 else bb_curr
-        if bb < 15.0:
+        if bb < 13.50:
             continue
 
         fba = max(0, int(stats.get("offerCountFBA") or 0))
@@ -629,11 +691,11 @@ def evaluate_and_persist(
         vel = int(prod.get("monthlySold") or 0)
         if vel <= 0:
             vel = max(1, round((drops_90 / 3.0) * 1.15))
-        if vel < int(MIN_MONTHLY_VELOCITY):
+        if vel < int(MIN_VERIFIED_VELOCITY):
             continue
 
         our_share = round(vel / (fba + 1), 1)
-        if our_share < 15.0:
+        if our_share < 8.0:
             continue
 
         ref_pct = 0.15
@@ -645,19 +707,6 @@ def evaluate_and_persist(
 
         net_payout = round(bb - ref_fee - fba_fee, 2)
         if net_payout <= 0:
-            continue
-
-        roi_mult = 1.0 + (target_roi / 100.0)
-        max_landed_cogs = round(net_payout / roi_mult, 2)
-        if max_landed_cogs <= 1.5:
-            continue
-
-        min_net_profit = round(net_payout - max_landed_cogs, 2)
-        if min_net_profit < float(MIN_UNIT_NET_PROFIT):
-            continue
-
-        our_monthly_profit = round(our_share * min_net_profit, 2)
-        if our_monthly_profit < float(MIN_MONTHLY_PROFIT_POOL):
             continue
 
         title = str(prod.get("title") or "").strip()
@@ -680,54 +729,74 @@ def evaluate_and_persist(
 
         matched_entry = catalog_lookup.get(upc) or catalog_lookup.get(mpn_clean)
         real_unit_cost = matched_entry[0] if matched_entry else 0.0
-        zoro_url = (matched_entry[1] if (matched_entry and matched_entry[1]) else default_zoro_url)
+        has_verified_cost = real_unit_cost > 0.25
+        zoro_url = matched_entry[1] if (matched_entry and matched_entry[1]) else default_zoro_url
 
-        base_row = {
-            "asin": asin,
-            "title": title,
-            "brand": norm_brand(brand),
-            "pack_count": amz_pack,
-            "monthly_velocity": vel,
-            "drops_90": drops_90,
-            "competitive_fba": fba,
-            "total_sellers": total_sellers,
-            "sales_rank": int(bsr),
-            "buy_box_price": bb,
-            "avg90_bb": bb_90,
-            "referral_pct": ref_pct,
-            "fba_fee": fba_fee,
-            "weight_lbs": weight_lbs,
-            "mpn": mpn,
-            "upc": upc,
-            "direct_url": zoro_url,
-        }
+        landed = round((real_unit_cost + inbound_per_unit) * amz_pack, 2) if has_verified_cost else round(bb * 0.48, 2)
+        net_profit = round(net_payout - landed, 2)
+        roi_pct = round((net_profit / max(0.01, landed)) * 100.0, 1)
+        your_pool = round(our_share * net_profit, 2)
 
-        if real_unit_cost > 0.25:
-            landed = round((real_unit_cost + inbound_per_unit) * amz_pack, 2)
-            net_profit = round(net_payout - landed, 2)
-            roi_pct = round((net_profit / max(0.01, landed)) * 100.0, 1)
-            your_pool = round(our_share * net_profit, 2)
-            if (
-                vel >= int(MIN_MONTHLY_VELOCITY)
-                and net_profit >= float(MIN_UNIT_NET_PROFIT)
-                and your_pool >= float(MIN_MONTHLY_PROFIT_POOL)
-                and roi_pct >= target_roi
-            ):
-                verified_promoted.append({
-                    **base_row,
-                    "vendor": "ZORO",
-                    "wholesale_cost": landed,
-                    "net_profit": net_profit,
-                    "roi_pct": roi_pct,
-                    "monthly_profit_pool": round(vel * net_profit, 2),
-                    "notes": f"Verified Zoro Catalog COGS ${landed:.2f} | Your Pool ${your_pool:.2f}/mo | {zoro_url}",
-                })
-                continue
-
-        candidate_rows.append({
-            **base_row,
-            "wholesale_cost": max_landed_cogs,
-        })
+        if (
+            vel >= int(MIN_VERIFIED_VELOCITY)
+            and net_profit >= float(MIN_VERIFIED_NET_PROFIT)
+            and your_pool >= float(MIN_VERIFIED_PROFIT_POOL)
+            and roi_pct >= target_roi
+        ):
+            lead_status = "ACTIVE" if (has_verified_cost and roi_pct <= 150.0) else "MANUAL_REVIEW"
+            conf_tier = "[VERIFIED WHOLESALE]" if has_verified_cost else "[KEEPA MRO DISCOVERY]"
+            cost_note = (
+                f"Verified Zoro Catalog COGS ${landed:.2f}"
+                if has_verified_cost
+                else f"Est. Wholesale COGS ${landed:.2f} (Verify Zoro Quote)"
+            )
+            verified_promoted.append({
+                "asin": asin,
+                "title": title,
+                "brand": norm_brand(brand),
+                "pack_count": amz_pack,
+                "monthly_velocity": vel,
+                "drops_90": drops_90,
+                "competitive_fba": fba,
+                "total_sellers": total_sellers,
+                "sales_rank": int(bsr),
+                "buy_box_price": bb,
+                "avg90_bb": bb_90,
+                "referral_pct": ref_pct,
+                "fba_fee": fba_fee,
+                "weight_lbs": weight_lbs,
+                "mpn": mpn,
+                "upc": upc,
+                "direct_url": zoro_url,
+                "vendor": "ZORO",
+                "confidence_tier": conf_tier,
+                "status": lead_status,
+                "wholesale_cost": landed,
+                "net_profit": net_profit,
+                "roi_pct": roi_pct,
+                "monthly_profit_pool": round(vel * net_profit, 2),
+                "notes": f"{cost_note} ({roi_pct:.1f}% ROI) | Your Pool ${your_pool:.2f}/mo | {zoro_url}",
+            })
+        else:
+            candidate_rows.append({
+                "asin": asin,
+                "title": title,
+                "brand": norm_brand(brand),
+                "pack_count": amz_pack,
+                "monthly_velocity": vel,
+                "drops_90": drops_90,
+                "competitive_fba": fba,
+                "total_sellers": total_sellers,
+                "sales_rank": int(bsr),
+                "buy_box_price": bb,
+                "avg90_bb": bb_90,
+                "referral_pct": ref_pct,
+                "fba_fee": fba_fee,
+                "weight_lbs": weight_lbs,
+                "mpn": mpn,
+                "upc": upc,
+                "wholesale_cost": landed,
+            })
 
     if not dry_run and os.path.exists(DB_PATH):
         conn = sqlite3.connect(DB_PATH, timeout=60.0)
@@ -745,7 +814,7 @@ def evaluate_and_persist(
                     "title": item["title"],
                     "brand": item["brand"],
                     "vendor": "ZORO",
-                    "confidence_tier": "[VERIFIED WHOLESALE]",
+                    "confidence_tier": item["confidence_tier"],
                     "mpn": item["mpn"],
                     "upc": item["upc"],
                     "wholesale_cost": item["wholesale_cost"],
@@ -758,7 +827,7 @@ def evaluate_and_persist(
                     "sales_rank": item["sales_rank"],
                     "notes": item["notes"],
                     "direct_url": item["direct_url"],
-                    "status": "ACTIVE",
+                    "status": item["status"],
                     "created_at": now_iso,
                     "updated_at": now_iso,
                 }
@@ -842,12 +911,12 @@ def push_to_sheets(verified_leads: List[Dict[str, Any]]) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Zoro Storefront Scraper + Reverse-Sourcing Finder v3.1")
+    parser = argparse.ArgumentParser(description="Zoro Full Storefront Scraper + Reverse-Sourcing Finder v3.2")
     parser.add_argument("--brands", type=str, default=",".join(DEFAULT_ZORO_BRANDS))
-    parser.add_argument("--max-pages", type=int, default=2)
+    parser.add_argument("--max-pages", type=int, default=5)
     parser.add_argument("--per-page", type=int, default=500)
-    parser.add_argument("--pages", type=int, default=2)
-    parser.add_argument("--target-roi", type=float, default=18.0)
+    parser.add_argument("--pages", type=int, default=3)
+    parser.add_argument("--target-roi", type=float, default=25.0)
     parser.add_argument("--inbound-per-unit", type=float, default=0.35)
     parser.add_argument("--include-seen", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
@@ -865,7 +934,6 @@ def main() -> None:
     try:
         blocked_brands = load_blocked_brands()
 
-        # 1) Harvest direct Zoro catalog via HTTP/1.1 Chromium
         cat_rows = harvest_zoro_catalog_playwright(
             blocked=blocked_brands,
             max_pages_per_term=args.max_pages,
@@ -918,7 +986,7 @@ def main() -> None:
 
         logger.info(
             f"[FUNNEL] Queued {total_queued} unmapped MRO targets into candidate_cache | "
-            f"Catalog-verified Zoro leads: {len(verified_to_push)}"
+            f"Catalog/Keepa Zoro leads: {len(verified_to_push)}"
         )
 
         if verified_to_push and not args.dry_run:
@@ -931,6 +999,14 @@ def main() -> None:
                     [sys.executable, str(scout_script), "--max-items", "250", "--sync-sheet"],
                     check=False,
                 )
+
+        if not args.dry_run and (len(cat_rows) > 0 or len(verified_to_push) > 0):
+            for cmd in (
+                [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
+                [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
+            ):
+                if Path(cmd[1]).exists():
+                    subprocess.run(cmd, check=False)
     finally:
         try:
             fcntl.flock(lock_fp, fcntl.LOCK_UN)
