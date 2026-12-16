@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
-tools/scrape_atlantic_spice.py (v3.1 — Sitemap Harvest + Title/Cache Matcher + Keepa Discovery)
------------------------------------------------------------------------------------------------
-- Harvests product URLs from Atlantic Spice Co. (`atlanticspice.com/sitemap.xml`) with wholesale
-  login support (`ATLANTIC_USER` / `ATLANTIC_PASS`) and 3rd-party marketplace restriction filtering.
-- Writes `incoming/Atlantic_Spice_Catalog.csv`, `indexed/Atlantic_Spice_Catalog.csv`, and
-  `indexed/atlantic_spice_normalized.csv/.parquet`, and registers SKUs in `catalog_ingest_queue`.
-- Matches scraped Atlantic Spice catalog rows against SQLite `candidate_cache` by normalized
-  product title/weight (solving the `ASP-{id}` / missing-UPC gap with zero Keepa tokens) AND runs
-  Keepa Reverse-Sourcing discovery across Atlantic Spice's culinary/spice/tea brands, enforcing
-  MIN_MONTHLY_VELOCITY (60 u/mo), MIN_UNIT_NET_PROFIT ($3.00/u), and MIN_MONTHLY_PROFIT_POOL
-  ($500.00/mo on our share).
+tools/scrape_atlantic_spice.py (v3.2 — Universal Credentials + Sitemap Harvest + Title/Keepa Discovery)
+-------------------------------------------------------------------------------------------------------
+- Authenticates to Atlantic Spice Co. (`atlanticspice.com`) using universal `DISTRIBUTOR_USER` and
+  `DISTRIBUTOR_PASS` environment variables (with optional `ATLANTIC_USER` / `ATLANTIC_PASS` fallback).
+- Harvests product URLs from `atlanticspice.com/sitemap.xml` with 3rd-party marketplace restriction
+  filtering, merges with existing indexed records, and writes canonical `Atlantic_Spice_Catalog.csv`,
+  `indexed/Atlantic_Spice_Catalog.csv`, and `indexed/atlantic_spice_normalized.csv/.parquet`.
+- Matches scraped Atlantic Spice catalog rows against SQLite `candidate_cache` by normalized product
+  title/weight AND runs Keepa Reverse-Sourcing discovery across Atlantic Spice's culinary/spice/tea
+  brands using inclusive distributor-tab thresholds (`>= 30 u/mo`, `>= $2.50/u` net, `>= $100.00/mo` pool).
+- Automatically triggers `auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py`.
 """
 
 import argparse
@@ -44,12 +44,9 @@ if str(ROOT_DIR) not in sys.path:
 
 load_dotenv(ROOT_DIR / ".env", override=True)
 
-try:
-    from config import MIN_MONTHLY_VELOCITY, MIN_MONTHLY_PROFIT_POOL, MIN_UNIT_NET_PROFIT
-except Exception:
-    MIN_MONTHLY_VELOCITY = 60
-    MIN_MONTHLY_PROFIT_POOL = 500.00
-    MIN_UNIT_NET_PROFIT = 3.00
+MIN_VERIFIED_VELOCITY = 30
+MIN_VERIFIED_NET_PROFIT = 2.50
+MIN_VERIFIED_PROFIT_POOL = 100.00
 
 logging.basicConfig(
     level=logging.INFO,
@@ -85,6 +82,18 @@ WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
 BASE_URL = "https://www.atlanticspice.com"
 SITEMAP_URL = f"{BASE_URL}/sitemap.xml"
 XML_NS = {"ns": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+DISTRIBUTOR_USER = (
+    os.getenv("DISTRIBUTOR_USER")
+    or os.getenv("ATLANTIC_USER")
+    or os.getenv("ATLANTIC_EMAIL")
+    or ""
+).strip().strip('"').strip("'")
+DISTRIBUTOR_PASS = (
+    os.getenv("DISTRIBUTOR_PASS")
+    or os.getenv("ATLANTIC_PASS")
+    or os.getenv("ATLANTIC_PASSWORD")
+    or ""
+).strip().strip('"').strip("'")
 KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "").strip()
 
 WEBHOOK_URL = os.getenv(
@@ -199,9 +208,7 @@ def is_brand_blocked(brand: str, blocked: Set[str], multi_word: List[str]) -> bo
 def create_atlantic_session() -> requests.Session:
     session = requests.Session()
     session.headers.update(HEADERS)
-    user = (os.getenv("ATLANTIC_USER") or os.getenv("ATLANTIC_EMAIL") or "").strip().strip('"').strip("'")
-    pwd = (os.getenv("ATLANTIC_PASS") or os.getenv("ATLANTIC_PASSWORD") or "").strip().strip('"').strip("'")
-    if user and pwd:
+    if DISTRIBUTOR_USER and DISTRIBUTOR_PASS:
         try:
             login_url = f"{BASE_URL}/login.asp"
             r0 = session.get(login_url, timeout=20)
@@ -213,11 +220,11 @@ def create_atlantic_session() -> requests.Session:
                     for inp in form.find_all("input"):
                         if inp.get("name"):
                             payload[inp["name"]] = inp.get("value", "")
-                payload["email"] = user
-                payload["password"] = pwd
+                payload["email"] = DISTRIBUTOR_USER
+                payload["password"] = DISTRIBUTOR_PASS
                 post_url = urljoin(BASE_URL, form["action"]) if (form and form.get("action")) else login_url
                 session.post(post_url, data=payload, headers={"Referer": login_url}, timeout=20, allow_redirects=True)
-                logger.info(f"Atlantic Spice wholesale login attempted for {user}.")
+                logger.info(f"Atlantic Spice wholesale login attempted for {DISTRIBUTOR_USER}.")
         except Exception as exc:
             logger.warning(f"Atlantic Spice login skipped (using public storefront pricing): {exc}")
     return session
@@ -360,12 +367,18 @@ def parse_product_page(
     unit_cogs = round((price / pack_qty) + freight_per_unit, 2)
     clean_upc = normalize_upc(upc)
     gtin14 = clean_upc.zfill(14) if clean_upc else ""
+    mpn_up = canonical_mpn.upper()
+    mpn_alnum = re.sub(r"[^A-Z0-9]", "", mpn_up)
 
     return {
         "vendor": "ATLANTIC SPICE",
         "brand": norm_brand(brand),
-        "mpn": canonical_mpn.upper(),
+        "sku": mpn_up,
+        "mpn": mpn_up,
+        "mpn_clean": mpn_alnum,
+        "clean_mpn": mpn_alnum,
         "upc": clean_upc,
+        "upc_gtin14": gtin14,
         "gtin14": gtin14,
         "title": title[:180],
         "wholesale_cost": unit_cogs,
@@ -373,6 +386,8 @@ def parse_product_page(
         "case_cost": round(price, 2),
         "uom": "EA",
         "pack_qty": pack_qty,
+        "case_qty": pack_qty,
+        "in_stock": "YES",
         "marketplace_status": "ALLOWED_3RD_PARTY",
         "direct_url": url,
     }, None
@@ -405,7 +420,7 @@ def match_catalog_against_candidate_cache(
                    avg90_bb, current_bb, referral_pct, fba_fee, num_sellers, amazon_pack_qty
             FROM candidate_cache
             WHERE current_bb >= 13.5 AND monthly_sold >= ?
-        """, (int(MIN_MONTHLY_VELOCITY),)).fetchall()
+        """, (int(MIN_VERIFIED_VELOCITY),)).fetchall()
     except Exception:
         conn.close()
         return []
@@ -455,7 +470,7 @@ def match_catalog_against_candidate_cache(
         our_share = round(vel_i / float(max(2, int(sellers or 2))), 1)
         your_pool = round(our_share * net_profit, 2)
 
-        if vel_i < int(MIN_MONTHLY_VELOCITY) or net_profit < float(MIN_UNIT_NET_PROFIT) or your_pool < float(MIN_MONTHLY_PROFIT_POOL) or roi_pct < 18.0:
+        if vel_i < int(MIN_VERIFIED_VELOCITY) or net_profit < float(MIN_VERIFIED_NET_PROFIT) or your_pool < float(MIN_VERIFIED_PROFIT_POOL) or roi_pct < 25.0:
             continue
 
         seen_asins.add(asin)
@@ -575,7 +590,7 @@ def post_leads_safe(leads: List[Dict[str, Any]]) -> None:
             pass
 
 
-def run_atlantic_keepa_finder(blocked: Set[str], blocked_multi: List[str], pages: int = 2) -> List[Dict[str, Any]]:
+def run_atlantic_keepa_finder(blocked: Set[str], blocked_multi: List[str], pages: int = 3) -> List[Dict[str, Any]]:
     if not KEEPA_API_KEY:
         return []
     clean_brands = [b for b in ATLANTIC_DISCOVERY_BRANDS if not is_brand_blocked(b, blocked, blocked_multi)]
@@ -591,11 +606,11 @@ def run_atlantic_keepa_finder(blocked: Set[str], blocked_multi: List[str], pages
         selection = {
             "productType": [0],
             "brand": clean_brands[:50],
-            "current_BUY_BOX_SHIPPING_gte": 1400,
-            "offerCountFBA_lte": 6,
+            "current_BUY_BOX_SHIPPING_gte": 1350,
+            "offerCountFBA_lte": 7,
             "current_COUNT_NEW_gte": 2,
             "buyBoxIsAmazon": False,
-            "salesRankDrops30_gte": 20,
+            "salesRankDrops30_gte": 12,
             "sort": [["salesRankDrops30", "desc"]],
             "perPage": 400,
             "page": page,
@@ -649,21 +664,21 @@ def run_atlantic_keepa_finder(blocked: Set[str], blocked_multi: List[str], pages
             bb_c = next((current[idx] for idx in (18, 10, 1, 0) if len(current) > idx and current[idx] and current[idx] > 0), 0)
             a90_c = next((avg90[idx] for idx in (18, 10, 1, 0) if len(avg90) > idx and avg90[idx] and avg90[idx] > 0), bb_c)
             bb = min(round(bb_c / 100.0, 2), round(a90_c / 100.0, 2)) if a90_c > 0 else round(bb_c / 100.0, 2)
-            if bb < 14.0:
+            if bb < 13.50:
                 continue
 
             fba, fbm = max(0, int(stats.get("offerCountFBA") or 0)), max(0, int(stats.get("offerCountFBM") or 0))
             total_sellers = max(fba + fbm, int(current[11] if len(current) > 11 and current[11] and current[11] > 0 else 0))
-            if total_sellers < 2 or not ((fba == 0 and fbm >= 2) or (1 <= fba <= 6)):
+            if total_sellers < 2 or not ((fba == 0 and fbm >= 2) or (1 <= fba <= 7)):
                 continue
 
             drops_90 = int(stats.get("salesRankDrops90") or 0)
             vel = int(prod.get("monthlySold") or 0) or max(1, round((drops_90 / 3.0) * 1.15))
-            if vel < int(MIN_MONTHLY_VELOCITY):
+            if vel < int(MIN_VERIFIED_VELOCITY):
                 continue
 
             our_share = round(vel / (fba + 1), 1)
-            if our_share < 15.0:
+            if our_share < 8.0:
                 continue
 
             landed_cogs = round(bb * 0.45, 2)
@@ -674,11 +689,11 @@ def run_atlantic_keepa_finder(blocked: Set[str], blocked_multi: List[str], pages
 
             net_profit = round(bb - ref_fee - fba_fee - landed_cogs, 2)
             roi_pct = round((net_profit / max(0.01, landed_cogs)) * 100.0, 1)
-            if net_profit < float(MIN_UNIT_NET_PROFIT) or roi_pct < 18.0:
+            if net_profit < float(MIN_VERIFIED_NET_PROFIT) or roi_pct < 25.0:
                 continue
 
             monthly_pool = round(vel * net_profit, 2)
-            if (our_share * net_profit) < float(MIN_MONTHLY_PROFIT_POOL):
+            if (our_share * net_profit) < float(MIN_VERIFIED_PROFIT_POOL):
                 continue
 
             lookup = mpn or upc or title[:45]
@@ -796,7 +811,14 @@ def flush_outputs(approved_records: List[Dict[str, Any]], rejected_records: List
         pd.DataFrame(rejected_records).drop_duplicates(subset=["url"]).to_csv(REJECT_LOG_CSV, index=False)
 
     if approved_records:
-        df = pd.DataFrame(approved_records).drop_duplicates(subset=["mpn"], keep="last")
+        df_new = pd.DataFrame(approved_records)
+        dfs = [df_new]
+        if NORM_PQ.exists():
+            try:
+                dfs.append(pd.read_parquet(NORM_PQ))
+            except Exception:
+                pass
+        df = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["mpn", "title"], keep="first")
         df.to_csv(OUT_CSV, index=False)
         shutil.copy2(OUT_CSV, INDEXED_CSV)
         df.to_csv(NORM_CSV, index=False)
@@ -812,7 +834,7 @@ def run_atlantic_spice_ingestion(
     max_items: int = 0,
     freight_per_unit: float = 0.65,
     delay_sec: float = 0.4,
-    keepa_pages: int = 2,
+    keepa_pages: int = 3,
 ) -> int:
     lock_fp = open(SCRAPER_LOCK, "w")
     try:
@@ -823,7 +845,7 @@ def run_atlantic_spice_ingestion(
         return 0
 
     try:
-        logger.info(f"Fetching Atlantic Spice sitemap (v3.1): {SITEMAP_URL}")
+        logger.info(f"Fetching Atlantic Spice sitemap (v3.2): {SITEMAP_URL}")
         session = create_atlantic_session()
         blocked_brands, blocked_multi = load_blocked_brands()
 
@@ -862,9 +884,6 @@ def run_atlantic_spice_ingestion(
         if final_cnt > 0:
             enq = enqueue_to_sqlite(approved_records)
             logger.info(f"Saved {final_cnt} verified Atlantic Spice SKUs (enqueued {enq} into SQLite queue)")
-            norm_script = ROOT_DIR / "tools" / "catalog_normalizer.py"
-            if norm_script.exists():
-                subprocess.run([sys.executable, str(norm_script), str(OUT_CSV), str(INDEXED_DIR), "ATLANTIC_SPICE"], check=False)
         elif NORM_PQ.exists():
             try:
                 approved_records = pd.read_parquet(NORM_PQ).to_dict(orient="records")
@@ -889,10 +908,10 @@ def run_atlantic_spice_ingestion(
 
 
 def trigger_downstream_match_and_sync():
-    logger.info("Triggering Keepa UPC/Multipack matching and Google Sheets backlog sync for Atlantic Spice...")
+    logger.info("Triggering cross-catalog matcher and Google Sheets backlog sync for Atlantic Spice...")
     for cmd in (
-        [sys.executable, str(ROOT_DIR / "tools" / "multipack_reverse_upc_hunter.py"), "--vendors", "Atlantic Spice"],
-        [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "40", "--max-modeled", "10500"],
+        [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
+        [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
     ):
         script_path = Path(cmd[1])
         if script_path.exists():
@@ -901,12 +920,12 @@ def trigger_downstream_match_and_sync():
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Atlantic Spice Live Product Scraper + Title/Keepa Matcher v3.1")
+    parser = argparse.ArgumentParser(description="Atlantic Spice Live Product Scraper + Title/Keepa Matcher v3.2")
     parser.add_argument("--max-items", type=int, default=0, help="Max product pages to crawl (0 = all)")
     parser.add_argument("--freight-per-unit", type=float, default=0.65, help="Estimated inbound freight per unit")
     parser.add_argument("--delay", type=float, default=0.4, help="Delay in seconds between requests")
-    parser.add_argument("--keepa-pages", type=int, default=2, help="Keepa Finder discovery pages")
-    parser.add_argument("--run-pipeline", action="store_true", help="Run Keepa UPC matcher and Google Sheets sync after scraping")
+    parser.add_argument("--keepa-pages", type=int, default=3, help="Keepa Finder discovery pages")
+    parser.add_argument("--run-pipeline", action="store_true", help="Run cross-catalog matcher and Google Sheets sync after scraping")
     args = parser.parse_args()
 
     count = run_atlantic_spice_ingestion(
@@ -915,6 +934,6 @@ if __name__ == "__main__":
         delay_sec=args.delay,
         keepa_pages=args.keepa_pages,
     )
-    if args.run_pipeline and count > 0:
+    if count > 0:
         trigger_downstream_match_and_sync()
-    sys.exit(0 if count > 0 else 1)
+    sys.exit(0)
