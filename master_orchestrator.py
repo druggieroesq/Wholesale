@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-Master Orchestrator & Centralized Telegram Gateway (v7.9.10 Single-Instance Backlog Guard + 75-Row Safe Batching)
-----------------------------------------------------------------------------------------------------------------
+Master Orchestrator & Centralized Telegram Gateway (v7.9.11 Ordered Matcher->Hydrate->ResetSync)
+-----------------------------------------------------------------------------------------------
 Supervises dedicated background workers, persistent volume state, and continuous sheet growth:
-1. ReverseAmazonHunter         (tools/reverse_amazon_finder.py — paused automatically when Priority Gate is active)
+1. ReverseAmazonHunter         (tools/reverse_amazon_finder.py — paused automatically when Priority Gate / Hydrator is active)
 2. CrossCatalogMatcher         (tools/auto_cross_catalog_matcher_daemon.py --interval 1800)
 3. WebDistributorScout         (tools/web_distributor_scout.py)
 4. AutonomousRecruiter         (tools/autonomous_recruiter.py)
@@ -194,12 +194,13 @@ def is_keepa_priority_gate_active() -> tuple[bool, str]:
 
 
 def is_another_keepa_worker_running(exclude_script: str = "") -> tuple[bool, str]:
-    """Checks /proc for any active Keepa-consuming scraper or runner process."""
+    """Checks /proc for any active Keepa-consuming scraper or hydrator process."""
     keepa_markers = (
         "scrape_",
         "zoro_target_scout.py",
         "ingest_eedistribution_catalog.py",
         "beauty_multipack_scout.py",
+        "auto_cross_catalog_matcher_daemon.py",
         "run_chained_distributors.sh",
     )
     my_pid = str(os.getpid())
@@ -326,7 +327,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(b'{"status":"healthy","service":"wholesale_mro_engine","engine":"v7_9_10_unified"}')
+            self.wfile.write(b'{"status":"healthy","service":"wholesale_mro_engine","engine":"v7_9_11_unified"}')
         elif parsed.path == "/sheet-callback":
             qs = parse_qs(parsed.query)
             action = (qs.get("action") or [""])[0]
@@ -867,8 +868,27 @@ def sync_distributor_database():
                 logger.warning(f"Distributor sync notice ({name}): {exc}")
 
 
-def trigger_incremental_sheet_append():
-    """Launches a single-instance incremental APPEND_LEADS pass in safe 75-row batches."""
+def run_startup_match_and_hydration():
+    """Runs CrossCatalogMatcher + Keepa hydration synchronously on startup before syncing the Google Sheet."""
+    matcher_script = ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"
+    if not matcher_script.exists():
+        return
+    logger.info("Running startup Cross-Catalog Match + Keepa Hydration pass across all 18 indexed catalogs...")
+    try:
+        with open(CROSS_CATALOG_LOG_FILE, "a") as log_fp:
+            subprocess.run(
+                [sys.executable, "-u", str(matcher_script), "--run-once"],
+                stdout=log_fp,
+                stderr=log_fp,
+                check=False,
+                timeout=900,
+            )
+    except Exception as exc:
+        logger.warning(f"Startup cross-catalog match & hydration notice: {exc}")
+
+
+def trigger_incremental_sheet_append(reset_sync: bool = False):
+    """Launches a single-instance sheet sync pass in safe 75-row batches."""
     if is_script_running("push_full_backlog_to_sheet.py"):
         logger.debug("Skipping duplicate push_full_backlog_to_sheet.py spawn (already running).")
         return
@@ -876,38 +896,37 @@ def trigger_incremental_sheet_append():
     backlog_script = ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"
     if backlog_script.exists():
         try:
+            cmd = [sys.executable, "-u", str(backlog_script), "--batch-size", "75", "--max-modeled", "10500"]
+            if reset_sync:
+                cmd.append("--reset-sync")
             log_fp = open(SHEET_SYNC_LOG_FILE, "a")
-            subprocess.Popen(
-                [sys.executable, "-u", str(backlog_script), "--batch-size", "75", "--max-modeled", "10500"],
-                stdout=log_fp,
-                stderr=log_fp,
-            )
+            subprocess.Popen(cmd, stdout=log_fp, stderr=log_fp)
         except Exception as exc:
             logger.warning(f"Incremental sheet append notice: {exc}")
 
 
 def run_startup_backlog_backfill():
-    """Streams all qualifying real-Keepa leads on startup without ever wiping existing rows."""
+    """Streams all qualifying distributor & Keepa leads on startup with --reset-sync so every tab populates cleanly."""
     if not get_verified_webhook_url():
         return
-    logger.info("Launching Real-Keepa Backlog Streamer on startup (APPEND_LEADS, --batch-size 75 --max-modeled 10500)...")
-    trigger_incremental_sheet_append()
+    logger.info("Launching Full Distributor Backlog Streamer on startup (--reset-sync --batch-size 75 --max-modeled 10500)...")
+    trigger_incremental_sheet_append(reset_sync=True)
 
 
 def run_periodic_backlog_sheet_sync_worker():
-    """Periodically appends newly discovered real-Keepa leads every 30m."""
+    """Periodically syncs newly hydrated distributor leads every 30m."""
     backlog_script = ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"
     if not backlog_script.exists():
         return
 
-    logger.info(f"Periodic Real-Keepa Sheet Growth Sync ACTIVE (Interval: {BACKLOG_SYNC_INTERVAL_SECONDS}s).")
+    logger.info(f"Periodic Distributor Sheet Growth Sync ACTIVE (Interval: {BACKLOG_SYNC_INTERVAL_SECONDS}s).")
     while True:
         time.sleep(BACKLOG_SYNC_INTERVAL_SECONDS)
         if is_script_running("push_full_backlog_to_sheet.py"):
             logger.info("Skipping scheduled backlog sync: push_full_backlog_to_sheet.py is already running.")
             continue
         try:
-            logger.info("Running scheduled real-Keepa APPEND_LEADS sweep to Google Sheets (75-row batches)...")
+            logger.info("Running scheduled distributor backlog sync to Google Sheets (75-row batches)...")
             with open(SHEET_SYNC_LOG_FILE, "a") as log_fp:
                 subprocess.run(
                     [sys.executable, "-u", str(backlog_script), "--batch-size", "75", "--max-modeled", "10500"],
@@ -921,11 +940,18 @@ def run_periodic_backlog_sheet_sync_worker():
 
 
 def trigger_candidate_rescore():
-    logger.info("Triggering cross-catalog matcher, candidate re-score, and incremental sheet append...")
+    logger.info("Triggering cross-catalog matcher, Keepa hydration, and full sheet sync...")
     matcher_script = ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"
     if matcher_script.exists() and not is_script_running("auto_cross_catalog_matcher_daemon.py"):
         try:
-            subprocess.Popen([sys.executable, "-u", str(matcher_script), "--run-once"])
+            with open(CROSS_CATALOG_LOG_FILE, "a") as log_fp:
+                subprocess.run(
+                    [sys.executable, "-u", str(matcher_script), "--run-once"],
+                    stdout=log_fp,
+                    stderr=log_fp,
+                    check=False,
+                    timeout=900,
+                )
         except Exception as exc:
             logger.warning(f"Cross-catalog matcher trigger notice: {exc}")
 
@@ -941,7 +967,7 @@ def trigger_candidate_rescore():
         except Exception as e:
             logger.warning(f"Failed to trigger background re-score: {e}")
 
-    trigger_incremental_sheet_append()
+    trigger_incremental_sheet_append(reset_sync=True)
 
 
 def run_periodic_ee_distribution_worker():
@@ -1064,7 +1090,7 @@ def run_periodic_zoro_scout_worker():
                 )
                 if res.returncode == 0:
                     logger.info("Zoro.com MRO portal scan pass completed successfully.")
-                    trigger_incremental_sheet_append()
+                    trigger_incremental_sheet_append(reset_sync=True)
                 else:
                     logger.warning(f"Zoro scout exited with code {res.returncode}:\n{res.stderr or res.stdout}")
             finally:
@@ -1194,7 +1220,7 @@ def run_periodic_beauty_multipack_worker():
                 )
                 if res.returncode == 0:
                     logger.info("Beauty Multipack sweep completed successfully.")
-                    trigger_incremental_sheet_append()
+                    trigger_incremental_sheet_append(reset_sync=True)
                 else:
                     logger.warning(f"Beauty Multipack scout exited with code {res.returncode}:\n{res.stderr or res.stdout}")
             finally:
@@ -1382,7 +1408,7 @@ def spawn_worker(cmd_args: list, log_file: Path) -> subprocess.Popen:
 
 
 def main():
-    logger.info(f"Initializing Master Pipeline Orchestrator v7.9.10 (DATA_DIR={DATA_DIR} | Webhook={get_verified_webhook_url()})...")
+    logger.info(f"Initializing Master Pipeline Orchestrator v7.9.11 (DATA_DIR={DATA_DIR} | Webhook={get_verified_webhook_url()})...")
 
     load_ip_blocklist_cached()
 
@@ -1393,6 +1419,7 @@ def main():
     telegram_thread.start()
 
     sync_distributor_database()
+    run_startup_match_and_hydration()
     run_startup_backlog_backfill()
 
     watcher_thread = threading.Thread(target=run_catalog_watcher, daemon=True)
