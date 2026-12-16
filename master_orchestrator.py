@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Master Orchestrator & Centralized Telegram Gateway (v7.9.12 Unblocked Scrapers + Immediate Sheet Sync)
-------------------------------------------------------------------------------------------------------
+Master Orchestrator & Centralized Telegram Gateway (v7.9.13 Unblocked Scrapers + 30k Non-Contending Sheet Sync)
+------------------------------------------------------------------------------------------------------------
 Supervises dedicated background workers, persistent volume state, and continuous sheet growth:
 1. ReverseAmazonHunter         (tools/reverse_amazon_finder.py — paused when Priority Gate or Scraper is active)
 2. CrossCatalogMatcher         (tools/auto_cross_catalog_matcher_daemon.py --interval 1800)
@@ -14,11 +14,11 @@ Supervises dedicated background workers, persistent volume state, and continuous
   - HealthServer (+ /sheet-callback SQLite persistence)
   - MasterTelegramListener
   - TwoTierCatalogWatcher (recursive .rglob -> WHOLESALE_INDEXED + Motion/BCI specialized ingesters)
-  - PeriodicSpecialtyScrapersWorker (auto-discovers ALL tools/scrape_*.py, triggers immediate sheet sync per vendor)
+  - PeriodicSpecialtyScrapersWorker (auto-discovers ALL tools/scrape_*.py, triggers incremental sheet sync per vendor)
   - PeriodicEEDistributionWorker (guarded by Priority Gate + Exclusive Keepa Lock)
   - PeriodicZoroScoutWorker (guarded by Priority Gate + Exclusive Keepa Lock)
   - PeriodicBeautyMultipackWorker (guarded by Priority Gate + Exclusive Keepa Lock)
-  - PeriodicBacklogSheetSyncWorker (single-instance /proc guarded, 50-row safe batching)
+  - PeriodicBacklogSheetSyncWorker (single-instance /proc + threading.Lock guarded, 75-row safe batching, 30k modeled cap)
   - PeriodicReorderWorker
 """
 
@@ -114,6 +114,8 @@ ZORO_INTERVAL_SECONDS = int(os.getenv("ZORO_INTERVAL_SECONDS", 43200))
 SPECIALTY_INTERVAL_SECONDS = int(os.getenv("SPECIALTY_INTERVAL_SECONDS", 21600))
 BEAUTY_MULTIPACK_INTERVAL_SECONDS = int(os.getenv("BEAUTY_MULTIPACK_INTERVAL_SECONDS", 43200))
 BACKLOG_SYNC_INTERVAL_SECONDS = int(os.getenv("BACKLOG_SYNC_INTERVAL_SECONDS", 1800))
+MAX_MODELED_SHEET_LEADS = int(os.getenv("MAX_MODELED_SHEET_LEADS", 30000))
+SHEET_BATCH_SIZE = int(os.getenv("SHEET_BATCH_SIZE", 75))
 
 EXTRA_DIRECT_BRAND_BLOCKS = {
     "JAKE SALES", "TOTOLY JAKE", "ICARCOVER", "SUMMIT HYDRAULICS",
@@ -127,6 +129,7 @@ for p in [REPORTS_DIR, DATA_DIR, CATALOG_DIR, PO_DIR, WHOLESALE_INCOMING, WHOLES
 decisions_lock = threading.Lock()
 ip_cache_lock = threading.Lock()
 catalog_watch_lock = threading.Lock()
+sheet_sync_spawn_lock = threading.Lock()
 _IP_CACHE_DATA = None
 _IP_CACHE_MTIME = 0
 _KNOWN_CATALOG_MTIMES = {}
@@ -308,7 +311,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(b'{"status":"healthy","service":"wholesale_mro_engine","engine":"v7_9_12_unified"}')
+            self.wfile.write(b'{"status":"healthy","service":"wholesale_mro_engine","engine":"v7_9_13_unified"}')
         elif parsed.path == "/sheet-callback":
             qs = parse_qs(parsed.query)
             action = (qs.get("action") or [""])[0]
@@ -490,7 +493,7 @@ def find_lead_metadata(asin: str) -> dict:
     db_file = DATA_DIR / "hunter_engine.db"
     if db_file.exists():
         try:
-            conn = sqlite3.connect(db_file)
+            conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True)
             conn.row_factory = sqlite3.Row
             cur = conn.cursor()
             cur.execute("""
@@ -626,6 +629,7 @@ def append_to_buy_list_sheet(asin: str, status: str = "PENDING_VERIFICATION"):
         try:
             payload = {
                 "action": "ADD_BUY_LEAD",
+                "skip_sync": True,
                 "asin": asin,
                 "title": title,
                 "brand": brand,
@@ -854,7 +858,7 @@ def run_startup_match_and_hydration():
     matcher_script = ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"
     if not matcher_script.exists():
         return
-    logger.info("Running startup Cross-Catalog Match + Keepa Hydration pass across all 18 indexed catalogs...")
+    logger.info("Running startup Cross-Catalog Match + Keepa Hydration pass across all indexed catalogs...")
     try:
         with open(CROSS_CATALOG_LOG_FILE, "a") as log_fp:
             subprocess.run(
@@ -869,28 +873,40 @@ def run_startup_match_and_hydration():
 
 
 def trigger_incremental_sheet_append(reset_sync: bool = False):
-    """Launches a single-instance sheet sync pass in safe 50-row batches."""
-    if is_script_running("push_full_backlog_to_sheet.py"):
-        logger.debug("Skipping duplicate push_full_backlog_to_sheet.py spawn (already running).")
-        return
+    """Launches a single-instance sheet sync pass in safe 75-row batches up to 30,000 modeled leads."""
+    with sheet_sync_spawn_lock:
+        if is_script_running("push_full_backlog_to_sheet.py"):
+            logger.debug("Skipping duplicate push_full_backlog_to_sheet.py spawn (already running).")
+            return
 
-    backlog_script = ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"
-    if backlog_script.exists():
-        try:
-            cmd = [sys.executable, "-u", str(backlog_script), "--batch-size", "50", "--max-modeled", "10500"]
-            if reset_sync:
-                cmd.append("--reset-sync")
-            log_fp = open(SHEET_SYNC_LOG_FILE, "a")
-            subprocess.Popen(cmd, stdout=log_fp, stderr=log_fp)
-        except Exception as exc:
-            logger.warning(f"Incremental sheet append notice: {exc}")
+        backlog_script = ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"
+        if backlog_script.exists():
+            try:
+                cmd = [
+                    sys.executable,
+                    "-u",
+                    str(backlog_script),
+                    "--batch-size",
+                    str(SHEET_BATCH_SIZE),
+                    "--max-modeled",
+                    str(MAX_MODELED_SHEET_LEADS),
+                ]
+                if reset_sync:
+                    cmd.append("--reset-sync")
+                log_fp = open(SHEET_SYNC_LOG_FILE, "a")
+                subprocess.Popen(cmd, stdout=log_fp, stderr=log_fp)
+            except Exception as exc:
+                logger.warning(f"Incremental sheet append notice: {exc}")
 
 
 def run_startup_backlog_backfill():
     """Streams all qualifying distributor & Keepa leads on startup with --reset-sync so every tab populates cleanly."""
     if not get_verified_webhook_url():
         return
-    logger.info("Launching Full Distributor Backlog Streamer on startup (--reset-sync --batch-size 50 --max-modeled 10500)...")
+    logger.info(
+        f"Launching Full Distributor Backlog Streamer on startup "
+        f"(--reset-sync --batch-size {SHEET_BATCH_SIZE} --max-modeled {MAX_MODELED_SHEET_LEADS})..."
+    )
     trigger_incremental_sheet_append(reset_sync=True)
 
 
@@ -907,10 +923,18 @@ def run_periodic_backlog_sheet_sync_worker():
             logger.info("Skipping scheduled backlog sync: push_full_backlog_to_sheet.py is already running.")
             continue
         try:
-            logger.info("Running scheduled distributor backlog sync to Google Sheets (50-row batches)...")
+            logger.info(f"Running scheduled distributor backlog sync to Google Sheets ({SHEET_BATCH_SIZE}-row batches)...")
             with open(SHEET_SYNC_LOG_FILE, "a") as log_fp:
                 subprocess.run(
-                    [sys.executable, "-u", str(backlog_script), "--batch-size", "50", "--max-modeled", "10500"],
+                    [
+                        sys.executable,
+                        "-u",
+                        str(backlog_script),
+                        "--batch-size",
+                        str(SHEET_BATCH_SIZE),
+                        "--max-modeled",
+                        str(MAX_MODELED_SHEET_LEADS),
+                    ],
                     stdout=log_fp,
                     stderr=log_fp,
                     check=False,
@@ -921,7 +945,7 @@ def run_periodic_backlog_sheet_sync_worker():
 
 
 def trigger_candidate_rescore():
-    logger.info("Triggering cross-catalog matcher, Keepa hydration, and full sheet sync...")
+    logger.info("Triggering cross-catalog matcher, Keepa hydration, and incremental sheet sync...")
     matcher_script = ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"
     if matcher_script.exists() and not is_script_running("auto_cross_catalog_matcher_daemon.py"):
         try:
@@ -948,7 +972,7 @@ def trigger_candidate_rescore():
         except Exception as e:
             logger.warning(f"Failed to trigger background re-score: {e}")
 
-    trigger_incremental_sheet_append(reset_sync=True)
+    trigger_incremental_sheet_append(reset_sync=False)
 
 
 def run_periodic_ee_distribution_worker():
@@ -1071,7 +1095,7 @@ def run_periodic_zoro_scout_worker():
                 )
                 if res.returncode == 0:
                     logger.info("Zoro.com MRO portal scan pass completed successfully.")
-                    trigger_incremental_sheet_append(reset_sync=True)
+                    trigger_incremental_sheet_append(reset_sync=False)
                 else:
                     logger.warning(f"Zoro scout exited with code {res.returncode}:\n{res.stderr or res.stdout}")
             finally:
@@ -1101,7 +1125,7 @@ def discover_specialty_scrapers():
 
 
 def run_periodic_specialty_scrapers_worker():
-    """Automatically runs all auto-discovered plug-and-play web distributor scrapers sequentially and syncs the sheet after each."""
+    """Automatically runs all auto-discovered plug-and-play web distributor scrapers sequentially and syncs new rows."""
     logger.info(f"Periodic Plug-and-Play Web Scrapers ACTIVE (Interval: {SPECIALTY_INTERVAL_SECONDS}s).")
     time.sleep(30)
 
@@ -1148,8 +1172,8 @@ def run_periodic_specialty_scrapers_worker():
                         timeout=3600,
                     )
                     if res.returncode == 0:
-                        logger.info(f"{name} live catalog scrape completed; triggering immediate sheet sync...")
-                        trigger_incremental_sheet_append(reset_sync=True)
+                        logger.info(f"{name} live catalog scrape completed; triggering incremental sheet sync...")
+                        trigger_incremental_sheet_append(reset_sync=False)
                     else:
                         logger.warning(f"{name} scraper exited with code {res.returncode}:\n{res.stderr or res.stdout}")
                 except Exception as exc:
@@ -1202,7 +1226,7 @@ def run_periodic_beauty_multipack_worker():
                 )
                 if res.returncode == 0:
                     logger.info("Beauty Multipack sweep completed successfully.")
-                    trigger_incremental_sheet_append(reset_sync=True)
+                    trigger_incremental_sheet_append(reset_sync=False)
                 else:
                     logger.warning(f"Beauty Multipack scout exited with code {res.returncode}:\n{res.stderr or res.stdout}")
             finally:
@@ -1390,7 +1414,7 @@ def spawn_worker(cmd_args: list, log_file: Path) -> subprocess.Popen:
 
 
 def main():
-    logger.info(f"Initializing Master Pipeline Orchestrator v7.9.12 (DATA_DIR={DATA_DIR} | Webhook={get_verified_webhook_url()})...")
+    logger.info(f"Initializing Master Pipeline Orchestrator v7.9.13 (DATA_DIR={DATA_DIR} | Webhook={get_verified_webhook_url()})...")
 
     load_ip_blocklist_cached()
 
