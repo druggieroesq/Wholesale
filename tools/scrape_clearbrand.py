@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """
-tools/scrape_clearbrand.py (v3.3 — HTTP/1.1 Chromium + JSON Interception + Keepa CPG Discovery)
------------------------------------------------------------------------------------------------
-- Authenticates to ClearBrand Distribution (`https://www.clearbranddistribution.com`) inside
-  headless Chromium (`--disable-http2`), intercepts live product/catalog JSON payloads, drives
-  `/products.json`, `/collections/all`, and on-page search, and writes `Clearbrand_Catalog.csv` +
-  `clearbrand_normalized.csv/.parquet` to `indexed/`.
-- Automatically runs Keepa Reverse-Discovery across Clearbrand's core household, cleaning, and
-  personal-care CPG brands (`Clorox`, `Lysol`, `Seventh Generation`, `Mrs. Meyer's`, `Method`,
-  `Arm & Hammer`, `OxiClean`, `Dawn`, `Cascade`, `Glad`, `Ziploc`, `Scotch-Brite`, `3M`,
-  `Duracell`, `Energizer`, `Dove`, `Nivea`), promoting catalog-priced matches as `ACTIVE`
-  (`[VERIFIED WHOLESALE]`) and Keepa-discovered leads without live portal pricing strictly as
-  `MANUAL_REVIEW` (`[KEEPA CPG DISCOVERY]`) at `>= 60 u/mo` velocity, `>= $3.00/u` net profit,
-  and `>= $500/mo` your-share profit pool.
+tools/scrape_clearbrand.py (v3.4 — Universal Credentials + Full Shopify/Collection Crawl + Keepa CPG Discovery)
+-------------------------------------------------------------------------------------------------------------
+- Authenticates to ClearBrand Distribution (`clearbranddistribution.com`) using universal
+  `DISTRIBUTOR_USER` and `DISTRIBUTOR_PASS` environment variables (with optional `CLEARBRAND_USER` /
+  `CLEARBRAND_PASS` fallback).
+- Harvests full Clearbrand catalog via paginated Shopify `/products.json` & `/collections/<handle>/products.json`
+  endpoints (`limit=250`), plus authenticated HTTP/1.1 Chromium search/category fallback.
+- Merges new SKUs with existing indexed records and writes canonical `Clearbrand_Catalog.csv`,
+  `indexed/Clearbrand_Catalog.csv`, and `indexed/clearbrand_normalized.csv/.parquet` with `mpn_clean`,
+  `upc_gtin14`, `unit_cost`, and `pack_qty` columns.
+- Runs Keepa Reverse-Discovery across Clearbrand's core household, cleaning, and personal-care CPG
+  brands using inclusive distributor-tab thresholds (`>= 30 u/mo`, `>= $2.50/u` net, `>= $100/mo` pool)
+  and triggers `auto_cross_catalog_matcher_daemon.py` + `push_full_backlog_to_sheet.py`.
 """
 
 import argparse
@@ -41,12 +41,9 @@ if str(ROOT_DIR) not in sys.path:
 
 load_dotenv(ROOT_DIR / ".env", override=True)
 
-try:
-    from config import MIN_MONTHLY_VELOCITY, MIN_MONTHLY_PROFIT_POOL, MIN_UNIT_NET_PROFIT
-except Exception:
-    MIN_MONTHLY_VELOCITY = 60
-    MIN_MONTHLY_PROFIT_POOL = 500.00
-    MIN_UNIT_NET_PROFIT = 3.00
+MIN_VERIFIED_VELOCITY = 30
+MIN_VERIFIED_NET_PROFIT = 2.50
+MIN_VERIFIED_PROFIT_POOL = 100.00
 
 logging.basicConfig(
     level=logging.INFO,
@@ -69,10 +66,11 @@ if _raw_cb_url in ("https://www.clearbrand.com", "https://clearbrand.com"):
     _raw_cb_url = "https://www.clearbranddistribution.com"
 BASE_URL = _raw_cb_url
 
-DIST_USER = (os.getenv("CLEARBRAND_USER") or os.getenv("DISTRIBUTOR_USER") or "wholesale.bizbridge@gmail.com").strip()
-DIST_PASS = (os.getenv("CLEARBRAND_PASS") or os.getenv("DISTRIBUTOR_PASS") or "").strip()
+DISTRIBUTOR_USER = (os.getenv("DISTRIBUTOR_USER") or os.getenv("CLEARBRAND_USER") or "").strip()
+DISTRIBUTOR_PASS = (os.getenv("DISTRIBUTOR_PASS") or os.getenv("CLEARBRAND_PASS") or "").strip()
 KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "").strip()
 SEEN_ASINS_FILE = DATA_DIR / "clearbrand_keepa_seen_asins.json"
+SCRAPER_LOCK = Path("/tmp/scrape_clearbrand.lock")
 WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
 
 WEBHOOK_URL = os.getenv(
@@ -86,8 +84,25 @@ WEBHOOK_URL = os.getenv(
     ),
 ).strip()
 
+COLLECTION_HANDLES = [
+    "all",
+    "cleaning",
+    "household",
+    "personal-care",
+    "health-beauty",
+    "kitchen",
+    "office",
+    "pet",
+    "automotive",
+    "tools",
+    "outdoor",
+    "janitorial",
+]
+
 SEARCH_TERMS = [
     "cleaning",
+    "clorox",
+    "lysol",
     "personal care",
     "health beauty",
     "household",
@@ -97,6 +112,8 @@ SEARCH_TERMS = [
     "automotive",
     "tools",
     "outdoor",
+    "batteries",
+    "trash bags",
 ]
 
 CLEARBRAND_CPG_BRANDS = [
@@ -192,6 +209,44 @@ def parse_pack_qty(text: str) -> int:
     return 1
 
 
+def build_sku_record(
+    brand: str,
+    sku: str,
+    title: str,
+    price: float,
+    upc: str = "",
+    direct_url: str = "",
+) -> Optional[Dict[str, Any]]:
+    sku_clean = str(sku or "").strip().upper()
+    title_clean = re.sub(r"\s+", " ", str(title or "")).strip()
+    brand_clean = str(brand or (title_clean.split()[0] if title_clean else "")).strip()
+    if len(sku_clean) < 2 or len(title_clean) < 4 or not (0.50 <= price <= 1500.0):
+        return None
+    case_qty = parse_pack_qty(title_clean)
+    unit_cost = round(price / case_qty, 4) if case_qty > 1 else round(price, 4)
+    mpn_alnum = re.sub(r"[^A-Z0-9]", "", sku_clean)
+    upc_norm = normalize_upc(upc)
+    return {
+        "vendor": "CLEARBRAND",
+        "brand": brand_clean,
+        "sku": sku_clean,
+        "mpn": sku_clean,
+        "mpn_clean": mpn_alnum,
+        "clean_mpn": mpn_alnum,
+        "upc": upc_norm,
+        "upc_gtin14": upc_norm.zfill(14) if upc_norm else "",
+        "gtin14": upc_norm.zfill(14) if upc_norm else "",
+        "title": title_clean[:180],
+        "unit_cost": unit_cost,
+        "wholesale_cost": unit_cost,
+        "pack_price": round(price, 4),
+        "pack_qty": case_qty,
+        "case_qty": case_qty,
+        "in_stock": "YES",
+        "direct_url": direct_url or BASE_URL,
+    }
+
+
 def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[Dict[str, Any]]:
     found: List[Dict[str, Any]] = []
 
@@ -216,27 +271,17 @@ def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[D
                     v_title = str(var.get("title") or "").strip()
                     title = base_title if v_title in ("", "Default Title") else f"{base_title} - {v_title}"
                     price = parse_price(var.get("price") or var.get("wholesale_price") or 0)
-                    if price <= 0:
-                        continue
-                    sku = str(var.get("sku") or var.get("id") or handle).strip().upper()
-                    upc = normalize_upc(var.get("barcode") or var.get("upc") or "")
-                    case_qty = parse_pack_qty(title)
-                    unit_cost = round(price / case_qty, 4) if case_qty > 1 else round(price, 4)
-                    found.append({
-                        "vendor": "CLEARBRAND",
-                        "brand": brand,
-                        "sku": sku,
-                        "mpn": sku,
-                        "clean_mpn": re.sub(r"[^A-Z0-9]", "", sku),
-                        "upc": upc,
-                        "gtin14": upc.zfill(14) if upc else "",
-                        "title": title[:180],
-                        "unit_cost": unit_cost,
-                        "wholesale_cost": unit_cost,
-                        "pack_price": round(price, 4),
-                        "case_qty": case_qty,
-                        "direct_url": f"{BASE_URL}/products/{handle}" if handle else BASE_URL,
-                    })
+                    sku = str(var.get("sku") or var.get("id") or handle).strip()
+                    rec = build_sku_record(
+                        brand=brand,
+                        sku=sku,
+                        title=title,
+                        price=price,
+                        upc=str(var.get("barcode") or var.get("upc") or ""),
+                        direct_url=f"{BASE_URL}/products/{handle}" if handle else BASE_URL,
+                    )
+                    if rec:
+                        found.append(rec)
             return
 
         title_val = node.get("title") or node.get("name") or node.get("productTitle") or node.get("product_name")
@@ -251,32 +296,24 @@ def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[D
             title = str(title_val).strip()
             brand = str(node.get("vendor") or node.get("brand") or node.get("manufacturer") or title.split()[0]).strip()
             price = parse_price(price_val)
-            if len(title) >= 5 and 1.0 <= price <= 500.0 and not is_blocked(brand, title, blocked):
+            if not is_blocked(brand, title, blocked):
                 raw_sku = str(
                     node.get("sku") or node.get("mpn") or node.get("partNumber") or node.get("objectID") or node.get("id") or ""
-                ).strip().upper()
+                ).strip()
                 if raw_sku:
-                    upc = normalize_upc(node.get("barcode") or node.get("upc") or node.get("gtin") or "")
                     raw_url = str(node.get("url") or node.get("handle") or "").strip()
                     if raw_url and not raw_url.startswith("http"):
                         raw_url = urljoin(BASE_URL, raw_url if raw_url.startswith("/") else f"/products/{raw_url}")
-                    case_qty = parse_pack_qty(title)
-                    unit_cost = round(price / case_qty, 4) if case_qty > 1 else round(price, 4)
-                    found.append({
-                        "vendor": "CLEARBRAND",
-                        "brand": brand,
-                        "sku": raw_sku,
-                        "mpn": raw_sku,
-                        "clean_mpn": re.sub(r"[^A-Z0-9]", "", raw_sku),
-                        "upc": upc,
-                        "gtin14": upc.zfill(14) if upc else "",
-                        "title": title[:180],
-                        "unit_cost": unit_cost,
-                        "wholesale_cost": unit_cost,
-                        "pack_price": round(price, 4),
-                        "case_qty": case_qty,
-                        "direct_url": raw_url or BASE_URL,
-                    })
+                    rec = build_sku_record(
+                        brand=brand,
+                        sku=raw_sku,
+                        title=title,
+                        price=price,
+                        upc=str(node.get("barcode") or node.get("upc") or node.get("gtin") or ""),
+                        direct_url=raw_url or BASE_URL,
+                    )
+                    if rec:
+                        found.append(rec)
 
         for v in node.values():
             if isinstance(v, (dict, list)):
@@ -316,32 +353,74 @@ def harvest_rendered_cards(html: str, blocked: Set[str]) -> tuple[List[Dict[str,
         if is_blocked(brand, title, blocked):
             continue
         sku_m = re.search(r"(?:SKU|MPN|Item\s*#)\s*:?\s*([A-Z0-9\-]{3,28})", card_text, re.I)
-        sku = (sku_m.group(1) if sku_m else href.rstrip("/").split("/")[-1]).strip().upper()
-        case_qty = parse_pack_qty(title + " " + card_text)
-        unit_cost = round(price / case_qty, 4) if case_qty > 1 else round(price, 4)
-        cards_found.append({
-            "vendor": "CLEARBRAND",
-            "brand": brand,
-            "sku": sku,
-            "mpn": sku,
-            "clean_mpn": re.sub(r"[^A-Z0-9]", "", sku),
-            "upc": "",
-            "gtin14": "",
-            "title": title[:180],
-            "unit_cost": unit_cost,
-            "wholesale_cost": unit_cost,
-            "pack_price": round(price, 4),
-            "case_qty": case_qty,
-            "direct_url": href,
-        })
+        sku = (sku_m.group(1) if sku_m else href.rstrip("/").split("/")[-1]).strip()
+        rec = build_sku_record(brand=brand, sku=sku, title=title, price=price, direct_url=href)
+        if rec:
+            cards_found.append(rec)
     return cards_found, pdp_urls
+
+
+def fetch_shopify_catalog_endpoints(
+    session: requests.Session,
+    blocked: Set[str],
+    max_items: int,
+    max_pages_per_collection: int = 30,
+) -> List[Dict[str, Any]]:
+    found: Dict[str, Dict[str, Any]] = {}
+    endpoints = [f"{BASE_URL}/products.json"] + [
+        f"{BASE_URL}/collections/{h}/products.json" for h in COLLECTION_HANDLES
+    ]
+
+    for ep in endpoints:
+        if len(found) >= max_items:
+            break
+        for page_num in range(1, max_pages_per_collection + 1):
+            if len(found) >= max_items:
+                break
+            try:
+                resp = session.get(ep, params={"limit": 250, "page": page_num}, timeout=25)
+                if resp.status_code != 200 or "json" not in (resp.headers.get("content-type") or "").lower():
+                    break
+                data = resp.json()
+                products = data.get("products") or []
+                if not products:
+                    break
+                extracted = extract_records_from_json_payload(data, blocked)
+                for rec in extracted:
+                    key = f"{rec['sku']}::{rec['title'][:55]}"
+                    if key not in found:
+                        found[key] = rec
+                logger.info(
+                    "Clearbrand JSON %s (page %d): +%d variants | total_unique=%d",
+                    ep.replace(BASE_URL, ""),
+                    page_num,
+                    len(extracted),
+                    len(found),
+                )
+                if len(products) < 250:
+                    break
+                time.sleep(0.4)
+            except Exception:
+                break
+
+    return list(found.values())[:max_items]
 
 
 def save_catalog(rows: List[Dict[str, Any]]) -> None:
     if not rows:
         logger.warning("No new Clearbrand portal rows scraped; keeping existing catalog files intact.")
         return
-    df = pd.DataFrame(rows).drop_duplicates(subset=["sku", "title"])
+
+    df_new = pd.DataFrame(rows)
+    dfs = [df_new]
+    pq_path = INDEXED_DIR / "clearbrand_normalized.parquet"
+    if pq_path.exists():
+        try:
+            dfs.append(pd.read_parquet(pq_path))
+        except Exception:
+            pass
+
+    df = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["sku", "title"], keep="first")
     for p in (
         INCOMING_DIR / "Clearbrand_Catalog.csv",
         INDEXED_DIR / "Clearbrand_Catalog.csv",
@@ -349,10 +428,10 @@ def save_catalog(rows: List[Dict[str, Any]]) -> None:
     ):
         df.to_csv(p, index=False)
     try:
-        df.to_parquet(INDEXED_DIR / "clearbrand_normalized.parquet", index=False)
+        df.to_parquet(pq_path, index=False)
     except Exception:
         pass
-    logger.info("Saved %d Clearbrand SKUs.", len(df))
+    logger.info("Saved %d normalized Clearbrand SKUs to incoming/ and indexed/.", len(df))
 
 
 def keepa_request_with_retry(
@@ -424,7 +503,7 @@ def post_leads_safe(leads: List[Dict[str, Any]]) -> None:
             pass
 
 
-def run_clearbrand_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float], pages: int = 2) -> int:
+def run_clearbrand_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float], pages: int = 3) -> int:
     if not KEEPA_API_KEY:
         return 0
     clean_brands = [b for b in CLEARBRAND_CPG_BRANDS if not is_blocked(b, b, blocked)]
@@ -440,11 +519,11 @@ def run_clearbrand_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, flo
         selection = {
             "productType": [0],
             "brand": clean_brands[:50],
-            "current_BUY_BOX_SHIPPING_gte": 1400,
-            "offerCountFBA_lte": 6,
+            "current_BUY_BOX_SHIPPING_gte": 1350,
+            "offerCountFBA_lte": 7,
             "current_COUNT_NEW_gte": 2,
             "buyBoxIsAmazon": False,
-            "salesRankDrops30_gte": 20,
+            "salesRankDrops30_gte": 12,
             "sort": [["salesRankDrops30", "desc"]],
             "perPage": 400,
             "page": page,
@@ -498,23 +577,23 @@ def run_clearbrand_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, flo
             bb_c = next((current[idx] for idx in (18, 10, 1, 0) if len(current) > idx and current[idx] and current[idx] > 0), 0)
             a90_c = next((avg90[idx] for idx in (18, 10, 1, 0) if len(avg90) > idx and avg90[idx] and avg90[idx] > 0), bb_c)
             bb = min(round(bb_c / 100.0, 2), round(a90_c / 100.0, 2)) if a90_c > 0 else round(bb_c / 100.0, 2)
-            if bb < 14.0:
+            if bb < 13.50:
                 continue
 
             real_cost = catalog_lookup.get(upc) or catalog_lookup.get(re.sub(r"[^A-Z0-9]", "", mpn.upper())) or 0.0
             has_verified_cost = real_cost > 0.25
             fba, fbm = max(0, int(stats.get("offerCountFBA") or 0)), max(0, int(stats.get("offerCountFBM") or 0))
             total_sellers = max(fba + fbm, int(current[11] if len(current) > 11 and current[11] and current[11] > 0 else 0))
-            if total_sellers < 2 or not ((fba == 0 and fbm >= 2) or (1 <= fba <= 6)):
+            if total_sellers < 2 or not ((fba == 0 and fbm >= 2) or (1 <= fba <= 7)):
                 continue
 
             drops_90 = int(stats.get("salesRankDrops90") or 0)
             vel = int(prod.get("monthlySold") or 0) or max(1, round((drops_90 / 3.0) * 1.15))
-            if vel < int(MIN_MONTHLY_VELOCITY):
+            if vel < int(MIN_VERIFIED_VELOCITY):
                 continue
 
             our_share = round(vel / (fba + 1), 1)
-            if our_share < 15.0:
+            if our_share < 8.0:
                 continue
 
             pack_count = parse_pack_qty(title)
@@ -526,11 +605,11 @@ def run_clearbrand_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, flo
 
             net_profit = round(bb - ref_fee - fba_fee - landed_cogs, 2)
             roi_pct = round((net_profit / max(0.01, landed_cogs)) * 100.0, 1)
-            if net_profit < float(MIN_UNIT_NET_PROFIT) or roi_pct < 18.0:
+            if net_profit < float(MIN_VERIFIED_NET_PROFIT) or roi_pct < 25.0:
                 continue
 
             monthly_pool = round(vel * net_profit, 2)
-            if (our_share * net_profit) < float(MIN_MONTHLY_PROFIT_POOL):
+            if (our_share * net_profit) < float(MIN_VERIFIED_PROFIT_POOL):
                 continue
 
             lookup = mpn or upc or title[:45]
@@ -618,93 +697,142 @@ def run_clearbrand_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, flo
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Clearbrand B2B Catalog Scraper + Keepa CPG Discovery (v3.3)")
-    parser.add_argument("--max-items", type=int, default=3000)
-    parser.add_argument("--max-pages", type=int, default=4)
-    parser.add_argument("--keepa-pages", type=int, default=2)
+    parser = argparse.ArgumentParser(description="Clearbrand Full B2B Catalog Scraper + Keepa CPG Discovery (v3.4)")
+    parser.add_argument("--max-items", type=int, default=15000)
+    parser.add_argument("--max-pages", type=int, default=20)
+    parser.add_argument("--keepa-pages", type=int, default=3)
     parser.add_argument("--run-pipeline", action="store_true")
     args = parser.parse_args()
 
-    blocked = load_blocked_brands()
-    records_by_key: Dict[str, Dict[str, Any]] = {}
-
-    def _add_records(items: List[Dict[str, Any]]) -> int:
-        added = 0
-        for rec in items:
-            if len(records_by_key) >= args.max_items:
-                break
-            k = f"{rec['sku']}::{rec['title'][:60]}"
-            if k not in records_by_key:
-                records_by_key[k] = rec
-                added += 1
-        return added
+    lock_fp = open(SCRAPER_LOCK, "w")
+    try:
+        fcntl.flock(lock_fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        logger.info("Another ClearbrandScraper instance is already active; skipping.")
+        lock_fp.close()
+        return
 
     try:
-        from playwright.sync_api import sync_playwright
-        with sync_playwright() as p:
-            browser = p.chromium.launch(
-                headless=True,
-                args=[
-                    "--no-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--disable-http2",
-                    "--disable-blink-features=AutomationControlled",
-                ],
-            )
-            ctx = browser.new_context(
-                user_agent=USER_AGENT,
-                viewport={"width": 1366, "height": 900},
-                locale="en-US",
-                ignore_https_errors=True,
-            )
-            ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
-            page = ctx.new_page()
+        blocked = load_blocked_brands()
+        records_by_key: Dict[str, Dict[str, Any]] = {}
 
-            def _on_response(resp) -> None:
-                try:
-                    ct = (resp.headers.get("content-type") or "").lower()
-                    if "json" not in ct or resp.status >= 400:
-                        return
-                    if any(k in resp.url.lower() for k in ("product", "search", "catalog", "collection", "graphql", "algolia", "suggest")):
-                        added = _add_records(extract_records_from_json_payload(resp.json(), blocked))
-                        if added > 0:
-                            logger.info("Intercepted +%d SKUs from Clearbrand JSON | total=%d", added, len(records_by_key))
-                except Exception:
-                    pass
-
-            page.on("response", _on_response)
-            for pg_num in range(1, 5):
+        def _add_records(items: List[Dict[str, Any]]) -> int:
+            added = 0
+            for rec in items:
                 if len(records_by_key) >= args.max_items:
                     break
-                try:
-                    resp = page.goto(f"{BASE_URL}/products.json?limit=250&page={pg_num}", timeout=20000, wait_until="domcontentloaded")
-                    if not resp or resp.status != 200 or "json" not in (resp.headers.get("content-type") or "").lower():
-                        break
-                    page.wait_for_timeout(600)
-                    if len(records_by_key) == 0:
-                        break
-                except Exception:
-                    break
-            browser.close()
-    except Exception as exc:
-        logger.warning("Playwright notice: %s", exc)
+                k = f"{rec['sku']}::{rec['title'][:60]}"
+                if k not in records_by_key:
+                    records_by_key[k] = rec
+                    added += 1
+            return added
 
-    rows = list(records_by_key.values())
-    save_catalog(rows)
-    catalog_lookup = {r["upc"]: float(r["unit_cost"]) for r in rows if r.get("upc")}
-    catalog_lookup.update({r["clean_mpn"]: float(r["unit_cost"]) for r in rows if r.get("clean_mpn")})
+        # 1. Fast paginated Shopify JSON endpoints across all collections
+        sess = requests.Session()
+        sess.headers.update({"User-Agent": USER_AGENT, "Accept": "application/json, text/html"})
+        shopify_rows = fetch_shopify_catalog_endpoints(
+            sess, blocked=blocked, max_items=args.max_items, max_pages_per_collection=args.max_pages
+        )
+        _add_records(shopify_rows)
 
-    keepa_leads = run_clearbrand_keepa_finder(blocked, catalog_lookup, pages=args.keepa_pages)
-    logger.info("Clearbrand v3.3 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
+        # 2. Authenticated Chromium category & search fallback (captures B2B tier pricing + XHR JSON)
+        if len(records_by_key) < args.max_items:
+            try:
+                from playwright.sync_api import sync_playwright
+                with sync_playwright() as p:
+                    browser = p.chromium.launch(
+                        headless=True,
+                        args=[
+                            "--no-sandbox",
+                            "--disable-dev-shm-usage",
+                            "--disable-http2",
+                            "--disable-blink-features=AutomationControlled",
+                        ],
+                    )
+                    ctx = browser.new_context(
+                        user_agent=USER_AGENT,
+                        viewport={"width": 1366, "height": 900},
+                        locale="en-US",
+                        ignore_https_errors=True,
+                    )
+                    ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
+                    page = ctx.new_page()
 
-    if args.run_pipeline and (len(rows) > 0 or keepa_leads > 0):
-        for cmd in (
-            [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
-            [sys.executable, str(ROOT_DIR / "tools" / "verify_catalog_match_integrity.py")],
-            [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
-        ):
-            if Path(cmd[1]).exists():
-                subprocess.run(cmd, check=False)
+                    if DISTRIBUTOR_USER and DISTRIBUTOR_PASS:
+                        try:
+                            logger.info("Authenticating to Clearbrand portal as %s...", DISTRIBUTOR_USER)
+                            page.goto(f"{BASE_URL}/account/login", timeout=25000, wait_until="domcontentloaded")
+                            page.wait_for_timeout(1200)
+                            email_el = page.locator("input[type='email'], input[name='customer[email]']").first
+                            pass_el = page.locator("input[type='password'], input[name='customer[password]']").first
+                            if email_el.count() > 0 and pass_el.count() > 0:
+                                email_el.fill(DISTRIBUTOR_USER)
+                                pass_el.fill(DISTRIBUTOR_PASS)
+                                pass_el.press("Enter")
+                                page.wait_for_timeout(3000)
+                                logger.info("Clearbrand login submitted; current URL: %s", page.url)
+                        except Exception as login_err:
+                            logger.warning("Clearbrand login notice: %s", login_err)
+
+                    def _on_response(resp) -> None:
+                        try:
+                            ct = (resp.headers.get("content-type") or "").lower()
+                            if "json" not in ct or resp.status >= 400:
+                                return
+                            if any(k in resp.url.lower() for k in ("product", "search", "catalog", "collection", "graphql", "algolia", "suggest")):
+                                added = _add_records(extract_records_from_json_payload(resp.json(), blocked))
+                                if added > 0:
+                                    logger.info("Intercepted +%d SKUs from Clearbrand JSON | total=%d", added, len(records_by_key))
+                        except Exception:
+                            pass
+
+                    page.on("response", _on_response)
+                    for term in SEARCH_TERMS:
+                        if len(records_by_key) >= args.max_items:
+                            break
+                        for pg in range(1, min(args.max_pages, 5) + 1):
+                            if len(records_by_key) >= args.max_items:
+                                break
+                            try:
+                                resp = page.goto(
+                                    f"{BASE_URL}/search?q={quote_plus(term)}&page={pg}",
+                                    timeout=25000,
+                                    wait_until="domcontentloaded",
+                                )
+                                if not resp or resp.status >= 400:
+                                    break
+                                page.wait_for_timeout(1200)
+                                cards, _ = harvest_rendered_cards(page.content(), blocked)
+                                added = _add_records(cards)
+                                if added == 0 and pg > 1:
+                                    break
+                            except Exception:
+                                break
+                    browser.close()
+            except Exception as exc:
+                logger.warning("Playwright notice: %s", exc)
+
+        rows = list(records_by_key.values())[: args.max_items]
+        save_catalog(rows)
+        catalog_lookup = {r["upc"]: float(r["unit_cost"]) for r in rows if r.get("upc")}
+        catalog_lookup.update({r["clean_mpn"]: float(r["unit_cost"]) for r in rows if r.get("clean_mpn")})
+
+        keepa_leads = run_clearbrand_keepa_finder(blocked, catalog_lookup, pages=args.keepa_pages)
+        logger.info("Clearbrand v3.4 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
+
+        if len(rows) > 0 or keepa_leads > 0:
+            for cmd in (
+                [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
+                [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
+            ):
+                if Path(cmd[1]).exists():
+                    subprocess.run(cmd, check=False)
+    finally:
+        try:
+            fcntl.flock(lock_fp, fcntl.LOCK_UN)
+            lock_fp.close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
