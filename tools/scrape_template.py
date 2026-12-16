@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-tools/scrape_template.py (v3.1 — Shared DISTRIBUTOR_USER/PASS Blueprint + Parquet Index + Auto-Sync)
----------------------------------------------------------------------------------------------------
+tools/scrape_template.py (v3.2 — Shared DISTRIBUTOR_USER/PASS + KeepaClient Circuit Breaker + Parquet Index)
+------------------------------------------------------------------------------------------------------------
 Standardized template for newly approved wholesale/B2B distributor scrapers:
 - Reads shared global `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS` (and `DISTRIBUTOR_EMAIL` /
   `DISTRIBUTOR_PASSWORD`) first, with optional vendor-specific `<VENDOR>_USER` / `<VENDOR>_PASS` fallback.
+- Uses shared `tools/keepa_client.py` (`KeepaClient`, max 2 retries / 15s cap) instead of local 15x60s 429 loops.
 - Enforces NFD-normalized IP blocklist (`permanent_blocks` + structured entries) and <= 10.0 lb ceiling.
 - Writes normalized CSV and Parquet files (`<Vendor>_Catalog.csv`, `<vendor_prefix>_normalized.csv/.parquet`)
   to `incoming/` and `indexed/` with canonical `mpn_clean`, `upc_gtin14`, `unit_cost`, and `pack_qty` columns.
@@ -22,16 +23,12 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-import time
 import unicodedata
-import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import pandas as pd
-import requests
-from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -39,6 +36,8 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 load_dotenv(ROOT_DIR / ".env", override=True)
+
+from tools.keepa_client import KeepaClient, KeepaRateLimitError
 
 # --- DISTRIBUTOR-SPECIFIC CONSTANTS (Customize per new distributor) ---
 VENDOR_NAME = "NEW DISTRIBUTOR"
@@ -74,6 +73,7 @@ NORM_CSV = INDEXED_DIR / f"{VENDOR_PREFIX.lower()}_normalized.csv"
 NORM_PQ = INDEXED_DIR / f"{VENDOR_PREFIX.lower()}_normalized.parquet"
 IP_BLOCKLIST_FILE = DATA_DIR / "ip_blocklist.json"
 SCRAPER_LOCK = Path(f"/tmp/scrape_{VENDOR_PREFIX.lower()}.lock")
+KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "").strip()
 
 HEADERS = {
     "User-Agent": (
@@ -274,7 +274,10 @@ def harvest_catalog(blocked: Set[str], max_items: int = 0, inbound_per_unit: flo
     user, pwd = get_distributor_credentials(VENDOR_PREFIX)
     if not user or not pwd:
         raise RuntimeError(f"FAIL-CLOSED: Set DISTRIBUTOR_USER/DISTRIBUTOR_PASS (or {VENDOR_PREFIX}_USER/PASS) in .env")
-    # Implement authenticated Playwright/API storefront crawl for the specific distributor here
+    # Implement authenticated Playwright/API storefront crawl for the specific distributor here.
+    # For any optional Keepa fallback lookup, use `KeepaClient`:
+    if KEEPA_API_KEY:
+        _ = KeepaClient(api_key=KEEPA_API_KEY, max_retries=2, max_wait_sec=15)
     return []
 
 
@@ -289,7 +292,12 @@ def run_ingestion(max_items: int = 0, inbound_per_unit: float = 0.35, run_pipeli
 
     try:
         blocked = load_blocked_brands()
-        records = harvest_catalog(blocked=blocked, max_items=max_items, inbound_per_unit=inbound_per_unit)
+        try:
+            records = harvest_catalog(blocked=blocked, max_items=max_items, inbound_per_unit=inbound_per_unit)
+        except KeepaRateLimitError as exc:
+            logger.warning(f"Keepa rate limit reached during {VENDOR_DISPLAY} harvest: {exc}")
+            records = []
+
         if not records:
             logger.warning(f"No valid IP-clean SKUs harvested for {VENDOR_DISPLAY}.")
             return 0
@@ -335,7 +343,7 @@ def run_ingestion(max_items: int = 0, inbound_per_unit: float = 0.35, run_pipeli
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=f"{VENDOR_DISPLAY} Catalog Scraper v3.1")
+    parser = argparse.ArgumentParser(description=f"{VENDOR_DISPLAY} Catalog Scraper v3.2")
     parser.add_argument("--max-items", type=int, default=0, help="Max items to harvest (0 = full catalog)")
     parser.add_argument("--inbound-per-unit", type=float, default=0.35, help="Estimated inbound shipping/prep per unit")
     parser.add_argument("--run-pipeline", action="store_true", help="Run cross-catalog matcher and 75-row sheet sync")
