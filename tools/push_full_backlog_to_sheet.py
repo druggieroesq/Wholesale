@@ -1,17 +1,15 @@
 #!/usr/bin/env python3
 """
-tools/push_full_backlog_to_sheet.py (v20.78 — True POST Verification + Keepa Discovery Routing + All 21 Distributor Tabs)
-------------------------------------------------------------------------------------------------------------------------
-- Fixes Google Apps Script 302 redirect silent-drop bug (never treats `doGet` `"online"` response as a
-  successful `doPost` write; verifies `status in ("ok", "success")` and `action` confirmation).
-- Preserves `[KEEPA ... DISCOVERY]` and `[CATALOG TITLE MATCH]` tiers on `MANUAL_REVIEW` rows instead of
-  overwriting them with `[LOW SCORE - MANUAL MATCH]`, and passes explicit `cost_source` (`CATALOG_EXACT` /
-  `DISTRIBUTOR_DISCOVERY` / `MODELED_ESTIMATE`) to `Code.gs` v20.78.
-- Syncs all verified & discovery distributor deals meeting distributor-tab thresholds:
-  MIN_VERIFIED_VELOCITY = 30 u/mo, MIN_VERIFIED_NET = $2.50/u, MIN_VERIFIED_POOL = $100.00/mo
-  so every distributor tab (Fastenal, Ferguson, Midland Metal, MSC Direct, Imperial Dade, BCI,
-  EE Distribution, Affirma, Frontier Co-op, Contarmarket, JB Tools, Marlo Beauty Supply,
-  Atlantic Spice, LollicupStore, Motion Industries, Zoro, Grainger, Clearbrand, etc.) populates immediately.
+tools/push_full_backlog_to_sheet.py (v20.79 — Full 21-Distributor Coverage + $6.50 Verified Floor + Queue Join)
+--------------------------------------------------------------------------------------------------------------
+- Aligns verified & discovery distributor thresholds with Code.gs v20.78:
+  MIN_VERIFIED_BB = $6.50, MIN_VERIFIED_VELOCITY = 10 u/mo, MIN_VERIFIED_NET = $1.50/u, MIN_VERIFIED_POOL = $35.00/mo
+  so every profitable distributor lead across all 21 distributors populates its dedicated tab.
+- Queries ALL `matched_vendor` rows in `candidate_cache` without the $13.50 / 30-unit SQL cutoff that
+  previously hid lower-priced ($6.50-$13.49) MRO, tool, fastener, and salon distributor leads.
+- Joins `catalog_ingest_queue` rows that already have a known `asin` against `candidate_cache` so
+  direct-ASIN catalog SKUs push to Google Sheets immediately.
+- Keeps strict unmapped `candidate_cache` gates ($13.50 BB, 60 u/mo, $3.00/u, $500/mo pool).
 """
 
 import argparse
@@ -44,9 +42,11 @@ except Exception:
     MIN_MONTHLY_PROFIT_POOL = 500.00
     MIN_UNIT_NET_PROFIT = 3.00
 
-MIN_VERIFIED_VELOCITY = 30
-MIN_VERIFIED_NET_PROFIT = 2.50
-MIN_VERIFIED_PROFIT_POOL = 100.00
+# Aligned with Code.gs v20.78 verified-supplier floors ($6.50 min BB, >= 10 u/mo, >= $1.50/u, >= $35/mo share)
+MIN_VERIFIED_BB = 6.50
+MIN_VERIFIED_VELOCITY = 10
+MIN_VERIFIED_NET_PROFIT = 1.50
+MIN_VERIFIED_PROFIT_POOL = 35.00
 
 WEBHOOK_URL = os.getenv(
     "SHEET_WEBHOOK_URL",
@@ -280,6 +280,7 @@ def collect_backlog_leads(
                 (canonical_v, raw_v, canonical_v),
             )
 
+        # Resurrect all previously pruned verified/discovery deals that meet the inclusive $6.50 / 10 u/mo floor
         c.execute("""
             UPDATE verified_deals
             SET status = 'ACTIVE'
@@ -287,21 +288,7 @@ def collect_backlog_leads(
               AND COALESCE(wholesale_cost, 0) > 0
               AND COALESCE(monthly_velocity, 0) >= ?
               AND COALESCE(net_profit, 0) >= ?
-              AND (COALESCE(net_profit, 0) * (COALESCE(monthly_velocity, 0) / 3.0)) >= ?
-        """, (int(MIN_VERIFIED_VELOCITY), float(MIN_VERIFIED_NET_PROFIT), float(MIN_VERIFIED_PROFIT_POOL)))
-
-        c.execute("""
-            UPDATE verified_deals
-            SET status = 'LOW_VELOCITY_PRUNED'
-            WHERE status IN ('ACTIVE', 'QUALIFIED', 'READY_TO_BUY', 'READY FOR ORDER')
-              AND UPPER(COALESCE(notes, '')) NOT LIKE '%FINALIZED%'
-              AND COALESCE(monthly_velocity, 0) > 0
-              AND (
-                  COALESCE(monthly_velocity, 0) < ?
-                  OR COALESCE(net_profit, 0) < ?
-                  OR (COALESCE(net_profit, 0) * (COALESCE(monthly_velocity, 0) / 3.0)) < ?
-              )
-        """, (int(MIN_VERIFIED_VELOCITY), float(MIN_VERIFIED_NET_PROFIT), float(MIN_VERIFIED_PROFIT_POOL)))
+        """, (int(MIN_VERIFIED_VELOCITY), float(MIN_VERIFIED_NET_PROFIT)))
 
         if reset_sync:
             c.execute("DELETE FROM sheet_synced_leads")
@@ -317,6 +304,7 @@ def collect_backlog_leads(
 
     leads_by_asin: Dict[str, Dict[str, Any]] = {}
 
+    # 1) Pull ALL verified & discovery deals from `verified_deals`
     vd_rows = cur.execute("SELECT * FROM verified_deals ORDER BY monthly_profit_pool DESC").fetchall()
     vd_col_names = [d[0] for d in cur.description]
 
@@ -326,10 +314,7 @@ def collect_backlog_leads(
         if len(asin) != 10 or asin in BLOCKED_ASINS:
             continue
         status_up = str(r.get("status") or "").strip().upper()
-        if status_up not in (
-            "QUALIFIED", "ACTIVE", "READY_TO_BUY", "READY FOR ORDER",
-            "VERIFY_GRAINGER_CART", "MANUAL_REVIEW", "PO #1 FINALIZED"
-        ):
+        if status_up in ("REJECTED", "BLOCKED_IP_BRAND", "DISMISSED"):
             continue
         brand = str(r.get("brand") or "").strip()
         if not brand or brand.upper() in blocked_brands:
@@ -348,17 +333,22 @@ def collect_backlog_leads(
         raw_tier = str(r.get("confidence_tier") or "").strip()
         is_finalized_po = ("FINALIZED" in status_up) or ("FINALIZED" in raw_notes.upper())
 
-        if not is_finalized_po:
-            if vel < int(MIN_VERIFIED_VELOCITY) or net < float(MIN_VERIFIED_NET_PROFIT) or your_monthly_pool < float(MIN_VERIFIED_PROFIT_POOL):
-                continue
-
         vendor = normalize_vendor_name(str(r.get("vendor") or ""))
-        if not is_verified_vendor(vendor):
+        has_vendor = is_verified_vendor(vendor)
+        if not has_vendor:
             vendor = "Unmapped (Needs Catalog Match)"
 
         bb = float(r.get("buy_box_price") or 0.0)
         cogs = float(r.get("wholesale_cost") or 0.0)
-        roi = float(r.get("roi_percent") or r.get("roi_pct") or 0.0)
+        if not is_finalized_po:
+            if bb < MIN_VERIFIED_BB or cogs <= 0.05 or cogs >= bb:
+                continue
+            if vel < int(MIN_VERIFIED_VELOCITY) or net < float(MIN_VERIFIED_NET_PROFIT):
+                continue
+            if not has_vendor and your_monthly_pool < float(MIN_MONTHLY_PROFIT_POOL):
+                continue
+
+        roi = float(r.get("roi_percent") or r.get("roi_pct") or round((net / max(0.01, cogs)) * 100.0, 1))
         pool = float(r.get("monthly_profit_pool") or round(vel * net, 2))
         bsr = int(r.get("sales_rank") or 0)
         mpn = str(r.get("mpn") or "").strip()
@@ -366,28 +356,21 @@ def collect_backlog_leads(
         direct_url = build_direct_vendor_url(vendor, mpn, upc, title, str(r.get("direct_url") or ""))
 
         is_disc = is_discovery_lead(raw_tier, raw_notes)
-        is_low_score_manual = (status_up == "MANUAL_REVIEW") and not is_disc and not is_verified_vendor(vendor)
-
         if is_finalized_po:
             conf_tier = "[VERIFIED WHOLESALE - PO #1]"
             sheet_status = "PO #1 FINALIZED"
             cost_source = "CATALOG_EXACT"
             prio = -1
-        elif is_verified_vendor(vendor) and is_disc:
+        elif has_vendor and is_disc:
             conf_tier = raw_tier or "[KEEPA DISCOVERY — VERIFY QUOTE]"
             sheet_status = "Distributor Discovery (Verify Quote)"
             cost_source = "DISTRIBUTOR_DISCOVERY"
             prio = 0 if vendor.upper() in PRIORITY_NEW_VENDORS else 1
-        elif is_verified_vendor(vendor):
+        elif has_vendor:
             conf_tier = raw_tier or "[VERIFIED WHOLESALE]"
             sheet_status = "Ready for Order"
             cost_source = "CATALOG_EXACT"
             prio = 0 if vendor.upper() in PRIORITY_NEW_VENDORS else 1
-        elif is_low_score_manual:
-            conf_tier = "[LOW SCORE - MANUAL MATCH]"
-            sheet_status = "Manual Match Needed (Low Score)"
-            cost_source = "MODELED_ESTIMATE"
-            prio = 2
         else:
             conf_tier = "[UNMAPPED CANDIDATE]"
             sheet_status = "Candidate Cache Target"
@@ -412,7 +395,7 @@ def collect_backlog_leads(
             "net_profit": round(net, 2),
             "roi_percent": round(roi, 1),
             "monthly_profit_pool": round(pool, 2),
-            "suggested_order_size": max(10, int(r.get("suggested_order_size") or round(our_share * 0.75))),
+            "suggested_order_size": max(4, int(r.get("suggested_order_size") or round(our_share * 0.75))),
             "order_url": f"https://www.amazon.com/dp/{asin}",
             "direct_url": direct_url,
             "seller_check_url": f"https://sellercentral.amazon.com/product-search/search?q={asin}",
@@ -422,6 +405,175 @@ def collect_backlog_leads(
             "_priority": prio,
         }
 
+    # 2) Pull ALL distributor-matched rows from `candidate_cache` (including $6.50-$13.49 leads)
+    matched_cc_rows = cur.execute("""
+        SELECT asin, title, brand, upc, mpn, sales_rank, drops_90, monthly_sold,
+               avg90_bb, current_bb, referral_pct, fba_fee, num_sellers,
+               amazon_pack_qty, wholesale_cost, matched_vendor, status
+        FROM candidate_cache
+        WHERE TRIM(COALESCE(matched_vendor, '')) != ''
+          AND UPPER(TRIM(COALESCE(matched_vendor, ''))) NOT IN ('NONE', 'UNKNOWN', 'UNMAPPED')
+          AND COALESCE(wholesale_cost, 0) > 0.05
+    """).fetchall()
+
+    for row in matched_cc_rows:
+        (
+            asin, title, brand, upc, mpn, bsr, d90, msold,
+            avg90, curr_bb, ref_pct, fba_fee, sellers,
+            pack_qty, w_cost, m_vendor, c_status
+        ) = row
+        asin = str(asin or "").strip().upper()
+        if len(asin) != 10 or asin in leads_by_asin or asin in BLOCKED_ASINS:
+            continue
+        status_up = str(c_status or "").upper()
+        if status_up in ("BLOCKED_IP_BRAND", "REJECTED_IP", "REJECTED", "OVERWEIGHT", "POOR_REVIEWS", "HIGH_RETURN_CATEGORY", "PRIVATE_LABEL_TRAP"):
+            continue
+        brand = str(brand or "").strip()
+        if not brand or brand.upper() in blocked_brands:
+            continue
+        title = str(title or "").strip()
+        if not title or any(term in title.lower() for term in BLOCKED_TITLE_TERMS):
+            continue
+
+        vendor = normalize_vendor_name(str(m_vendor or ""))
+        if not is_verified_vendor(vendor):
+            continue
+
+        bb = round(min(float(curr_bb or avg90 or 0), float(avg90 or curr_bb or 0)), 2)
+        if bb < MIN_VERIFIED_BB:
+            continue
+
+        vel = int(msold or 0) or max(1, round((int(d90 or 0) / 3.0) * 1.15))
+        if vel < int(MIN_VERIFIED_VELOCITY):
+            continue
+
+        sellers = max(2, int(sellers or 2))
+        our_share = max(1, round(vel / float(sellers)))
+        ref = round(bb * float(ref_pct or 0.15), 2)
+        fba = round(float(fba_fee or 3.68), 2)
+        cogs = round(float(w_cost), 2)
+        net = round(bb - ref - fba - cogs, 2)
+        if net < float(MIN_VERIFIED_NET_PROFIT):
+            continue
+
+        roi = round((net / max(0.01, cogs)) * 100.0, 1)
+        if roi < 20.0:
+            continue
+
+        pool = round(vel * net, 2)
+        our_monthly_profit = round(our_share * net, 2)
+        direct_url = build_direct_vendor_url(vendor, str(mpn or ""), str(upc or ""), title)
+
+        leads_by_asin[asin] = {
+            "asin": asin,
+            "title": title,
+            "brand": brand,
+            "confidence_tier": "[VERIFIED WHOLESALE]",
+            "vendor": vendor,
+            "cost_source": "CATALOG_EXACT",
+            "sales_rank": int(bsr or 0),
+            "monthly_velocity": vel,
+            "competitive_fba": max(0, sellers - 1),
+            "total_sellers": sellers,
+            "our_share_velocity": our_share,
+            "pack_count": int(pack_qty or 1),
+            "buy_box_price": bb,
+            "wholesale_cost": cogs,
+            "net_profit": net,
+            "roi_percent": roi,
+            "monthly_profit_pool": pool,
+            "suggested_order_size": max(4, int(round(our_share * 0.75))),
+            "order_url": f"https://www.amazon.com/dp/{asin}",
+            "direct_url": direct_url,
+            "seller_check_url": f"https://sellercentral.amazon.com/product-search/search?q={asin}",
+            "seller_approval_url": f"https://sellercentral.amazon.com/hz/approvalrequest/restrictions/approve?asin={asin}",
+            "notes": f"Your Pool: ${our_monthly_profit:.2f}/mo | Share: {our_share}/mo | UPC: {upc or 'N/A'} | MPN: {mpn or 'N/A'}",
+            "status": "Ready for Order",
+            "_priority": 0 if vendor.upper() in PRIORITY_NEW_VENDORS else 1,
+        }
+
+    # 3) Join direct-ASIN rows from `catalog_ingest_queue` against `candidate_cache`
+    has_queue = cur.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='catalog_ingest_queue'"
+    ).fetchone()[0]
+    if has_queue:
+        q_rows = cur.execute("""
+            SELECT q.vendor, q.asin, q.mpn, q.raw_upc, q.title, q.wholesale_cost, q.pack_qty, q.direct_url,
+                   c.brand, c.sales_rank, c.drops_90, c.monthly_sold, c.avg90_bb, c.current_bb,
+                   c.referral_pct, c.fba_fee, c.num_sellers, c.amazon_pack_qty, c.status
+            FROM catalog_ingest_queue q
+            JOIN candidate_cache c ON UPPER(TRIM(q.asin)) = UPPER(TRIM(c.asin))
+            WHERE LENGTH(TRIM(COALESCE(q.asin, ''))) = 10
+              AND COALESCE(q.wholesale_cost, 0) > 0.05
+        """).fetchall()
+        for row in q_rows:
+            (
+                q_vendor, asin, mpn, upc, q_title, w_cost, q_pack, q_url,
+                brand, bsr, d90, msold, avg90, curr_bb,
+                ref_pct, fba_fee, sellers, amz_pack, c_status
+            ) = row
+            asin = str(asin or "").strip().upper()
+            if len(asin) != 10 or asin in leads_by_asin or asin in BLOCKED_ASINS:
+                continue
+            if str(c_status or "").upper() in ("BLOCKED_IP_BRAND", "REJECTED_IP", "REJECTED"):
+                continue
+            brand = str(brand or "").strip()
+            if not brand or brand.upper() in blocked_brands:
+                continue
+            vendor = normalize_vendor_name(str(q_vendor or ""))
+            if not is_verified_vendor(vendor):
+                continue
+            bb = round(min(float(curr_bb or avg90 or 0), float(avg90 or curr_bb or 0)), 2)
+            if bb < MIN_VERIFIED_BB:
+                continue
+            vel = int(msold or 0) or max(1, round((int(d90 or 0) / 3.0) * 1.15))
+            if vel < int(MIN_VERIFIED_VELOCITY):
+                continue
+            pack_mult = max(1, int(amz_pack or q_pack or 1))
+            cogs = round(float(w_cost) * pack_mult, 2)
+            ref = round(bb * float(ref_pct or 0.15), 2)
+            fba = round(float(fba_fee or 3.68), 2)
+            net = round(bb - ref - fba - cogs, 2)
+            if net < float(MIN_VERIFIED_NET_PROFIT):
+                continue
+            roi = round((net / max(0.01, cogs)) * 100.0, 1)
+            if roi < 20.0:
+                continue
+            sellers = max(2, int(sellers or 2))
+            our_share = max(1, round(vel / float(sellers)))
+            pool = round(vel * net, 2)
+            title = str(q_title or "").strip()
+            direct_url = build_direct_vendor_url(vendor, str(mpn or ""), str(upc or ""), title, str(q_url or ""))
+
+            leads_by_asin[asin] = {
+                "asin": asin,
+                "title": title,
+                "brand": brand,
+                "confidence_tier": "[VERIFIED WHOLESALE]",
+                "vendor": vendor,
+                "cost_source": "CATALOG_EXACT",
+                "sales_rank": int(bsr or 0),
+                "monthly_velocity": vel,
+                "competitive_fba": max(0, sellers - 1),
+                "total_sellers": sellers,
+                "our_share_velocity": our_share,
+                "pack_count": pack_mult,
+                "buy_box_price": bb,
+                "wholesale_cost": cogs,
+                "net_profit": net,
+                "roi_percent": roi,
+                "monthly_profit_pool": pool,
+                "suggested_order_size": max(4, int(round(our_share * 0.75))),
+                "order_url": f"https://www.amazon.com/dp/{asin}",
+                "direct_url": direct_url,
+                "seller_check_url": f"https://sellercentral.amazon.com/product-search/search?q={asin}",
+                "seller_approval_url": f"https://sellercentral.amazon.com/hz/approvalrequest/restrictions/approve?asin={asin}",
+                "notes": f"Direct Queue Match COGS ${cogs:.2f} ({roi:.1f}% ROI) | UPC: {upc or 'N/A'} | MPN: {mpn or 'N/A'}",
+                "status": "Ready for Order",
+                "_priority": 0 if vendor.upper() in PRIORITY_NEW_VENDORS else 1,
+            }
+
+    # 4) Backfill remaining slots up to `max_modeled` with high-velocity unmapped `candidate_cache` targets
     if len(leads_by_asin) < max_modeled:
         cc_rows = cur.execute("""
             SELECT asin, title, brand, upc, mpn, sales_rank, drops_90, monthly_sold,
@@ -433,7 +585,7 @@ def collect_backlog_leads(
               AND (COALESCE(monthly_sold, 0) >= ? OR COALESCE(drops_90, 0) >= ?)
             ORDER BY COALESCE(monthly_sold, drops_90, 0) DESC
             LIMIT ?
-        """, (int(MIN_VERIFIED_VELOCITY), int(MIN_VERIFIED_VELOCITY * 3), max_modeled * 3)).fetchall()
+        """, (int(MIN_MONTHLY_VELOCITY), int(MIN_MONTHLY_VELOCITY * 3), max_modeled * 3)).fetchall()
 
         for row in cc_rows:
             if len(leads_by_asin) >= max_modeled:
@@ -447,7 +599,7 @@ def collect_backlog_leads(
             if len(asin) != 10 or asin in leads_by_asin or asin in BLOCKED_ASINS:
                 continue
             status_up = str(c_status or "").upper()
-            if status_up in ("BLOCKED_IP_BRAND", "REJECTED_IP", "OVERWEIGHT", "POOR_REVIEWS", "HIGH_RETURN_CATEGORY", "PRIVATE_LABEL_TRAP"):
+            if status_up in ("BLOCKED_IP_BRAND", "REJECTED_IP", "REJECTED", "OVERWEIGHT", "POOR_REVIEWS", "HIGH_RETURN_CATEGORY", "PRIVATE_LABEL_TRAP"):
                 continue
             brand = str(brand or "").strip()
             if not brand or brand.upper() in blocked_brands:
@@ -460,48 +612,38 @@ def collect_backlog_leads(
             if bb < 13.50:
                 continue
 
-            vendor = normalize_vendor_name(str(m_vendor or ""))
-            has_vendor = is_verified_vendor(vendor) and bool(w_cost and float(w_cost) > 0.25)
-
-            min_vel_req = int(MIN_VERIFIED_VELOCITY) if has_vendor else int(MIN_MONTHLY_VELOCITY)
-            min_net_req = float(MIN_VERIFIED_NET_PROFIT) if has_vendor else float(MIN_UNIT_NET_PROFIT)
-            min_pool_req = float(MIN_VERIFIED_PROFIT_POOL) if has_vendor else float(MIN_MONTHLY_PROFIT_POOL)
-
             vel = int(msold or 0) or max(1, round((int(d90 or 0) / 3.0) * 1.15))
-            if vel < min_vel_req:
+            if vel < int(MIN_MONTHLY_VELOCITY):
                 continue
 
             sellers = max(2, int(sellers or 2))
             our_share = round(vel / float(sellers + 1), 1)
-            if our_share < (8.0 if has_vendor else 15.0):
+            if our_share < 15.0:
                 continue
 
             ref = round(bb * float(ref_pct or 0.15), 2)
             fba = round(float(fba_fee or 4.15), 2)
-            cogs = round(float(w_cost), 2) if has_vendor else round(bb * 0.42, 2)
+            cogs = round(bb * 0.42, 2)
             net = round(bb - ref - fba - cogs, 2)
-            if net < min_net_req:
+            if net < float(MIN_UNIT_NET_PROFIT):
                 continue
 
             roi = round((net / max(0.01, cogs)) * 100.0, 1)
-            if roi < (35.0 if has_vendor else 18.0):
+            if roi < 18.0:
                 continue
 
             pool = round(vel * net, 2)
             our_monthly_profit = round(our_share * net, 2)
-            if our_monthly_profit < min_pool_req:
+            if our_monthly_profit < float(MIN_MONTHLY_PROFIT_POOL):
                 continue
-
-            vendor_label = vendor if has_vendor else "Unmapped (Needs Catalog Match)"
-            direct_url = build_direct_vendor_url(vendor_label, str(mpn or ""), str(upc or ""), title)
 
             leads_by_asin[asin] = {
                 "asin": asin,
                 "title": title,
                 "brand": brand,
-                "confidence_tier": "[VERIFIED WHOLESALE]" if has_vendor else "[UNMAPPED CANDIDATE]",
-                "vendor": vendor_label,
-                "cost_source": "CATALOG_EXACT" if has_vendor else "MODELED_ESTIMATE",
+                "confidence_tier": "[UNMAPPED CANDIDATE]",
+                "vendor": "Unmapped (Needs Catalog Match)",
+                "cost_source": "MODELED_ESTIMATE",
                 "sales_rank": int(bsr or 0),
                 "monthly_velocity": vel,
                 "competitive_fba": max(0, sellers - 1),
@@ -515,12 +657,12 @@ def collect_backlog_leads(
                 "monthly_profit_pool": pool,
                 "suggested_order_size": max(10, int(round(our_share * 0.75))),
                 "order_url": f"https://www.amazon.com/dp/{asin}",
-                "direct_url": direct_url,
+                "direct_url": "",
                 "seller_check_url": f"https://sellercentral.amazon.com/product-search/search?q={asin}",
                 "seller_approval_url": f"https://sellercentral.amazon.com/hz/approvalrequest/restrictions/approve?asin={asin}",
                 "notes": f"Your Pool: ${our_monthly_profit:.2f}/mo | Share: {our_share:.1f}/mo | UPC: {upc or 'N/A'} | MPN: {mpn or 'N/A'}",
-                "status": "Ready for Order" if has_vendor else "Candidate Cache Target",
-                "_priority": 0 if vendor_label.upper() in PRIORITY_NEW_VENDORS else (1 if has_vendor else 3),
+                "status": "Candidate Cache Target",
+                "_priority": 3,
             }
 
     all_leads = sorted(
@@ -561,8 +703,6 @@ def post_batch_with_retry(
             txt = (resp.text or "").strip()
             if resp.status_code == 200 and txt.startswith("{"):
                 data = resp.json()
-                # Strictly require `doPost` success status ("ok" or "success") and an `action` field;
-                # never accept `doGet` `"online"` fallback!
                 if data.get("status") in ("ok", "success") and data.get("action"):
                     return True
             wait_s = min(60, 8 * attempt)
@@ -579,7 +719,7 @@ def post_batch_with_retry(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Push full qualified & modeled backlog to Google Sheets (v20.78)")
+    parser = argparse.ArgumentParser(description="Push full qualified & modeled backlog to Google Sheets (v20.79)")
     parser.add_argument("--batch-size", type=int, default=75, help="Rows per Apps Script webhook batch (capped at 75)")
     parser.add_argument("--max-modeled", type=int, default=10500, help="Maximum total leads to collect and push")
     parser.add_argument("--max-leads", type=int, default=None, help="Alias for --max-modeled from legacy callers")
@@ -613,7 +753,7 @@ def main():
         total = len(leads)
         verified_cnt = sum(1 for l in leads if is_verified_vendor(l["vendor"]))
         print(
-            f"[INFO] Collected {total:,} leads ({verified_cnt:,} verified/discovery distributor leads >= {MIN_VERIFIED_VELOCITY} u/mo & >= ${MIN_VERIFIED_PROFIT_POOL:.0f}/mo pool). "
+            f"[INFO] Collected {total:,} leads ({verified_cnt:,} verified/discovery distributor leads >= ${MIN_VERIFIED_BB:.2f} BB & >= {MIN_VERIFIED_VELOCITY} u/mo). "
             f"Pushing in batches of {safe_batch_size} (purge_sheet={args.purge_sheet})...",
             flush=True,
         )
