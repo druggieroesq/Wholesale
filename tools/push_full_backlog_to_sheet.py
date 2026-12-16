@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """
-tools/push_full_backlog_to_sheet.py (v20.75 — Preserves NEEDS_KEEPA_HYDRATION + All 18 Distributors)
------------------------------------------------------------------------------------------------------
-- Protects `NEEDS_KEEPA_HYDRATION` rows from pruning during sheet syncs.
-- Hard-codes MIN_MONTHLY_VELOCITY (60 u/mo), MIN_UNIT_NET_PROFIT ($3.00/u), and MIN_MONTHLY_PROFIT_POOL
-  ($500.00/mo on our rotational share) across both `verified_deals` and `candidate_cache`.
-- Preserves `MANUAL_REVIEW` rows as `[LOW SCORE - MANUAL MATCH]` ranked below `[VERIFIED WHOLESALE]`.
+tools/push_full_backlog_to_sheet.py (v20.76 — Full Distributor Coverage + Protected POs)
+----------------------------------------------------------------------------------------
+- Resurrects and syncs all verified distributor deals meeting distributor-tab thresholds:
+  MIN_VERIFIED_VELOCITY = 30 u/mo, MIN_VERIFIED_NET = $2.50/u, MIN_VERIFIED_POOL = $100.00/mo
+  so secondary distributor tabs (EE Distribution, Affirma, Frontier Co-op, Contarmarket,
+  JB Tools, Marlo Beauty Supply, Atlantic Spice, LollicupStore, Motion Industries, Zoro, etc.)
+  never starve due to the $500/mo single-SKU pool cap.
+- Keeps strict unmapped candidate_cache gates (60 u/mo, $3.00/u, $500/mo pool) so unmapped rows
+  do not flood the pipeline.
+- Normalizes all vendor aliases to exact Google Sheet distributor tab names.
+- Protects `NEEDS_KEEPA_HYDRATION` rows and `PO #1 FINALIZED` orders from pruning.
 - Coordinates via `/tmp/sheet_webhook.lock` and caps batch size to <= 75 rows.
 """
 
@@ -36,6 +41,12 @@ except Exception:
     MIN_MONTHLY_PROFIT_POOL = 500.00
     MIN_UNIT_NET_PROFIT = 3.00
 
+# Verified distributor leads use inclusive thresholds so every profitable distributor SKU populates its tab;
+# unmapped candidate_cache leads continue using the strict config thresholds above.
+MIN_VERIFIED_VELOCITY = 30
+MIN_VERIFIED_NET_PROFIT = 2.50
+MIN_VERIFIED_PROFIT_POOL = 100.00
+
 WEBHOOK_URL = os.getenv(
     "SHEET_WEBHOOK_URL",
     os.getenv(
@@ -63,33 +74,44 @@ BLOCKED_TITLE_TERMS = (
     "table lamp", "area rug", "shirt", "t-shirt", "hoodie", "sneakers"
 )
 
-PRIORITY_NEW_VENDORS = {
-    "BCI",
-    "MOTION INDUSTRIES",
-    "MSC DIRECT",
-    "MIDLAND METAL",
-    "IMPERIAL DADE",
-    "GLOBAL INDUSTRIAL",
-    "CLEARBRAND",
-    "LOLLICUPSTORE",
-    "PETEDGE",
-    "ATLANTIC SPICE",
-    "PRIME NATIONAL",
-    "EEDISTRIBUTION",
-    "EE DISTRIBUTION",
-    "FERGUSON",
-    "JB TOOLS",
-    "JB",
-    "FASTENAL",
-    "FRONTIER",
-    "FRONTIER CO-OP",
-    "AFFIRMA",
-    "MARLO BEAUTY",
-    "MARLO BEAUTY SUPPLY",
-    "CONTARMARKET",
-    "GRAINGER",
-    "ZORO",
+VENDOR_ALIASES = {
+    "EEDISTRIBUTION": "EE DISTRIBUTION",
+    "EE DISTRIBUTION": "EE DISTRIBUTION",
+    "JB": "JB TOOLS",
+    "JB TOOLS": "JB TOOLS",
+    "FRONTIER": "FRONTIER CO-OP",
+    "FRONTIER CO-OP": "FRONTIER CO-OP",
+    "FRONTIER COOP": "FRONTIER CO-OP",
+    "MARLO": "MARLO BEAUTY SUPPLY",
+    "MARLO BEAUTY": "MARLO BEAUTY SUPPLY",
+    "MARLO BEAUTY SUPPLY": "MARLO BEAUTY SUPPLY",
+    "MIDLAND": "MIDLAND METAL",
+    "MIDLAND METAL": "MIDLAND METAL",
+    "MOTION": "MOTION INDUSTRIES",
+    "MOTION INDUSTRIES": "MOTION INDUSTRIES",
+    "GLOBAL": "GLOBAL INDUSTRIAL",
+    "GLOBAL INDUSTRIAL": "GLOBAL INDUSTRIAL",
+    "MSC": "MSC DIRECT",
+    "MSC DIRECT": "MSC DIRECT",
+    "ATLANTIC": "ATLANTIC SPICE",
+    "ATLANTIC SPICE": "ATLANTIC SPICE",
+    "LOLLICUP": "LOLLICUPSTORE",
+    "LOLLICUPSTORE": "LOLLICUPSTORE",
+    "PETEDGE": "PETEDGE",
+    "IMPERIAL": "IMPERIAL DADE",
+    "IMPERIAL DADE": "IMPERIAL DADE",
+    "PRIME NATIONAL": "PRIME NATIONAL",
+    "CLEARBRAND": "CLEARBRAND",
+    "AFFIRMA": "AFFIRMA",
+    "CONTARMARKET": "CONTARMARKET",
+    "FASTENAL": "FASTENAL",
+    "FERGUSON": "FERGUSON",
+    "GRAINGER": "GRAINGER",
+    "ZORO": "ZORO",
+    "BCI": "BCI",
 }
+
+PRIORITY_NEW_VENDORS = set(VENDOR_ALIASES.values())
 
 
 def get_db_connection() -> sqlite3.Connection:
@@ -152,22 +174,9 @@ def normalize_vendor_name(vendor: str) -> str:
     v = str(vendor).strip()
     if re.match(r"^GRAINGER\s*\(", v, re.I):
         return "GRAINGER"
-    if v.upper() in ("EEDISTRIBUTION", "EE DISTRIBUTION"):
-        return "EE DISTRIBUTION"
-    if v.upper() in ("JB", "JB TOOLS"):
-        return "JB TOOLS"
-    if v.upper() in ("FRONTIER", "FRONTIER CO-OP"):
-        return "FRONTIER CO-OP"
-    if v.upper() in ("MARLO BEAUTY", "MARLO BEAUTY SUPPLY"):
-        return "MARLO BEAUTY SUPPLY"
-    if v.upper() in ("MIDLAND", "MIDLAND METAL"):
-        return "MIDLAND METAL"
-    if v.upper() in ("MOTION", "MOTION INDUSTRIES"):
-        return "MOTION INDUSTRIES"
-    if v.upper() in ("GLOBAL", "GLOBAL INDUSTRIAL"):
-        return "GLOBAL INDUSTRIAL"
-    if v.upper() in ("MSC", "MSC DIRECT"):
-        return "MSC DIRECT"
+    v_up = re.sub(r"\s+", " ", v.upper()).strip()
+    if v_up in VENDOR_ALIASES:
+        return VENDOR_ALIASES[v_up]
     return v
 
 
@@ -229,6 +238,10 @@ def build_direct_vendor_url(vendor: str, mpn: str, upc: str, title: str, existin
         return f"https://lollicupstore.com/search?q={q}"
     if "BCI" in v_up:
         return f"https://www.bcidist.com/search?q={q}"
+    if "AFFIRMA" in v_up:
+        return f"https://affirmadistribution.com/search?q={q}"
+    if "CONTARMARKET" in v_up:
+        return f"https://contarmarket.com/search?q={q}"
     return ""
 
 
@@ -239,28 +252,50 @@ def collect_backlog_leads(
 ) -> List[Dict[str, Any]]:
     blocked_brands = load_blocked_brands()
 
-    def _init_and_prune(c: sqlite3.Cursor) -> None:
+    def _init_and_normalize(c: sqlite3.Cursor) -> None:
         c.execute("""
             CREATE TABLE IF NOT EXISTS sheet_synced_leads (
                 asin TEXT PRIMARY KEY,
                 synced_at INTEGER
             )
         """)
+
+        # Normalize vendor aliases in-place so DB and Google Sheet tabs match 1:1
+        for raw_v, canonical_v in VENDOR_ALIASES.items():
+            c.execute(
+                "UPDATE verified_deals SET vendor = ? WHERE UPPER(TRIM(COALESCE(vendor, ''))) = ? AND vendor != ?",
+                (canonical_v, raw_v, canonical_v),
+            )
+
+        # Resurrect valid verified deals that were previously pruned under the $500/mo single-SKU pool rule
+        c.execute("""
+            UPDATE verified_deals
+            SET status = 'ACTIVE'
+            WHERE status = 'LOW_VELOCITY_PRUNED'
+              AND COALESCE(wholesale_cost, 0) > 0
+              AND COALESCE(monthly_velocity, 0) >= ?
+              AND COALESCE(net_profit, 0) >= ?
+              AND (COALESCE(net_profit, 0) * (COALESCE(monthly_velocity, 0) / 3.0)) >= ?
+        """, (int(MIN_VERIFIED_VELOCITY), float(MIN_VERIFIED_NET_PROFIT), float(MIN_VERIFIED_PROFIT_POOL)))
+
+        # Only prune active verified deals below the inclusive distributor-tab floor (never prune NEEDS_KEEPA_HYDRATION or PO FINALIZED)
         c.execute("""
             UPDATE verified_deals
             SET status = 'LOW_VELOCITY_PRUNED'
             WHERE status IN ('ACTIVE', 'QUALIFIED', 'READY_TO_BUY', 'READY FOR ORDER')
+              AND UPPER(COALESCE(notes, '')) NOT LIKE '%FINALIZED%'
               AND COALESCE(monthly_velocity, 0) > 0
               AND (
                   COALESCE(monthly_velocity, 0) < ?
                   OR COALESCE(net_profit, 0) < ?
                   OR (COALESCE(net_profit, 0) * (COALESCE(monthly_velocity, 0) / 3.0)) < ?
               )
-        """, (int(MIN_MONTHLY_VELOCITY), float(MIN_UNIT_NET_PROFIT), float(MIN_MONTHLY_PROFIT_POOL)))
+        """, (int(MIN_VERIFIED_VELOCITY), float(MIN_VERIFIED_NET_PROFIT), float(MIN_VERIFIED_PROFIT_POOL)))
+
         if reset_sync:
             c.execute("DELETE FROM sheet_synced_leads")
 
-    execute_write_with_retry(conn, _init_and_prune)
+    execute_write_with_retry(conn, _init_and_normalize)
 
     cur = conn.cursor()
     already_synced: Set[str] = {
@@ -280,7 +315,10 @@ def collect_backlog_leads(
         if len(asin) != 10 or asin in BLOCKED_ASINS:
             continue
         status_up = str(r.get("status") or "").strip().upper()
-        if status_up not in ("QUALIFIED", "ACTIVE", "READY_TO_BUY", "READY FOR ORDER", "VERIFY_GRAINGER_CART", "MANUAL_REVIEW"):
+        if status_up not in (
+            "QUALIFIED", "ACTIVE", "READY_TO_BUY", "READY FOR ORDER",
+            "VERIFY_GRAINGER_CART", "MANUAL_REVIEW", "PO #1 FINALIZED"
+        ):
             continue
         brand = str(r.get("brand") or "").strip()
         if not brand or brand.upper() in blocked_brands:
@@ -295,8 +333,12 @@ def collect_backlog_leads(
         our_share = int(r.get("our_share_velocity") or max(1, round(vel / float(max(2, comp_fba + 1)))))
         your_monthly_pool = round(our_share * net, 2)
 
-        if vel < int(MIN_MONTHLY_VELOCITY) or net < float(MIN_UNIT_NET_PROFIT) or your_monthly_pool < float(MIN_MONTHLY_PROFIT_POOL):
-            continue
+        raw_notes = str(r.get("notes") or f"Your Pool: ${your_monthly_pool:.2f}/mo | Vendor: {r.get('vendor') or ''}")
+        is_finalized_po = ("FINALIZED" in status_up) or ("FINALIZED" in raw_notes.upper())
+
+        if not is_finalized_po:
+            if vel < int(MIN_VERIFIED_VELOCITY) or net < float(MIN_VERIFIED_NET_PROFIT) or your_monthly_pool < float(MIN_VERIFIED_PROFIT_POOL):
+                continue
 
         vendor = normalize_vendor_name(str(r.get("vendor") or ""))
         if not is_verified_vendor(vendor):
@@ -311,12 +353,15 @@ def collect_backlog_leads(
         upc = str(r.get("upc") or "").strip()
         direct_url = build_direct_vendor_url(vendor, mpn, upc, title, str(r.get("direct_url") or ""))
 
-        raw_notes = str(r.get("notes") or f"Your Pool: ${your_monthly_pool:.2f}/mo | Vendor: {vendor}")
         is_manual_review = (status_up == "MANUAL_REVIEW") or ("[LOW SCORE - MANUAL MATCH]" in raw_notes.upper())
         if is_manual_review and "[LOW SCORE - MANUAL MATCH]" not in raw_notes.upper():
             raw_notes = f"[LOW SCORE - MANUAL MATCH] {raw_notes}"
 
-        if is_manual_review:
+        if is_finalized_po:
+            conf_tier = "[VERIFIED WHOLESALE - PO #1]"
+            sheet_status = "PO #1 FINALIZED"
+            prio = -1
+        elif is_manual_review:
             conf_tier = "[LOW SCORE - MANUAL MATCH]"
             sheet_status = "Manual Match Needed (Low Score)"
             prio = 2
@@ -367,7 +412,7 @@ def collect_backlog_leads(
               AND (COALESCE(monthly_sold, 0) >= ? OR COALESCE(drops_90, 0) >= ?)
             ORDER BY COALESCE(monthly_sold, drops_90, 0) DESC
             LIMIT ?
-        """, (int(MIN_MONTHLY_VELOCITY), int(MIN_MONTHLY_VELOCITY * 3), max_modeled * 3)).fetchall()
+        """, (int(MIN_VERIFIED_VELOCITY), int(MIN_VERIFIED_VELOCITY * 3), max_modeled * 3)).fetchall()
 
         for row in cc_rows:
             if len(leads_by_asin) >= max_modeled:
@@ -394,31 +439,36 @@ def collect_backlog_leads(
             if bb < 13.50:
                 continue
 
+            vendor = normalize_vendor_name(str(m_vendor or ""))
+            has_vendor = is_verified_vendor(vendor) and bool(w_cost and float(w_cost) > 0.25)
+
+            min_vel_req = int(MIN_VERIFIED_VELOCITY) if has_vendor else int(MIN_MONTHLY_VELOCITY)
+            min_net_req = float(MIN_VERIFIED_NET_PROFIT) if has_vendor else float(MIN_UNIT_NET_PROFIT)
+            min_pool_req = float(MIN_VERIFIED_PROFIT_POOL) if has_vendor else float(MIN_MONTHLY_PROFIT_POOL)
+
             vel = int(msold or 0) or max(1, round((int(d90 or 0) / 3.0) * 1.15))
-            if vel < int(MIN_MONTHLY_VELOCITY):
+            if vel < min_vel_req:
                 continue
 
             sellers = max(2, int(sellers or 2))
             our_share = round(vel / float(sellers + 1), 1)
-            if our_share < 15.0:
+            if our_share < (8.0 if has_vendor else 15.0):
                 continue
 
             ref = round(bb * float(ref_pct or 0.15), 2)
             fba = round(float(fba_fee or 4.15), 2)
-            vendor = normalize_vendor_name(str(m_vendor or ""))
-            has_vendor = is_verified_vendor(vendor)
-            cogs = round(float(w_cost), 2) if (has_vendor and w_cost and float(w_cost) > 0.25) else round(bb * 0.42, 2)
+            cogs = round(float(w_cost), 2) if has_vendor else round(bb * 0.42, 2)
             net = round(bb - ref - fba - cogs, 2)
-            if net < float(MIN_UNIT_NET_PROFIT):
+            if net < min_net_req:
                 continue
 
             roi = round((net / max(0.01, cogs)) * 100.0, 1)
-            if roi < 18.0:
+            if roi < (35.0 if has_vendor else 18.0):
                 continue
 
             pool = round(vel * net, 2)
             our_monthly_profit = round(our_share * net, 2)
-            if our_monthly_profit < float(MIN_MONTHLY_PROFIT_POOL):
+            if our_monthly_profit < min_pool_req:
                 continue
 
             vendor_label = vendor if has_vendor else "Unmapped (Needs Catalog Match)"
@@ -502,7 +552,7 @@ def post_batch_with_retry(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Push full qualified & modeled backlog to Google Sheets (v20.75)")
+    parser = argparse.ArgumentParser(description="Push full qualified & modeled backlog to Google Sheets (v20.76)")
     parser.add_argument("--batch-size", type=int, default=75, help="Rows per Apps Script webhook batch (capped at 75)")
     parser.add_argument("--max-modeled", type=int, default=10500, help="Maximum total leads to collect and push")
     parser.add_argument("--max-leads", type=int, default=None, help="Alias for --max-modeled from legacy callers")
@@ -535,7 +585,7 @@ def main():
 
         total = len(leads)
         print(
-            f"[INFO] Collected {total:,} high-velocity leads (>={MIN_MONTHLY_VELOCITY} u/mo & >=${MIN_MONTHLY_PROFIT_POOL:.0f}/mo pool, including MANUAL_REVIEW). "
+            f"[INFO] Collected {total:,} leads (verified >= {MIN_VERIFIED_VELOCITY} u/mo & >= ${MIN_VERIFIED_PROFIT_POOL:.0f}/mo pool). "
             f"Pushing in batches of {safe_batch_size} (purge_sheet={args.purge_sheet})...",
             flush=True,
         )
