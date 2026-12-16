@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """
-tools/auto_cross_catalog_matcher_daemon.py (v2.9 — Protected NEEDS_KEEPA_HYDRATION Staging)
-------------------------------------------------------------------------------------------
-Universal Cross-Catalog Matcher Daemon:
+tools/auto_cross_catalog_matcher_daemon.py (v3.0 — Cross-Catalog Matcher + Built-In Keepa Hydrator)
+---------------------------------------------------------------------------------------------------
+Universal Cross-Catalog Matcher & Keepa Hydration Daemon:
 - Dynamically loads all normalized distributor & manufacturer catalogs from
   data/catalogs/wholesale_catalogs/indexed/ (*.parquet / *.csv).
-- Falls back across `unit_cost` / `wholesale_cost` / `price` and `mpn_clean` / `mpn` / `sku` / `item_code`
-  so zero normalized catalogs load 0 SKUs due to column naming differences.
-- Extracts MPNs from both `candidate_cache.mpn` AND alphanumeric part tokens inside `title`.
-- Stages unhydrated catalog hits with protected status `NEEDS_KEEPA_HYDRATION` so startup
-  and sheet-push hygiene never prune them before Keepa hydration runs.
+- Normalizes all vendor aliases to exact Google Sheet distributor tab names.
+- Matches candidate_cache & catalog items via EXACT_UPC (GTIN-14) and BRAND_MPN using inclusive
+  distributor-tab thresholds (MIN_VERIFIED_VELOCITY = 30 u/mo, MIN_VERIFIED_NET_PROFIT = $2.50/u,
+  MIN_VERIFIED_PROFIT_POOL = $100.00/mo) so secondary distributor tabs never starve.
+- Automatically hydrates staged `NEEDS_KEEPA_HYDRATION` rows in batches of 100 via Keepa API
+  right after matching, promoting profitable hits directly to `ACTIVE` and updating `candidate_cache`.
+- Protects `PO #1 FINALIZED` and `REJECTED` rows from being overwritten.
 """
 
 import argparse
@@ -25,17 +27,21 @@ from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 import pandas as pd
+import requests
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 try:
-    from config import MIN_MONTHLY_VELOCITY, MIN_MONTHLY_PROFIT_POOL, MIN_UNIT_NET_PROFIT
+    from dotenv import load_dotenv
+    load_dotenv(ROOT_DIR / ".env")
 except Exception:
-    MIN_MONTHLY_VELOCITY = 60
-    MIN_MONTHLY_PROFIT_POOL = 500.00
-    MIN_UNIT_NET_PROFIT = 3.00
+    pass
+
+MIN_VERIFIED_VELOCITY = 30
+MIN_VERIFIED_NET_PROFIT = 2.50
+MIN_VERIFIED_PROFIT_POOL = 100.00
 
 logging.basicConfig(
     level=logging.INFO,
@@ -56,11 +62,58 @@ WHOLESALE_INDEXED = DATA_DIR / "catalogs" / "wholesale_catalogs" / "indexed"
 WHOLESALE_INDEXED.mkdir(parents=True, exist_ok=True)
 LOCK_FILE = Path("/tmp/cross_catalog_matcher.lock")
 
+VENDOR_ALIASES: Dict[str, str] = {
+    "EEDISTRIBUTION": "EE DISTRIBUTION",
+    "EE DISTRIBUTION": "EE DISTRIBUTION",
+    "JB": "JB TOOLS",
+    "JB TOOLS": "JB TOOLS",
+    "FRONTIER": "FRONTIER CO-OP",
+    "FRONTIER CO-OP": "FRONTIER CO-OP",
+    "FRONTIER COOP": "FRONTIER CO-OP",
+    "MARLO": "MARLO BEAUTY SUPPLY",
+    "MARLO BEAUTY": "MARLO BEAUTY SUPPLY",
+    "MARLO BEAUTY SUPPLY": "MARLO BEAUTY SUPPLY",
+    "MIDLAND": "MIDLAND METAL",
+    "MIDLAND METAL": "MIDLAND METAL",
+    "MOTION": "MOTION INDUSTRIES",
+    "MOTION INDUSTRIES": "MOTION INDUSTRIES",
+    "GLOBAL": "GLOBAL INDUSTRIAL",
+    "GLOBAL INDUSTRIAL": "GLOBAL INDUSTRIAL",
+    "MSC": "MSC DIRECT",
+    "MSC DIRECT": "MSC DIRECT",
+    "ATLANTIC": "ATLANTIC SPICE",
+    "ATLANTIC SPICE": "ATLANTIC SPICE",
+    "LOLLICUP": "LOLLICUPSTORE",
+    "LOLLICUPSTORE": "LOLLICUPSTORE",
+    "PETEDGE": "PETEDGE",
+    "IMPERIAL": "IMPERIAL DADE",
+    "IMPERIAL DADE": "IMPERIAL DADE",
+    "PRIME NATIONAL": "PRIME NATIONAL",
+    "CLEARBRAND": "CLEARBRAND",
+    "AFFIRMA": "AFFIRMA",
+    "CONTARMARKET": "CONTARMARKET",
+    "FASTENAL": "FASTENAL",
+    "FERGUSON": "FERGUSON",
+    "GRAINGER": "GRAINGER",
+    "ZORO": "ZORO",
+    "BCI": "BCI",
+}
+
 NOISE_MPN_TOKENS: Set[str] = {
     "PACK", "CASE", "COUNT", "SIZE", "INCH", "FEET", "OZ", "LB", "LBS",
     "10PK", "12PK", "24PK", "50PK", "100PK", "16OZ", "32OZ", "12OZ", "24OZ",
     "BLACK", "WHITE", "BLUE", "RED", "GREEN", "STEEL", "HEAVY", "DUTY",
 }
+
+
+def normalize_vendor_name(vendor: str) -> str:
+    if not vendor:
+        return ""
+    v = str(vendor).strip()
+    if re.match(r"^GRAINGER\s*\(", v, re.I):
+        return "GRAINGER"
+    v_up = re.sub(r"\s+", " ", v.upper()).strip()
+    return VENDOR_ALIASES.get(v_up, v_up)
 
 
 def normalize_gtin14(raw_val: Optional[object]) -> str:
@@ -148,6 +201,12 @@ def ensure_schema_and_backfill(conn: sqlite3.Connection) -> None:
         except sqlite3.OperationalError:
             pass
 
+    for raw_v, canonical_v in VENDOR_ALIASES.items():
+        cur.execute(
+            "UPDATE verified_deals SET vendor = ? WHERE UPPER(TRIM(COALESCE(vendor, ''))) = ? AND vendor != ?",
+            (canonical_v, raw_v, canonical_v),
+        )
+
     cur.execute("PRAGMA table_info(candidate_cache)")
     cc_cols = {r[1] for r in cur.fetchall()}
     if cc_cols:
@@ -223,7 +282,8 @@ def load_all_indexed_catalogs() -> Tuple[Dict[str, List[dict]], Dict[str, List[d
             if cost <= 0.01:
                 continue
 
-            vendor = str(r.get("vendor") or stem.replace("_normalized", "")).strip().upper()
+            raw_vendor = str(r.get("vendor") or stem.replace("_normalized", "")).strip()
+            vendor = normalize_vendor_name(raw_vendor)
             brand = str(r.get("brand") or vendor).strip()
             brand_clean = clean_token(brand)
             mpn_raw = str(r.get("mpn") or r.get("sku") or r.get("item_code") or "").strip()
@@ -315,6 +375,164 @@ def _build_verification_notes(
     return (prefix + math_str).strip()
 
 
+def _extract_keepa_price(stats: dict) -> float:
+    if not isinstance(stats, dict):
+        return 0.0
+    curr = stats.get("current") or []
+    avg90 = stats.get("avg90") or []
+    candidates = []
+    for arr in (curr, avg90):
+        for idx in (18, 1, 0, 10):
+            if isinstance(arr, list) and len(arr) > idx and isinstance(arr[idx], (int, float)) and arr[idx] > 0:
+                candidates.append(round(arr[idx] / 100.0, 2))
+                break
+    return min(candidates) if candidates else 0.0
+
+
+def hydrate_staged_keepa_leads(conn: sqlite3.Connection, max_asins: int = 300) -> int:
+    keepa_key = os.getenv("KEEPA_API_KEY", "").strip()
+    if not keepa_key:
+        logger.info("KEEPA_API_KEY not set; skipping Keepa hydration pass.")
+        return 0
+
+    cur = conn.cursor()
+    staged_rows = cur.execute("""
+        SELECT asin, title, brand, vendor, wholesale_cost, notes
+        FROM verified_deals
+        WHERE status = 'NEEDS_KEEPA_HYDRATION'
+          AND COALESCE(wholesale_cost, 0) > 0.05
+        ORDER BY updated_at DESC
+        LIMIT ?
+    """, (int(max_asins),)).fetchall()
+
+    if not staged_rows:
+        return 0
+
+    logger.info(f"Hydrating {len(staged_rows):,} NEEDS_KEEPA_HYDRATION leads via Keepa API...")
+    by_asin = {str(r["asin"]).strip().upper(): dict(r) for r in staged_rows if r["asin"]}
+    asins = list(by_asin.keys())
+    promoted = 0
+    pruned = 0
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    for i in range(0, len(asins), 100):
+        batch = asins[i : i + 100]
+        try:
+            resp = requests.get(
+                "https://api.keepa.com/product",
+                params={"key": keepa_key, "domain": 1, "asin": ",".join(batch), "stats": 90},
+                timeout=90,
+            )
+            if resp.status_code != 200:
+                logger.warning(f"Keepa hydration HTTP {resp.status_code}; pausing batch.")
+                time.sleep(10)
+                continue
+            data = resp.json()
+            tokens_left = data.get("tokensLeft")
+            products = data.get("products") or []
+            seen_in_batch = set()
+
+            for prod in products:
+                asin = str(prod.get("asin") or "").strip().upper()
+                if asin not in by_asin:
+                    continue
+                seen_in_batch.add(asin)
+                rec = by_asin[asin]
+                cogs = float(rec["wholesale_cost"] or 0.0)
+                stats = prod.get("stats") or {}
+
+                bb = _extract_keepa_price(stats)
+                curr = stats.get("current") or []
+                bsr = int(curr[3]) if (isinstance(curr, list) and len(curr) > 3 and isinstance(curr[3], (int, float)) and curr[3] > 0) else 0
+                d90 = int(stats.get("salesRankDrops90") or 0)
+                msold = int(prod.get("monthlySold") or 0)
+                vel = msold if msold > 0 else (max(1, round((d90 / 3.0) * 1.15)) if d90 > 0 else 0)
+
+                fba_offers = int(stats.get("offerCountFBA") or 0)
+                fbm_offers = int(stats.get("offerCountFBM") or 0)
+                total_sellers = max(2, fba_offers + fbm_offers)
+                our_share = max(1, round(vel / float(total_sellers + 1)))
+
+                fba_fees_obj = prod.get("fbaFees") or {}
+                fba_fee = round(float(fba_fees_obj.get("pickAndPackFee") or 0) / 100.0, 2) if isinstance(fba_fees_obj, dict) else 0.0
+                if fba_fee <= 0.50:
+                    fba_fee = round(min(7.50, max(3.68, bb * 0.16)), 2) if bb > 0 else 4.25
+                ref_pct = float(prod.get("referralFeePercent") or 15.0)
+                if ref_pct > 1.0:
+                    ref_pct /= 100.0
+
+                title = str(prod.get("title") or rec.get("title") or "").strip()[:180]
+                brand = str(prod.get("brand") or rec.get("brand") or "").strip()
+
+                if bb < 12.0 or vel < int(MIN_VERIFIED_VELOCITY):
+                    cur.execute(
+                        "UPDATE verified_deals SET status = 'LOW_VELOCITY_PRUNED', buy_box_price = ?, sales_rank = ?, monthly_velocity = ?, updated_at = ? WHERE asin = ?",
+                        (bb, bsr, vel, now_iso, asin),
+                    )
+                    pruned += 1
+                    continue
+
+                net_profit = round(bb - (bb * ref_pct) - fba_fee - cogs, 2)
+                roi_pct = round((net_profit / max(0.01, cogs)) * 100.0, 2)
+                monthly_pool = round(vel * net_profit, 2)
+                your_pool = round(our_share * net_profit, 2)
+
+                if net_profit < float(MIN_VERIFIED_NET_PROFIT) or roi_pct < 30.0 or your_pool < float(MIN_VERIFIED_PROFIT_POOL):
+                    cur.execute(
+                        "UPDATE verified_deals SET status = 'LOW_VELOCITY_PRUNED', buy_box_price = ?, net_profit = ?, roi_pct = ?, roi_percent = ?, sales_rank = ?, monthly_velocity = ?, monthly_profit_pool = ?, updated_at = ? WHERE asin = ?",
+                        (bb, net_profit, roi_pct, roi_pct, bsr, vel, monthly_pool, now_iso, asin),
+                    )
+                    pruned += 1
+                    continue
+
+                clean_notes = str(rec.get("notes") or "").replace("[NEEDS KEEPA VELOCITY CHECK]", "").strip()
+                clean_notes = f"Your Pool: ${your_pool:.2f}/mo | {clean_notes}"
+
+                cur.execute("""
+                    UPDATE verified_deals
+                    SET title = COALESCE(NULLIF(?, ''), title),
+                        brand = COALESCE(NULLIF(?, ''), brand),
+                        buy_box_price = ?,
+                        net_profit = ?,
+                        roi_pct = ?,
+                        roi_percent = ?,
+                        sales_rank = ?,
+                        monthly_velocity = ?,
+                        monthly_profit_pool = ?,
+                        notes = ?,
+                        status = 'ACTIVE',
+                        updated_at = ?
+                    WHERE asin = ?
+                """, (title, brand, bb, net_profit, roi_pct, roi_pct, bsr, vel, monthly_pool, clean_notes, now_iso, asin))
+
+                cur.execute("""
+                    UPDATE candidate_cache
+                    SET current_bb = ?, avg90_bb = ?, sales_rank = ?, drops_90 = ?, monthly_sold = ?,
+                        fba_fee = ?, num_sellers = ?, status = 'ACTIVE'
+                    WHERE UPPER(TRIM(asin)) = ?
+                """, (bb, bb, bsr, d90, vel, fba_fee, total_sellers, asin))
+                promoted += 1
+
+            for missing_asin in set(batch) - seen_in_batch:
+                cur.execute(
+                    "UPDATE verified_deals SET status = 'LOW_VELOCITY_PRUNED', updated_at = ? WHERE asin = ?",
+                    (now_iso, missing_asin),
+                )
+                pruned += 1
+
+            conn.commit()
+            if isinstance(tokens_left, (int, float)) and tokens_left < 150:
+                logger.info(f"Keepa tokens low ({tokens_left}); pausing hydration until next cycle.")
+                break
+            time.sleep(2.0)
+        except Exception as e:
+            logger.warning(f"Keepa hydration batch error: {e}")
+            time.sleep(5.0)
+
+    logger.info(f"Keepa hydration pass finished: {promoted:,} promoted to ACTIVE | {pruned:,} pruned below floor.")
+    return promoted
+
+
 def run_cross_catalog_match() -> int:
     if not os.path.exists(DB_PATH):
         logger.error(f"Database not found at {DB_PATH}")
@@ -346,11 +564,16 @@ def run_cross_catalog_match() -> int:
         cur.execute("SELECT asin FROM rejected_asins")
         rejected_set = {str(r["asin"]).strip().upper() for r in cur.fetchall() if r["asin"]}
 
-        cur.execute("SELECT asin, status FROM verified_deals")
+        protected_finalized: Set[str] = set()
+        cur.execute("SELECT asin, status, notes FROM verified_deals")
         for r in cur.fetchall():
             a = str(r["asin"] or "").strip().upper()
-            if str(r["status"] or "").upper() in ("REJECTED", "BLOCKED_IP_BRAND"):
+            st = str(r["status"] or "").upper()
+            nt = str(r["notes"] or "").upper()
+            if st in ("REJECTED", "BLOCKED_IP_BRAND"):
                 rejected_set.add(a)
+            elif "FINALIZED" in st or "FINALIZED" in nt:
+                protected_finalized.add(a)
 
         cur.execute("PRAGMA table_info(candidate_cache)")
         cand_cols = {row["name"] for row in cur.fetchall()}
@@ -396,7 +619,7 @@ def run_cross_catalog_match() -> int:
 
         for row in cur.fetchall():
             asin = str(row["asin"] or "").strip().upper()
-            if len(asin) != 10 or asin in rejected_set:
+            if len(asin) != 10 or asin in rejected_set or asin in protected_finalized:
                 continue
 
             title = str(row["title"] or "").strip()
@@ -410,7 +633,7 @@ def run_cross_catalog_match() -> int:
             is_unhydrated = (ms == 0 and d90 == 0 and bb <= 0.0)
             vel = ms if ms > 0 else (max(1, round((d90 / 3.0) * 1.15)) if d90 > 0 else 0)
 
-            if not is_unhydrated and vel > 0 and vel < int(MIN_MONTHLY_VELOCITY):
+            if not is_unhydrated and vel > 0 and vel < int(MIN_VERIFIED_VELOCITY):
                 skipped_low_velocity += 1
                 continue
 
@@ -468,14 +691,14 @@ def run_cross_catalog_match() -> int:
                         ref_pct /= 100.0
                     fba_fee = float(row["fba_fee"] or 0.0) or max(3.50, bb * 0.18)
                     net_profit = round(bb - (bb * ref_pct) - fba_fee - bundle_cogs, 2)
-                    if net_profit < float(MIN_UNIT_NET_PROFIT):
+                    if net_profit < float(MIN_VERIFIED_NET_PROFIT):
                         continue
                     roi_pct = round((net_profit / bundle_cogs) * 100.0, 2)
-                    if roi_pct < 15.0 or roi_pct > 350.0:
+                    if roi_pct < 25.0 or roi_pct > 350.0:
                         continue
                 else:
-                    net_profit = round(float(MIN_UNIT_NET_PROFIT), 2)
-                    roi_pct = 30.0
+                    net_profit = round(float(MIN_VERIFIED_NET_PROFIT), 2)
+                    roi_pct = 35.0
 
                 if best_offer is None or net_profit > best_offer["net_profit"]:
                     best_offer = {
@@ -491,13 +714,17 @@ def run_cross_catalog_match() -> int:
             if not best_offer:
                 continue
 
+            total_sellers = max(2, int(row["num_sellers"] or 2))
+            our_share = max(1, round(vel / float(total_sellers + 1))) if vel > 0 else 0
             monthly_pool = round(vel * best_offer["net_profit"], 2) if vel > 0 else 0.0
-            if vel > 0 and monthly_pool < float(MIN_MONTHLY_PROFIT_POOL):
+            your_pool = round(our_share * best_offer["net_profit"], 2) if vel > 0 else 0.0
+
+            if vel > 0 and your_pool < float(MIN_VERIFIED_PROFIT_POOL):
                 skipped_low_velocity += 1
                 continue
 
             rank = int(row["sales_rank"] or 0)
-            target_status = "ACTIVE" if (vel >= int(MIN_MONTHLY_VELOCITY) and bb >= 12.0) else "NEEDS_KEEPA_HYDRATION"
+            target_status = "ACTIVE" if (vel >= int(MIN_VERIFIED_VELOCITY) and bb >= 12.0) else "NEEDS_KEEPA_HYDRATION"
             if target_status == "NEEDS_KEEPA_HYDRATION":
                 unhydrated_queued += 1
 
@@ -535,7 +762,10 @@ def run_cross_catalog_match() -> int:
                     monthly_profit_pool = MAX(excluded.monthly_profit_pool, COALESCE(verified_deals.monthly_profit_pool, 0)),
                     notes = excluded.notes,
                     direct_url = COALESCE(NULLIF(excluded.direct_url, ''), verified_deals.direct_url),
-                    status = CASE WHEN verified_deals.status = 'REJECTED' THEN 'REJECTED' ELSE excluded.status END,
+                    status = CASE
+                        WHEN verified_deals.status IN ('REJECTED', 'BLOCKED_IP_BRAND', 'PO #1 FINALIZED') THEN verified_deals.status
+                        ELSE excluded.status
+                    END,
                     updated_at = excluded.updated_at
             """, (
                 asin,
@@ -566,11 +796,15 @@ def run_cross_catalog_match() -> int:
             matched_updates += 1
 
         conn.commit()
-        conn.close()
         logger.info(
             f"Cross-catalog match pass complete: {matched_updates:,} matches upserted "
             f"({unhydrated_queued:,} staged in NEEDS_KEEPA_HYDRATION | skipped {skipped_low_velocity:,} low-velocity)."
         )
+
+        # Immediately hydrate staged NEEDS_KEEPA_HYDRATION leads so secondary distributors turn ACTIVE
+        hydrate_staged_keepa_leads(conn, max_asins=400)
+
+        conn.close()
         return matched_updates
     finally:
         try:
@@ -581,7 +815,7 @@ def run_cross_catalog_match() -> int:
 
 
 def run_daemon(interval_seconds: int = 1800) -> None:
-    logger.info(f"Auto Cross-Catalog Matcher Daemon v2.9 ACTIVE (interval: {interval_seconds}s)...")
+    logger.info(f"Auto Cross-Catalog Matcher & Hydrator Daemon v3.0 ACTIVE (interval: {interval_seconds}s)...")
     while True:
         try:
             run_cross_catalog_match()
@@ -594,8 +828,8 @@ def run_daemon(interval_seconds: int = 1800) -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Universal Cross-Catalog Matcher Daemon v2.9")
-    parser.add_argument("--run-once", action="store_true", help="Run a single match pass and exit")
+    parser = argparse.ArgumentParser(description="Universal Cross-Catalog Matcher & Keepa Hydrator Daemon v3.0")
+    parser.add_argument("--run-once", action="store_true", help="Run a single match + hydration pass and exit")
     parser.add_argument("--interval", type=int, default=1800, help="Loop interval in seconds")
     args = parser.parse_args()
 
