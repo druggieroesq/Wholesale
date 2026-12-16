@@ -2,25 +2,28 @@
 """
 tools/ungating_and_coverage_bot.py
 ----------------------------------
-South Florida Zero-Loss Ungating & Distributor Coverage Analyzer (v1.1):
-- Evaluates all gated brands across active indexed distributors (MSC Direct, Midland Metal,
-  Zoro, Prime National, Frontier, BCI, Affirma, Marlo Beauty, Contour, JB Tools, EE Distribution,
-  Grainger, and Contarmarket) in SQLite `verified_deals`.
-- Calculates exact 10-unit wholesale invoice capital vs. projected net recovery (zero-loss
-  breakeven/profit check) and ranks brands by unlocked monthly profit pool.
+South Florida Zero-Loss Ungating & Distributor Coverage Analyzer (v1.2):
+- Evaluates all gated brands across active indexed distributors in SQLite `verified_deals`.
+- Enforces NFD-normalized sub-brand IP blocklist matching (aligned with Code.gs & push_full_backlog_to_sheet.py v20.83).
+- Excludes QUARANTINED_PACK_CHECK / reverify_queue rows so flagged pack-size mismatches are never used as unlock anchors.
+- Supports true zero-loss break-even unlock anchors (net_profit >= $0.00) with South Florida will-call prioritization
+  (Fastenal Margate/Miramar/Miami, Midland Metal, Contarmarket Doral, Prime National, BCI, Affirma, Marlo Beauty).
 - Persists JSON + Markdown battle plans to `/app/data/reports/`.
 """
 
+import argparse
+import json
+import logging
 import os
 import re
-import sys
-import json
 import sqlite3
-import logging
-import argparse
-from pathlib import Path
-from datetime import datetime, timezone
+import sys
+import unicodedata
 from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Set
+
 from dotenv import load_dotenv
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -31,7 +34,7 @@ load_dotenv(ROOT_DIR / ".env", override=True)
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] UngatingBot: %(message)s"
+    format="%(asctime)s [%(levelname)s] UngatingBot: %(message)s",
 )
 logger = logging.getLogger("UngatingBot")
 
@@ -52,22 +55,64 @@ OUT_JSON = REPORTS_DIR / "ungating_battle_plan.json"
 OUT_MD = REPORTS_DIR / "ungating_battle_plan.md"
 
 SOUTH_FL_LOCAL_VENDORS = {
-    "CONTARMARKET", "PRIME NATIONAL", "BCI", "AFFIRMA", "CONTOUR", "MARLO BEAUTY"
+    "CONTARMARKET",
+    "PRIME NATIONAL",
+    "BCI",
+    "AFFIRMA",
+    "MARLO BEAUTY",
+    "MARLO BEAUTY SUPPLY",
+    "FASTENAL",
+    "MIDLAND METAL",
 }
 
 
-def load_blocked_brands() -> set:
-    if not BLOCKLIST_PATH.exists():
-        return set()
-    try:
-        raw = json.loads(BLOCKLIST_PATH.read_text(encoding="utf-8"))
-        items = raw if isinstance(raw, list) else raw.get("brands", [])
-        return {str(b).upper().strip() for b in items if b}
-    except Exception:
-        return set()
+def norm_brand(text: Any) -> str:
+    s = unicodedata.normalize("NFKD", str(text or ""))
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+    s = s.upper().replace("'", "").replace("’", "").replace(".", "")
+    s = re.sub(r"[^A-Z0-9&+\s-]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
 
 
-def run_ungating_analysis(min_net_per_unit: float = 2.50, max_invoice_budget: float = 650.0) -> dict:
+def load_blocked_brands() -> Set[str]:
+    blocked: Set[str] = set()
+    for p in (BLOCKLIST_PATH, ROOT_DIR / "data" / "ip_blocklist.json"):
+        if not p.exists():
+            continue
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                blocked |= {norm_brand(b) for b in raw if isinstance(b, str) and b.strip()}
+            elif isinstance(raw, dict):
+                blocked |= {norm_brand(b) for b in raw.get("permanent_blocks", []) if b}
+                blocked |= {norm_brand(b) for b in raw.get("blocked_brands", []) if b}
+                for entry in raw.get("brands", []):
+                    if isinstance(entry, str) and entry.strip():
+                        blocked.add(norm_brand(entry))
+                    elif isinstance(entry, dict) and entry.get("status") == "PERMANENT_BLOCK":
+                        blocked.add(norm_brand(entry.get("brand", "")))
+        except Exception:
+            pass
+    return {b for b in blocked if b}
+
+
+def is_brand_blocked(brand: Any, blocked: Set[str]) -> bool:
+    b = norm_brand(brand)
+    if not b:
+        return True
+    if b in blocked:
+        return True
+    for blk in blocked:
+        if len(blk) >= 5 and (b == blk or b.startswith(blk + " ") or (" " + blk) in b):
+            return True
+    return False
+
+
+def run_ungating_analysis(
+    min_net_per_unit: float = 0.00,
+    max_invoice_budget: float = 650.0,
+    min_our_share_velocity: float = 15.0,
+) -> dict:
     if not os.path.exists(DB_PATH):
         raise FileNotFoundError(f"Database not found at {DB_PATH}")
 
@@ -79,8 +124,19 @@ def run_ungating_analysis(min_net_per_unit: float = 2.50, max_invoice_budget: fl
     conn.execute("PRAGMA busy_timeout = 60000")
     cur = conn.cursor()
 
-    cur.execute("SELECT asin FROM rejected_asins")
-    rejected_asins = {str(r["asin"]).strip().upper() for r in cur.fetchall() if r["asin"]}
+    rejected_asins = set()
+    try:
+        cur.execute("SELECT asin FROM rejected_asins")
+        rejected_asins = {str(r["asin"]).strip().upper() for r in cur.fetchall() if r["asin"]}
+    except Exception:
+        pass
+
+    quarantined_asins = set()
+    try:
+        cur.execute("SELECT asin FROM reverify_queue WHERE COALESCE(resolved, 0) = 0")
+        quarantined_asins = {str(r["asin"]).strip().upper() for r in cur.fetchall() if r["asin"]}
+    except Exception:
+        pass
 
     cur.execute("PRAGMA table_info(candidate_cache)")
     cc_cols = {r["name"] for r in cur.fetchall()}
@@ -114,7 +170,9 @@ def run_ungating_analysis(min_net_per_unit: float = 2.50, max_invoice_budget: fl
         {join_sql}
         WHERE COALESCE(v.wholesale_cost, 0) > 0.10
           AND COALESCE(v.net_profit, 0) >= ?
-          AND UPPER(TRIM(COALESCE(v.status, 'ACTIVE'))) NOT IN ('REJECTED', 'BLOCKED_IP_BRAND')
+          AND UPPER(TRIM(COALESCE(v.status, 'ACTIVE'))) NOT IN (
+              'REJECTED', 'BLOCKED_IP_BRAND', 'DISMISSED', 'QUARANTINED_PACK_CHECK'
+          )
     """, (min_net_per_unit,))
 
     brand_groups = defaultdict(list)
@@ -122,16 +180,15 @@ def run_ungating_analysis(min_net_per_unit: float = 2.50, max_invoice_budget: fl
 
     for r in cur.fetchall():
         asin = str(r["asin"] or "").strip().upper()
-        if len(asin) != 10 or asin in rejected_asins:
+        if len(asin) != 10 or asin in rejected_asins or asin in quarantined_asins:
             continue
 
         vendor = str(r["vendor"] or "").strip()
-        if not vendor or vendor.startswith("TARGET BRAND:") or "UNMAPPED" in vendor:
+        if not vendor or vendor.startswith("TARGET BRAND:") or "UNMAPPED" in vendor or "CONTOUR" in vendor:
             continue
 
         brand = str(r["brand"] or "").strip()
-        brand_up = brand.upper()
-        if not brand or brand_up in blocked_brands:
+        if is_brand_blocked(brand, blocked_brands):
             continue
 
         ws = float(r["wholesale_cost"] or 0.0)
@@ -141,7 +198,8 @@ def run_ungating_analysis(min_net_per_unit: float = 2.50, max_invoice_budget: fl
         vel = max(1, int(r["monthly_velocity"] or 5))
         pool = float(r["monthly_profit_pool"] or (vel * net))
         sellers = min(4, max(1, int(r["num_sellers"] or 2)))
-        your_share = round((vel / sellers) * net, 2)
+        our_share_units = round(vel / sellers, 1)
+        your_share = round(our_share_units * net, 2)
 
         status_up = str(r["status"] or "")
         notes_up = str(r["notes"] or "").upper()
@@ -164,7 +222,7 @@ def run_ungating_analysis(min_net_per_unit: float = 2.50, max_invoice_budget: fl
             vc["gated"] += 1
 
         if not is_ungated:
-            brand_groups[brand_up].append({
+            brand_groups[norm_brand(brand)].append({
                 "asin": asin,
                 "brand": brand,
                 "title": str(r["title"] or "").strip(),
@@ -176,20 +234,30 @@ def run_ungating_analysis(min_net_per_unit: float = 2.50, max_invoice_budget: fl
                 "net_profit": round(net, 2),
                 "roi_pct": round(roi, 1),
                 "monthly_velocity": vel,
+                "our_share_units": our_share_units,
                 "monthly_profit_pool": round(pool, 2),
                 "your_share_pool": your_share,
                 "ten_unit_invoice_cost": round(ws * 10.0, 2),
                 "ten_unit_net_profit": round(net * 10.0, 2),
                 "direct_url": str(r["direct_url"] or "").strip(),
-                "south_fl_priority": vendor in SOUTH_FL_LOCAL_VENDORS,
+                "south_fl_priority": any(v in vendor for v in SOUTH_FL_LOCAL_VENDORS),
+                "fast_sellthrough": our_share_units >= min_our_share_velocity,
             })
 
     conn.close()
 
     ranked_brands = []
-    for brand_up, items in brand_groups.items():
-        # Pick cheapest zero-loss 10-unit candidate ASIN to generate the distributor invoice
-        items_by_cost = sorted(items, key=lambda x: (0 if x["south_fl_priority"] else 1, x["ten_unit_invoice_cost"], -x["net_profit"]))
+    for _, items in brand_groups.items():
+        # Prefer South FL local will-call + fast sell-through (>=15 u/mo share) + cheapest 10-unit zero-loss invoice
+        items_by_cost = sorted(
+            items,
+            key=lambda x: (
+                0 if x["south_fl_priority"] else 1,
+                0 if x["fast_sellthrough"] else 1,
+                x["ten_unit_invoice_cost"],
+                -x["net_profit"],
+            ),
+        )
         anchor = items_by_cost[0]
         if anchor["ten_unit_invoice_cost"] > max_invoice_budget:
             continue
@@ -210,6 +278,7 @@ def run_ungating_analysis(min_net_per_unit: float = 2.50, max_invoice_budget: fl
             "anchor_vendor": anchor["vendor"],
             "anchor_title": anchor["title"][:110],
             "anchor_upc_mpn": anchor["upc"] or anchor["mpn"] or anchor["asin"],
+            "anchor_our_share_units": anchor["our_share_units"],
             "ten_unit_invoice_cost": anchor["ten_unit_invoice_cost"],
             "ten_unit_net_profit": anchor["ten_unit_net_profit"],
             "anchor_roi_pct": anchor["roi_pct"],
@@ -243,7 +312,7 @@ def run_ungating_analysis(min_net_per_unit: float = 2.50, max_invoice_budget: fl
     OUT_JSON.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
     md_lines = [
-        "# South Florida Zero-Loss Ungating & Distributor Coverage Plan",
+        "# South Florida Zero-Loss Ungating & Distributor Coverage Plan (v1.2)",
         f"Generated: {report['generated_utc']}",
         "",
         "## 1. Active Distributor Coverage",
@@ -259,14 +328,14 @@ def run_ungating_analysis(min_net_per_unit: float = 2.50, max_invoice_budget: fl
     md_lines.extend([
         "",
         "## 2. Top Zero-Loss 10-Unit Brand Unlocks",
-        "| Rank | Brand | Vendor | Gated SKUs | 10-Unit Invoice | 10-Unit Net Profit | Unlocked Your Share | Anchor ASIN |",
-        "|---:|---|---|---:|---:|---:|---:|---|",
+        "| Rank | Brand | Vendor | Gated SKUs | 10-Unit Invoice | 10-Unit Net Profit | Share Vel | Unlocked Your Share | Anchor ASIN |",
+        "|---:|---|---|---:|---:|---:|---:|---:|---|",
     ])
     for idx, b in enumerate(ranked_brands[:25], 1):
         md_lines.append(
             f"| {idx} | {b['brand']} | {b['anchor_vendor']} | {b['gated_sku_count']} | "
             f"${b['ten_unit_invoice_cost']:,.2f} | +${b['ten_unit_net_profit']:,.2f} | "
-            f"${b['unlocked_your_share']:,.2f}/mo | `{b['anchor_asin']}` |"
+            f"{b['anchor_our_share_units']}/mo | ${b['unlocked_your_share']:,.2f}/mo | `{b['anchor_asin']}` |"
         )
 
     OUT_MD.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
@@ -278,15 +347,20 @@ def run_ungating_analysis(min_net_per_unit: float = 2.50, max_invoice_budget: fl
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="South Florida Zero-Loss Ungating & Coverage Analyzer")
-    parser.add_argument("--min-net", type=float, default=2.50, help="Minimum net profit per unit ($)")
+    parser = argparse.ArgumentParser(description="South Florida Zero-Loss Ungating & Coverage Analyzer (v1.2)")
+    parser.add_argument("--min-net", type=float, default=0.00, help="Minimum net profit per unit ($, default 0.00 break-even)")
     parser.add_argument("--max-invoice", type=float, default=650.0, help="Max 10-unit invoice cost ($)")
+    parser.add_argument("--min-share-vel", type=float, default=15.0, help="Preferred min monthly share velocity (units/mo)")
     args = parser.parse_args()
-    res = run_ungating_analysis(min_net_per_unit=args.min_net, max_invoice_budget=args.max_invoice)
+    res = run_ungating_analysis(
+        min_net_per_unit=args.min_net,
+        max_invoice_budget=args.max_invoice,
+        min_our_share_velocity=args.min_share_vel,
+    )
     print(f"Distributors Indexed: {len(res['distributor_coverage'])} | Zero-Loss Brands Ranked: {res['total_zero_loss_brands']}")
     for idx, b in enumerate(res["top_ungating_targets"][:15], 1):
         print(
             f"  #{idx:<2} {b['brand']:<24} | {b['anchor_vendor']:<15} | {b['gated_sku_count']:>3} SKUs | "
             f"10u Inv: ${b['ten_unit_invoice_cost']:>6.2f} (+${b['ten_unit_net_profit']:>5.2f} net) | "
-            f"Unlocks: ${b['unlocked_your_share']:>9,.2f}/mo | ASIN {b['anchor_asin']}"
+            f"Share: {b['anchor_our_share_units']:>4.1f}/mo | Unlocks: ${b['unlocked_your_share']:>9,.2f}/mo | ASIN {b['anchor_asin']}"
         )
