@@ -1,24 +1,17 @@
 #!/usr/bin/env python3
 """
-tools/ingest_bci_catalog.py (v3.2 — Direct Parquet Index + DB Queue + Synchronous Matcher & Sheets Sync)
-----------------------------------------------------------------------------------------------------------
+tools/ingest_bci_catalog.py (v3.4 — Unified ip_blocklist.json Auto-Merge + Parquet Index + Auto-Sync)
+-----------------------------------------------------------------------------------------------------
 Dedicated BCI Full Inventory Parser & Normalizer ('Inven5Full' schema):
-- Reads BCI Full Inventory with Pricing *.xlsx (sheet 'Inven5Full')
-- Maps exact BCI columns:
-  - UPC12 / UPC10 -> normalized 12-digit UPC & 14-digit GTIN14 keys (`upc`, `gtin14`, `upc_gtin14`)
-  - MFGNUMBER / ITEM -> normalized manufacturer part number (`mpn`, `mpn_clean`, `clean_mpn`) + BCI item number
-  - PRICE / DEALERPRICE -> exact unit wholesale cost (uses lowest active positive tier price)
-  - STD / CASEQTY / QTYONHAND / WEIGHT / ACTIVERECORDCODE
-- Filters out:
-  - Inactive records (ACTIVERECORDCODE != 'A')
-  - Store displays / empty racks (STD == 'DS' or 'DISPLAY' in description)
-  - Zero-stock items (QTYONHAND < min_qty_on_hand)
-  - Heavy/oversize items (> 10.0 lbs standard-size ceiling)
-  - NFD-normalized IP-blacklisted brands (permanent_blocks + structured entries)
-- Generates direct `https://www.bcidist.com/search?q=...` lookup URLs (`direct_url`), writes
-  `BCI_Catalog.csv`, `bci_normalized_index.csv`, `bci_normalized.csv`, and `bci_normalized.parquet`
-  to `indexed/`, registers SKUs in SQLite `catalog_ingest_queue`, and synchronously triggers
-  `auto_cross_catalog_matcher_daemon.py --run-once` + `push_full_backlog_to_sheet.py --batch-size 75`.
+- Reads ONLY `data/ip_blocklist.json` (no separate BCI JSON file). Whenever an E-Com restriction
+  workbook (`*E-Com*Restricted*.xlsx`) is present in `data/catalogs/` or `data/`, automatically
+  merges all 3rd-party/Amazon-restricted brands and vendor IDs directly into `data/ip_blocklist.json`.
+- Purges any previously matched restricted deals in SQLite `verified_deals` (`BLOCKED_IP_BRAND`).
+- Maps exact BCI columns (`UPC12`/`UPC10`, `MFGNUMBER`/`ITEM`, `PRICE`/`DEALERPRICE`, `QTYONHAND`, `WEIGHT`),
+  generates direct `https://www.bcidist.com/search?q=...` URLs, writes `BCI_Catalog.csv`,
+  `bci_normalized_index.csv`, `bci_normalized.csv`, and `bci_normalized.parquet` to `indexed/`,
+  registers SKUs in `catalog_ingest_queue`, and runs `auto_cross_catalog_matcher_daemon.py` +
+  `push_full_backlog_to_sheet.py --batch-size 75`.
 """
 
 import argparse
@@ -35,7 +28,7 @@ import unicodedata
 import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List, Set, Tuple
 
 import pandas as pd
 from dotenv import load_dotenv
@@ -64,47 +57,217 @@ DB_PATH = os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db"))
 CATALOG_DIR = DATA_DIR / "catalogs"
 INCOMING_DIR = CATALOG_DIR / "wholesale_catalogs" / "incoming"
 INDEXED_DIR = CATALOG_DIR / "wholesale_catalogs" / "indexed"
-PRIMARY_IP_FILE = DATA_DIR / "ip_blocklist.json"
+PRIMARY_IP_FILE = Path(os.getenv("IP_BLOCKLIST_PATH", str(DATA_DIR / "ip_blocklist.json")))
 INGEST_LOCK = Path("/tmp/ingest_bci.lock")
+
+RESTRICTED_SUBBRAND_LINES: Set[str] = {
+    "ROUDYBUSH",
+    "AQUAVITRO",
+    "CONTOUR CRATES",
+    "TROPICAL CARNIVAL",
+}
 
 
 def norm_brand(text: Any) -> str:
     s = unicodedata.normalize("NFKD", str(text or ""))
     s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
     s = s.upper().replace("'", "").replace("’", "").replace(".", "")
+    s = re.sub(r"\s{2,}[A-Z0-9]$", "", s.strip())
     s = re.sub(r"[^A-Z0-9&+\s-]", " ", s)
     return re.sub(r"\s+", " ", s).strip()
 
 
-def load_blocked_brands() -> Set[str]:
-    blocked: Set[str] = set()
+def merge_restriction_sheet_into_ip_blocklist(ip_path: Path) -> None:
+    """
+    If a vendor E-Com restriction workbook (*E-Com*Restricted*.xlsx) is found in data/catalogs/
+    or data/, merges all restricted brands and vendor numbers directly into `data/ip_blocklist.json`.
+    """
+    workbooks: List[Path] = []
+    for search_dir in (CATALOG_DIR, DATA_DIR):
+        if search_dir.exists():
+            workbooks.extend(search_dir.rglob("*E-Com*Restricted*.xlsx"))
+    if not workbooks:
+        return
+
+    existing_raw: Dict[str, Any] = {}
+    if ip_path.exists():
+        try:
+            loaded = json.loads(ip_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(loaded, dict):
+                existing_raw = loaded
+            elif isinstance(loaded, list):
+                existing_raw = {"permanent_blocks": loaded, "brands": []}
+        except Exception:
+            existing_raw = {}
+
+    perm_blocks: Set[str] = {
+        norm_brand(b)
+        for b in existing_raw.get("permanent_blocks", [])
+        if isinstance(b, str) and b.strip()
+    }
+    vendor_nums: Set[str] = {
+        re.sub(r"\D", "", str(v))
+        for v in existing_raw.get("bci_restricted_vendor_numbers", [])
+        if re.sub(r"\D", "", str(v))
+    }
+
+    existing_entries: List[Dict[str, Any]] = []
+    seen_entry_brands: Set[str] = set()
+    for entry in existing_raw.get("brands", []):
+        if isinstance(entry, dict):
+            b_norm = norm_brand(entry.get("brand", ""))
+            if b_norm:
+                perm_blocks.add(b_norm)
+                if b_norm not in seen_entry_brands:
+                    seen_entry_brands.add(b_norm)
+                    existing_entries.append(entry)
+        elif isinstance(entry, str) and entry.strip():
+            b_norm = norm_brand(entry)
+            perm_blocks.add(b_norm)
+
+    added_brands = 0
+    for wb in workbooks:
+        try:
+            rdf = pd.read_excel(wb, sheet_name=0, dtype=str)
+            for _, r in rdf.iterrows():
+                v_raw = str(r.get("Vendor Name") or "").strip()
+                v_num = re.sub(r"\D", "", str(r.get("Vendor #") or ""))
+                note = str(r.get("Notes") or "").strip()
+                n_low = note.lower()
+                if not v_raw or n_low in ("no restrictions", "no wal mart", ""):
+                    continue
+
+                if "roudybush" in n_low:
+                    targets = ["ROUDYBUSH"]
+                elif "aquavitro" in n_low:
+                    targets = ["AQUAVITRO"]
+                elif "contour crates" in n_low:
+                    targets = ["CONTOUR CRATES"]
+                elif "tropical carnival" in n_low:
+                    targets = ["TROPICAL CARNIVAL"]
+                else:
+                    targets = [norm_brand(v_raw)]
+                    if v_num:
+                        vendor_nums.add(v_num)
+
+                for t_brand in targets:
+                    if not t_brand:
+                        continue
+                    if t_brand not in perm_blocks:
+                        perm_blocks.add(t_brand)
+                        added_brands += 1
+                    if t_brand not in seen_entry_brands:
+                        seen_entry_brands.add(t_brand)
+                        existing_entries.append({
+                            "brand": t_brand,
+                            "status": "PERMANENT_BLOCK",
+                            "source": wb.name,
+                            "reason": f"3rd-Party Restricted: {note}",
+                        })
+        except Exception as exc:
+            logger.warning(f"Restriction workbook merge notice ({wb.name}): {exc}")
+
+    if added_brands > 0:
+        existing_raw["version"] = datetime.now(timezone.utc).strftime("%Y.%m.%d")
+        existing_raw["permanent_blocks"] = sorted(perm_blocks)
+        existing_raw["bci_restricted_vendor_numbers"] = sorted(vendor_nums)
+        existing_raw["brands"] = sorted(existing_entries, key=lambda x: str(x.get("brand", "")))
+        ip_path.parent.mkdir(parents=True, exist_ok=True)
+        ip_path.write_text(json.dumps(existing_raw, indent=2), encoding="utf-8")
+        logger.info(f"Merged +{added_brands} restricted brands into unified {ip_path} (total={len(perm_blocks)}).")
+
+
+def load_unified_ip_blocklist() -> Tuple[Set[str], Set[str]]:
+    merge_restriction_sheet_into_ip_blocklist(PRIMARY_IP_FILE)
+
+    blocked_brands: Set[str] = set(RESTRICTED_SUBBRAND_LINES)
+    blocked_vendor_nums: Set[str] = set()
+
     for p in (PRIMARY_IP_FILE, ROOT_DIR / "data" / "ip_blocklist.json"):
         if not p.exists():
             continue
         try:
-            raw = json.loads(p.read_text(encoding="utf-8"))
+            raw = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
             if isinstance(raw, list):
-                blocked |= {norm_brand(b) for b in raw if isinstance(b, str) and b}
+                blocked_brands |= {norm_brand(b) for b in raw if isinstance(b, str) and b.strip()}
             elif isinstance(raw, dict):
-                blocked |= {norm_brand(b) for b in raw.get("permanent_blocks", []) if b}
+                blocked_brands |= {norm_brand(b) for b in raw.get("permanent_blocks", []) if isinstance(b, str) and b.strip()}
+                blocked_vendor_nums |= {
+                    re.sub(r"\D", "", str(v))
+                    for v in raw.get("bci_restricted_vendor_numbers", [])
+                    if re.sub(r"\D", "", str(v))
+                }
                 for entry in raw.get("brands", []):
-                    if isinstance(entry, str) and entry:
-                        blocked.add(norm_brand(entry))
+                    if isinstance(entry, str) and entry.strip():
+                        blocked_brands.add(norm_brand(entry))
                     elif isinstance(entry, dict) and entry.get("status") == "PERMANENT_BLOCK":
-                        blocked.add(norm_brand(entry.get("brand", "")))
-        except Exception:
-            pass
-    return blocked
+                        b_name = norm_brand(entry.get("brand", ""))
+                        if b_name:
+                            blocked_brands.add(b_name)
+                        v_num = re.sub(r"\D", "", str(entry.get("vendor_num") or ""))
+                        if v_num:
+                            blocked_vendor_nums.add(v_num)
+        except Exception as exc:
+            logger.warning(f"Blocklist load notice on {p}: {exc}")
+
+    return blocked_brands, blocked_vendor_nums
 
 
-def is_blocked(brand: str, blocked: Set[str]) -> bool:
-    b = norm_brand(brand)
-    if not b or b in ("BCI", "UNKNOWN", "GENERIC", "NA") or b in blocked:
+def is_bci_restricted(
+    brand: str,
+    title: str,
+    vendor_num: str,
+    blocked_brands: Set[str],
+    blocked_vendor_nums: Set[str],
+) -> bool:
+    v_digits = re.sub(r"\D", "", str(vendor_num or ""))
+    if v_digits and v_digits in blocked_vendor_nums:
         return True
-    for blk in blocked:
+
+    b = norm_brand(brand)
+    t = norm_brand(title)
+    if not b or b in ("BCI", "UNKNOWN", "GENERIC", "NA") or b in blocked_brands:
+        return True
+
+    for sub in RESTRICTED_SUBBRAND_LINES:
+        if sub in b or sub in t:
+            return True
+
+    for blk in blocked_brands:
         if len(blk) >= 5 and (b == blk or b.startswith(blk + " ") or (" " + blk) in b):
             return True
     return False
+
+
+def purge_restricted_deals_in_db(blocked_brands: Set[str]) -> int:
+    """Marks any previously saved deals matching ip_blocklist.json brands as BLOCKED_IP_BRAND."""
+    if not blocked_brands or not os.path.exists(DB_PATH):
+        return 0
+    conn = sqlite3.connect(DB_PATH, timeout=60.0)
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 60000")
+    cur = conn.cursor()
+    rows = cur.execute("""
+        SELECT asin, brand, title
+        FROM verified_deals
+        WHERE status NOT IN ('REJECTED', 'BLOCKED_IP_BRAND')
+    """).fetchall()
+
+    purged = 0
+    now_iso = datetime.now(timezone.utc).isoformat()
+    for asin, brand, title in rows:
+        if is_bci_restricted(brand, title, "", blocked_brands, set()):
+            cur.execute(
+                "UPDATE verified_deals SET status = 'BLOCKED_IP_BRAND', updated_at = ? WHERE asin = ?",
+                (now_iso, asin),
+            )
+            purged += 1
+
+    conn.commit()
+    conn.close()
+    if purged > 0:
+        logger.info(f"Purged {purged} existing restricted deals from verified_deals -> BLOCKED_IP_BRAND.")
+    return purged
 
 
 def clean_upc12(val: Any) -> str:
@@ -202,12 +365,17 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
 
 
 def ingest_bci_workbook(feed_path: str = "", min_qty_on_hand: int = 1, max_weight_lbs: float = 10.0) -> Path:
+    blocked_brands, blocked_vendor_nums = load_unified_ip_blocklist()
+    purge_restricted_deals_in_db(blocked_brands)
+
     xlsx_path = find_bci_workbook(feed_path)
-    blocked_brands = load_blocked_brands()
     INCOMING_DIR.mkdir(parents=True, exist_ok=True)
     INDEXED_DIR.mkdir(parents=True, exist_ok=True)
 
-    logger.info(f"Reading BCI workbook '{xlsx_path.name}' (sheet: Inven5Full)...")
+    logger.info(
+        f"Reading BCI workbook '{xlsx_path.name}' (sheet: Inven5Full) against unified ip_blocklist.json "
+        f"({len(blocked_brands)} blocked brands, {len(blocked_vendor_nums)} restricted vendor IDs)..."
+    )
     xl = pd.ExcelFile(xlsx_path, engine="openpyxl")
     target_sheet = "Inven5Full" if "Inven5Full" in xl.sheet_names else xl.sheet_names[0]
     df = xl.parse(target_sheet, dtype=str)
@@ -240,7 +408,8 @@ def ingest_bci_workbook(feed_path: str = "", min_qty_on_hand: int = 1, max_weigh
             continue
 
         brand = str(row.get("BRAND") or row.get("MANUFACTURER") or "").strip()
-        if not brand or is_blocked(brand, blocked_brands):
+        vendor_num = str(row.get("VENDOR") or row.get("VENDORNUMBER") or row.get("VENDNUM") or "").strip()
+        if not brand or is_bci_restricted(brand, desc50, vendor_num, blocked_brands, blocked_vendor_nums):
             skipped_ip += 1
             continue
 
@@ -327,9 +496,9 @@ def ingest_bci_workbook(feed_path: str = "", min_qty_on_hand: int = 1, max_weigh
 
     enq = enqueue_to_sqlite(normalized_rows)
     logger.info(
-        f"BCI Normalization Complete: {len(out_df):,} in-stock standard-size SKUs saved to {out_csv.name} & {out_norm_pq.name} "
+        f"BCI Normalization Complete: {len(out_df):,} open-brand in-stock SKUs saved to {out_csv.name} & {out_norm_pq.name} "
         f"(enqueued {enq:,} into SQLite queue | Skipped: {skipped_oos:,} OOS, {skipped_display:,} displays, "
-        f"{skipped_heavy:,} >{max_weight_lbs}lb, {skipped_ip:,} IP-blocked)."
+        f"{skipped_heavy:,} >{max_weight_lbs}lb, {skipped_ip:,} 3rd-party/IP-restricted)."
     )
 
     if len(out_df) > 0:
@@ -345,7 +514,7 @@ def ingest_bci_workbook(feed_path: str = "", min_qty_on_hand: int = 1, max_weigh
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="BCI Full Inventory ('Inven5Full') Normalizer v3.2")
+    parser = argparse.ArgumentParser(description="BCI Full Inventory ('Inven5Full') Normalizer v3.4")
     parser.add_argument("--feed", type=str, default="", help="Optional path to BCI .xlsx file")
     parser.add_argument("--min-qty", type=int, default=1, help="Minimum QTYONHAND required")
     parser.add_argument("--max-weight", type=float, default=10.0, help="Maximum unit weight in lbs")
