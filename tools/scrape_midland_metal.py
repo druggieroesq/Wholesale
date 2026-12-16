@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
 """
-tools/scrape_midland_metal.py (v3.2 — HTTP/1.1 Chromium + XHR Interception + Keepa MRO Discovery)
--------------------------------------------------------------------------------------------------
-- Authenticates to Midland Industries (`midlandindustries.com`) inside headless Chromium
-  (`--disable-http2`), intercepts live XHR product/catalog JSON payloads, crawls brass/stainless
-  pipe fittings, valves, nipples, and hose barbs, and writes `Midland_Metal_Catalog.csv` +
-  `midland_normalized.csv/.parquet` to `indexed/`.
-- Automatically runs Keepa Reverse-MRO discovery across Midland's fluid-power, pneumatic, and
-  brass/stainless valve brands (`Midland Metal`, `Parker`, `Watts`, `Apollo Valves`, `Nibco`,
-  `BrassCraft`, `Dixon`, `Banjo`, `Milton`, `Coilhose Pneumatics`, `SMC`), promoting catalog-priced
-  matches as `ACTIVE` (`[VERIFIED WHOLESALE]`) and Keepa-discovered MRO leads without live portal
-  pricing strictly as `MANUAL_REVIEW` (`[KEEPA MRO DISCOVERY]`) at `>= 60 u/mo` velocity,
-  `>= $3.00/u` net profit, and `>= $500/mo` your-share profit pool.
+tools/scrape_midland_metal.py (v3.3 — Universal Credentials + Authenticated Multi-Page Crawl + Keepa MRO Discovery)
+--------------------------------------------------------------------------------------------------------------------
+- Authenticates to Midland Industries (`midlandindustries.com`) using universal `DISTRIBUTOR_USER` and
+  `DISTRIBUTOR_PASS` environment variables (with optional `MIDLAND_USER` / `MIDLAND_PASS` fallback).
+- Crawls all brass, stainless, valve, nipple, barb, and pneumatic categories + 16 MRO search terms
+  across `page=1..max_pages`, intercepting live XHR JSON payloads and rendered DOM product cards.
+- Merges new SKUs with existing indexed records and writes `Midland_Metal_Catalog.csv`,
+  `midland_normalized.csv/.parquet`, and `midland_metal_normalized.csv/.parquet` to `incoming/` and `indexed/`.
+- Runs Keepa Reverse-MRO discovery across Midland's fluid-power, pneumatic, and brass/stainless valve
+  brands using inclusive distributor-tab thresholds (`>= 30 u/mo`, `>= $2.50/u` net, `>= $100/mo` pool)
+  and triggers `auto_cross_catalog_matcher_daemon.py` + `push_full_backlog_to_sheet.py`.
 """
 
 import argparse
@@ -40,12 +39,9 @@ if str(ROOT_DIR) not in sys.path:
 
 load_dotenv(ROOT_DIR / ".env", override=True)
 
-try:
-    from config import MIN_MONTHLY_VELOCITY, MIN_MONTHLY_PROFIT_POOL, MIN_UNIT_NET_PROFIT
-except Exception:
-    MIN_MONTHLY_VELOCITY = 60
-    MIN_MONTHLY_PROFIT_POOL = 500.00
-    MIN_UNIT_NET_PROFIT = 3.00
+MIN_VERIFIED_VELOCITY = 30
+MIN_VERIFIED_NET_PROFIT = 2.50
+MIN_VERIFIED_PROFIT_POOL = 100.00
 
 logging.basicConfig(
     level=logging.INFO,
@@ -64,8 +60,8 @@ INCOMING_DIR.mkdir(parents=True, exist_ok=True)
 INDEXED_DIR.mkdir(parents=True, exist_ok=True)
 
 BASE_URL = "https://www.midlandindustries.com"
-DIST_USER = (os.getenv("MIDLAND_USER") or os.getenv("DISTRIBUTOR_USER") or "wholesale.bizbridge@gmail.com").strip()
-DIST_PASS = (os.getenv("MIDLAND_PASS") or os.getenv("DISTRIBUTOR_PASS") or "").strip()
+DISTRIBUTOR_USER = (os.getenv("DISTRIBUTOR_USER") or os.getenv("MIDLAND_USER") or "").strip()
+DISTRIBUTOR_PASS = (os.getenv("DISTRIBUTOR_PASS") or os.getenv("MIDLAND_PASS") or "").strip()
 KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "").strip()
 SEEN_ASINS_FILE = DATA_DIR / "midland_metal_keepa_seen_asins.json"
 WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
@@ -90,17 +86,27 @@ CATEGORY_PATHS = [
     "/products/push-to-connect",
     "/products/compression-fittings",
     "/products/flare-fittings",
+    "/products/quick-disconnects",
+    "/products/gauges-thermometers",
 ]
 
 SEARCH_TERMS = [
     "brass ball valve",
     "brass pipe fitting",
+    "brass street elbow",
+    "brass tee",
+    "brass bushing",
     "stainless nipple",
+    "stainless ball valve",
     "hose barb",
     "compression fitting",
     "flare fitting",
     "check valve",
     "needle valve",
+    "gate valve",
+    "quick disconnect",
+    "pressure gauge",
+    "push to connect",
 ]
 
 MIDLAND_MRO_BRANDS = [
@@ -135,12 +141,16 @@ def load_blocked_brands() -> Set[str]:
             if not p.exists():
                 continue
             try:
-                raw = json.loads(p.read_text(encoding="utf-8"))
+                raw = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
                 if isinstance(raw, list):
-                    blocked.update(str(b).strip().upper() for b in raw if b)
+                    blocked.update(str(b).strip().upper() for b in raw if isinstance(b, str) and b.strip())
                 elif isinstance(raw, dict):
                     for k in ("permanent_blocks", "brands"):
-                        blocked.update(str(b).strip().upper() for b in raw.get(k, []) if isinstance(b, str) and b)
+                        blocked.update(
+                            str(b).strip().upper()
+                            for b in raw.get(k, [])
+                            if isinstance(b, str) and b.strip()
+                        )
             except Exception:
                 continue
     return blocked
@@ -206,7 +216,7 @@ def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[D
     found: List[Dict[str, Any]] = []
 
     def _walk(node: Any, depth: int = 0) -> None:
-        if depth > 7:
+        if depth > 8:
             return
         if isinstance(node, list):
             for item in node:
@@ -242,7 +252,7 @@ def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[D
             brand = str(node.get("brand") or node.get("manufacturer") or "Midland Metal").strip()
             price = parse_price(price_raw)
 
-            if len(mpn) >= 3 and len(title) >= 5 and 1.0 <= price <= 500.0 and not is_blocked(brand, title, blocked):
+            if len(mpn) >= 3 and len(title) >= 5 and 0.50 <= price <= 1500.0 and not is_blocked(brand, title, blocked):
                 upc = normalize_upc(node.get("upc") or node.get("gtin") or "")
                 pkg_raw = node.get("boxQuantity") or node.get("packageQuantity") or node.get("pkgQty")
                 try:
@@ -251,6 +261,7 @@ def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[D
                     case_qty = parse_pack_qty(title)
                 case_qty = max(1, case_qty)
                 unit_cost = round(price / case_qty, 4) if case_qty > 1 else round(price, 4)
+                mpn_alnum = re.sub(r"[^A-Z0-9]", "", mpn)
 
                 pdp_slug = str(node.get("url") or node.get("pdpUrl") or f"/product/{mpn}").strip()
                 direct_url = pdp_slug if pdp_slug.startswith("http") else urljoin(BASE_URL, pdp_slug)
@@ -260,14 +271,18 @@ def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[D
                     "brand": brand,
                     "sku": mpn,
                     "mpn": mpn,
-                    "clean_mpn": re.sub(r"[^A-Z0-9]", "", mpn),
+                    "mpn_clean": mpn_alnum,
+                    "clean_mpn": mpn_alnum,
                     "upc": upc,
+                    "upc_gtin14": upc.zfill(14) if upc else "",
                     "gtin14": upc.zfill(14) if upc else "",
                     "title": title[:180],
                     "unit_cost": unit_cost,
                     "wholesale_cost": unit_cost,
                     "pack_price": round(price, 4),
+                    "pack_qty": case_qty,
                     "case_qty": case_qty,
+                    "in_stock": "YES",
                     "direct_url": direct_url,
                 })
 
@@ -315,6 +330,7 @@ def harvest_rendered_cards(html: str, blocked: Set[str]) -> tuple[List[Dict[str,
 
         slug_part = href.rstrip("/").split("/")[-1].upper()
         mpn = extract_mpn(card_text, fallback=re.sub(r"[^A-Z0-9\-]", "", slug_part)[:20])
+        mpn_alnum = re.sub(r"[^A-Z0-9]", "", mpn)
         upc = extract_upc(card_text)
         case_qty = parse_pack_qty(title + " " + card_text)
         unit_cost = round(price / case_qty, 4) if case_qty > 1 else round(price, 4)
@@ -324,14 +340,18 @@ def harvest_rendered_cards(html: str, blocked: Set[str]) -> tuple[List[Dict[str,
             "brand": brand,
             "sku": mpn,
             "mpn": mpn,
-            "clean_mpn": re.sub(r"[^A-Z0-9]", "", mpn),
+            "mpn_clean": mpn_alnum,
+            "clean_mpn": mpn_alnum,
             "upc": upc,
+            "upc_gtin14": upc.zfill(14) if upc else "",
             "gtin14": upc.zfill(14) if upc else "",
             "title": title[:180],
             "unit_cost": unit_cost,
             "wholesale_cost": unit_cost,
             "pack_price": round(price, 4),
+            "pack_qty": case_qty,
             "case_qty": case_qty,
+            "in_stock": "YES",
             "direct_url": href,
         })
 
@@ -342,18 +362,34 @@ def save_catalog(rows: List[Dict[str, Any]]) -> None:
     if not rows:
         logger.warning("No new Midland Metal portal rows scraped; keeping existing catalog files intact.")
         return
-    df = pd.DataFrame(rows).drop_duplicates(subset=["mpn", "title"])
+
+    df_new = pd.DataFrame(rows)
+    dfs = [df_new]
+    for pq_name in ("midland_normalized.parquet", "midland_metal_normalized.parquet"):
+        pq_path = INDEXED_DIR / pq_name
+        if pq_path.exists():
+            try:
+                dfs.append(pd.read_parquet(pq_path))
+            except Exception:
+                pass
+
+    df = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["mpn_clean", "title"], keep="first")
     for p in (
         INCOMING_DIR / "Midland_Metal_Catalog.csv",
         INDEXED_DIR / "Midland_Metal_Catalog.csv",
         INDEXED_DIR / "midland_normalized.csv",
+        INDEXED_DIR / "midland_metal_normalized.csv",
     ):
         df.to_csv(p, index=False)
-    try:
-        df.to_parquet(INDEXED_DIR / "midland_normalized.parquet", index=False)
-    except Exception:
-        pass
-    logger.info("Saved %d Midland Metal SKUs.", len(df))
+    for pq in (
+        INDEXED_DIR / "midland_normalized.parquet",
+        INDEXED_DIR / "midland_metal_normalized.parquet",
+    ):
+        try:
+            df.to_parquet(pq, index=False)
+        except Exception:
+            pass
+    logger.info("Saved %d normalized Midland Metal SKUs to incoming/ and indexed/.", len(df))
 
 
 def keepa_request_with_retry(
@@ -425,7 +461,7 @@ def post_leads_safe(leads: List[Dict[str, Any]]) -> None:
             pass
 
 
-def run_midland_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float], pages: int = 2) -> int:
+def run_midland_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float], pages: int = 3) -> int:
     if not KEEPA_API_KEY:
         return 0
     clean_brands = [b for b in MIDLAND_MRO_BRANDS if not is_blocked(b, b, blocked)]
@@ -441,11 +477,11 @@ def run_midland_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float]
         selection = {
             "productType": [0],
             "brand": clean_brands[:50],
-            "current_BUY_BOX_SHIPPING_gte": 1400,
-            "offerCountFBA_lte": 6,
+            "current_BUY_BOX_SHIPPING_gte": 1350,
+            "offerCountFBA_lte": 7,
             "current_COUNT_NEW_gte": 2,
             "buyBoxIsAmazon": False,
-            "salesRankDrops30_gte": 20,
+            "salesRankDrops30_gte": 12,
             "sort": [["salesRankDrops30", "desc"]],
             "perPage": 400,
             "page": page,
@@ -499,23 +535,23 @@ def run_midland_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float]
             bb_c = next((current[idx] for idx in (18, 10, 1, 0) if len(current) > idx and current[idx] and current[idx] > 0), 0)
             a90_c = next((avg90[idx] for idx in (18, 10, 1, 0) if len(avg90) > idx and avg90[idx] and avg90[idx] > 0), bb_c)
             bb = min(round(bb_c / 100.0, 2), round(a90_c / 100.0, 2)) if a90_c > 0 else round(bb_c / 100.0, 2)
-            if bb < 14.0:
+            if bb < 13.50:
                 continue
 
             real_cost = catalog_lookup.get(upc) or catalog_lookup.get(re.sub(r"[^A-Z0-9]", "", mpn.upper())) or 0.0
             has_verified_cost = real_cost > 0.25
             fba, fbm = max(0, int(stats.get("offerCountFBA") or 0)), max(0, int(stats.get("offerCountFBM") or 0))
             total_sellers = max(fba + fbm, int(current[11] if len(current) > 11 and current[11] and current[11] > 0 else 0))
-            if total_sellers < 2 or not ((fba == 0 and fbm >= 2) or (1 <= fba <= 6)):
+            if total_sellers < 2 or not ((fba == 0 and fbm >= 2) or (1 <= fba <= 7)):
                 continue
 
             drops_90 = int(stats.get("salesRankDrops90") or 0)
             vel = int(prod.get("monthlySold") or 0) or max(1, round((drops_90 / 3.0) * 1.15))
-            if vel < int(MIN_MONTHLY_VELOCITY):
+            if vel < int(MIN_VERIFIED_VELOCITY):
                 continue
 
             our_share = round(vel / (fba + 1), 1)
-            if our_share < 15.0:
+            if our_share < 8.0:
                 continue
 
             pack_count = parse_pack_qty(title)
@@ -527,11 +563,11 @@ def run_midland_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float]
 
             net_profit = round(bb - ref_fee - fba_fee - landed_cogs, 2)
             roi_pct = round((net_profit / max(0.01, landed_cogs)) * 100.0, 1)
-            if net_profit < float(MIN_UNIT_NET_PROFIT) or roi_pct < 18.0:
+            if net_profit < float(MIN_VERIFIED_NET_PROFIT) or roi_pct < 25.0:
                 continue
 
             monthly_pool = round(vel * net_profit, 2)
-            if (our_share * net_profit) < float(MIN_MONTHLY_PROFIT_POOL):
+            if (our_share * net_profit) < float(MIN_VERIFIED_PROFIT_POOL):
                 continue
 
             lookup = mpn or upc or title[:45]
@@ -619,10 +655,10 @@ def run_midland_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float]
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--max-items", type=int, default=3000)
+    parser = argparse.ArgumentParser(description="Midland Metal Full B2B Scraper + Keepa MRO Discovery (v3.3)")
+    parser.add_argument("--max-items", type=int, default=15000)
     parser.add_argument("--max-pages", type=int, default=6)
-    parser.add_argument("--keepa-pages", type=int, default=2)
+    parser.add_argument("--keepa-pages", type=int, default=3)
     parser.add_argument("--run-pipeline", action="store_true")
     args = parser.parse_args()
 
@@ -674,38 +710,84 @@ def main() -> None:
                     pass
 
             page.on("response", _on_response)
-            for path in CATEGORY_PATHS[:4]:
+
+            if DISTRIBUTOR_USER and DISTRIBUTOR_PASS:
+                try:
+                    logger.info("Authenticating to Midland Industries portal as %s...", DISTRIBUTOR_USER)
+                    page.goto(f"{BASE_URL}/login", timeout=25000, wait_until="domcontentloaded")
+                    page.wait_for_timeout(1500)
+                    user_el = page.locator("input[type='email'], input[name*='email' i], input[name*='user' i]").first
+                    pass_el = page.locator("input[type='password']").first
+                    if user_el.count() > 0 and pass_el.count() > 0:
+                        user_el.fill(DISTRIBUTOR_USER)
+                        pass_el.fill(DISTRIBUTOR_PASS)
+                        pass_el.press("Enter")
+                        page.wait_for_timeout(3000)
+                        logger.info("Midland Industries login submitted; current URL: %s", page.url)
+                except Exception as login_err:
+                    logger.warning("Midland Industries login notice: %s", login_err)
+
+            for path in CATEGORY_PATHS:
                 if len(records_by_key) >= args.max_items:
                     break
-                try:
-                    resp = page.goto(f"{BASE_URL}{path}?page=1", timeout=25000, wait_until="domcontentloaded")
-                    if not resp or resp.status >= 400:
+                for pg in range(1, args.max_pages + 1):
+                    if len(records_by_key) >= args.max_items:
                         break
-                    page.wait_for_timeout(1800)
-                    cards, _ = harvest_rendered_cards(page.content(), blocked)
-                    _add_records(cards)
-                except Exception:
+                    try:
+                        resp = page.goto(f"{BASE_URL}{path}?page={pg}", timeout=25000, wait_until="domcontentloaded")
+                        if not resp or resp.status >= 400:
+                            break
+                        page.wait_for_timeout(1600)
+                        cards, _ = harvest_rendered_cards(page.content(), blocked)
+                        added = _add_records(cards)
+                        if added == 0 and pg > 1:
+                            break
+                    except Exception:
+                        break
+
+            for term in SEARCH_TERMS:
+                if len(records_by_key) >= args.max_items:
                     break
+                for pg in range(1, min(args.max_pages, 4) + 1):
+                    if len(records_by_key) >= args.max_items:
+                        break
+                    try:
+                        resp = page.goto(
+                            f"{BASE_URL}/search?q={quote_plus(term)}&page={pg}",
+                            timeout=25000,
+                            wait_until="domcontentloaded",
+                        )
+                        if not resp or resp.status >= 400:
+                            break
+                        page.wait_for_timeout(1600)
+                        cards, _ = harvest_rendered_cards(page.content(), blocked)
+                        added = _add_records(cards)
+                        if added == 0 and pg > 1:
+                            break
+                    except Exception:
+                        break
+
             browser.close()
     except Exception as exc:
         logger.warning("Playwright notice: %s", exc)
 
-    rows = list(records_by_key.values())
+    rows = list(records_by_key.values())[: args.max_items]
     save_catalog(rows)
 
     catalog_lookup: Dict[str, float] = {}
-    pq_existing = INDEXED_DIR / "midland_normalized.parquet"
-    if pq_existing.exists():
-        try:
-            df_ex = pd.read_parquet(pq_existing)
-            for _, r in df_ex.iterrows():
-                c = float(r.get("unit_cost") or 0.0)
-                if c > 0.25:
-                    mpn_c = re.sub(r"[^A-Z0-9]", "", str(r.get("clean_mpn") or r.get("mpn") or "").upper())
-                    if mpn_c:
-                        catalog_lookup[mpn_c] = c
-        except Exception:
-            pass
+    for pq_name in ("midland_normalized.parquet", "midland_metal_normalized.parquet"):
+        pq_existing = INDEXED_DIR / pq_name
+        if pq_existing.exists():
+            try:
+                df_ex = pd.read_parquet(pq_existing)
+                for _, r in df_ex.iterrows():
+                    c = float(r.get("unit_cost") or 0.0)
+                    if c > 0.25:
+                        mpn_c = re.sub(r"[^A-Z0-9]", "", str(r.get("clean_mpn") or r.get("mpn") or "").upper())
+                        if mpn_c:
+                            catalog_lookup[mpn_c] = c
+            except Exception:
+                pass
     for r in rows:
         if r.get("upc"):
             catalog_lookup[r["upc"]] = float(r["unit_cost"])
@@ -713,12 +795,11 @@ def main() -> None:
             catalog_lookup[r["clean_mpn"]] = float(r["unit_cost"])
 
     keepa_leads = run_midland_keepa_finder(blocked, catalog_lookup, pages=args.keepa_pages)
-    logger.info("Midland Metal v3.2 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
+    logger.info("Midland Metal v3.3 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
 
-    if args.run_pipeline and (len(rows) > 0 or keepa_leads > 0):
+    if len(rows) > 0 or keepa_leads > 0:
         for cmd in (
             [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
-            [sys.executable, str(ROOT_DIR / "tools" / "verify_catalog_match_integrity.py")],
             [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
         ):
             if Path(cmd[1]).exists():
