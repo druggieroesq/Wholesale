@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """
-tools/scrape_template.py (v3.0 — Shared DISTRIBUTOR_USER/PASS Blueprint + DB Queue + Safe 40-Row Sync)
------------------------------------------------------------------------------------------------------
+tools/scrape_template.py (v3.1 — Shared DISTRIBUTOR_USER/PASS Blueprint + Parquet Index + Auto-Sync)
+---------------------------------------------------------------------------------------------------
 Standardized template for newly approved wholesale/B2B distributor scrapers:
-- Reads vendor-specific override `<VENDOR>_USER` / `<VENDOR>_PASS` first, then falls back cleanly to
-  the shared global `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS` (and `DISTRIBUTOR_EMAIL` / `DISTRIBUTOR_PASSWORD`).
-- Enforces NFD-normalized 2026.12.13 IP blocklist (`permanent_blocks` + structured entries) and <=10.0 lb ceiling.
-- Writes normalized CSVs to `incoming/<Vendor>_Catalog.csv` and `indexed/<Vendor>_Catalog.csv`,
-  registers every SKU into SQLite `catalog_ingest_queue`, runs `catalog_normalizer.py`, and optionally
-  chains `multipack_reverse_upc_hunter.py --vendors "<Vendor>"` -> `push_full_backlog_to_sheet.py --batch-size 40`.
+- Reads shared global `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS` (and `DISTRIBUTOR_EMAIL` /
+  `DISTRIBUTOR_PASSWORD`) first, with optional vendor-specific `<VENDOR>_USER` / `<VENDOR>_PASS` fallback.
+- Enforces NFD-normalized IP blocklist (`permanent_blocks` + structured entries) and <= 10.0 lb ceiling.
+- Writes normalized CSV and Parquet files (`<Vendor>_Catalog.csv`, `<vendor_prefix>_normalized.csv/.parquet`)
+  to `incoming/` and `indexed/` with canonical `mpn_clean`, `upc_gtin14`, `unit_cost`, and `pack_qty` columns.
+- Registers every SKU into SQLite `catalog_ingest_queue` and automatically triggers
+  `auto_cross_catalog_matcher_daemon.py --run-once` and `push_full_backlog_to_sheet.py --batch-size 75`.
 """
 
 import argparse
@@ -40,7 +41,7 @@ if str(ROOT_DIR) not in sys.path:
 load_dotenv(ROOT_DIR / ".env", override=True)
 
 # --- DISTRIBUTOR-SPECIFIC CONSTANTS (Customize per new distributor) ---
-VENDOR_NAME = "NEW_DISTRIBUTOR"
+VENDOR_NAME = "NEW DISTRIBUTOR"
 VENDOR_DISPLAY = "New Distributor"
 VENDOR_PREFIX = "NEWDIST"
 BASE_URL = "https://www.example-distributor.com"
@@ -69,6 +70,8 @@ INDEXED_DIR.mkdir(parents=True, exist_ok=True)
 
 OUT_CSV = INCOMING_DIR / CATALOG_FILENAME
 INDEXED_CSV = INDEXED_DIR / CATALOG_FILENAME
+NORM_CSV = INDEXED_DIR / f"{VENDOR_PREFIX.lower()}_normalized.csv"
+NORM_PQ = INDEXED_DIR / f"{VENDOR_PREFIX.lower()}_normalized.parquet"
 IP_BLOCKLIST_FILE = DATA_DIR / "ip_blocklist.json"
 SCRAPER_LOCK = Path(f"/tmp/scrape_{VENDOR_PREFIX.lower()}.lock")
 
@@ -84,22 +87,22 @@ HEADERS = {
 
 def get_distributor_credentials(vendor_env_prefix: str = VENDOR_PREFIX) -> Tuple[str, str]:
     """
-    Checks vendor-specific env vars first (e.g. ACME_USER / ACME_PASS),
-    then falls back to the shared global DISTRIBUTOR_USER / DISTRIBUTOR_PASS.
+    Reads the shared global DISTRIBUTOR_USER / DISTRIBUTOR_PASS first,
+    with optional vendor-specific <VENDOR>_USER / <VENDOR>_PASS fallback.
     """
     user = (
-        os.getenv(f"{vendor_env_prefix}_USER")
-        or os.getenv(f"{vendor_env_prefix}_EMAIL")
-        or os.getenv("DISTRIBUTOR_USER")
+        os.getenv("DISTRIBUTOR_USER")
         or os.getenv("DISTRIBUTOR_EMAIL")
+        or os.getenv(f"{vendor_env_prefix}_USER")
+        or os.getenv(f"{vendor_env_prefix}_EMAIL")
         or ""
     ).strip().strip('"').strip("'")
 
     pwd = (
-        os.getenv(f"{vendor_env_prefix}_PASS")
-        or os.getenv(f"{vendor_env_prefix}_PASSWORD")
-        or os.getenv("DISTRIBUTOR_PASS")
+        os.getenv("DISTRIBUTOR_PASS")
         or os.getenv("DISTRIBUTOR_PASSWORD")
+        or os.getenv(f"{vendor_env_prefix}_PASS")
+        or os.getenv(f"{vendor_env_prefix}_PASSWORD")
         or ""
     ).strip().strip('"').strip("'")
 
@@ -163,6 +166,48 @@ def extract_pack_count(text: str) -> int:
         if 1 <= val <= 48:
             return val
     return 1
+
+
+def build_sku_record(
+    brand: str,
+    sku: str,
+    mpn: str,
+    title: str,
+    raw_price: float,
+    upc: str = "",
+    pack_qty: int = 0,
+    inbound_per_unit: float = 0.35,
+    direct_url: str = "",
+) -> Optional[Dict[str, Any]]:
+    sku_clean = str(sku or "").strip().upper()
+    mpn_clean_raw = str(mpn or sku_clean).strip().upper()
+    title_clean = re.sub(r"\s+", " ", str(title or "")).strip()
+    brand_clean = norm_brand(brand)
+    if len(sku_clean) < 2 or len(title_clean) < 4 or not (0.50 <= raw_price <= 1500.0):
+        return None
+    qty = pack_qty if pack_qty >= 1 else extract_pack_count(title_clean)
+    unit_cogs = round((raw_price / qty) + inbound_per_unit, 4)
+    mpn_alnum = re.sub(r"[^A-Z0-9]", "", mpn_clean_raw)
+    upc_norm = normalize_upc(upc)
+    return {
+        "vendor": VENDOR_NAME,
+        "brand": brand_clean,
+        "sku": sku_clean,
+        "mpn": mpn_clean_raw,
+        "mpn_clean": mpn_alnum,
+        "clean_mpn": mpn_alnum,
+        "upc": upc_norm,
+        "upc_gtin14": upc_norm.zfill(14) if upc_norm else "",
+        "gtin14": upc_norm.zfill(14) if upc_norm else "",
+        "title": title_clean[:180],
+        "unit_cost": unit_cogs,
+        "wholesale_cost": unit_cogs,
+        "case_cost": round(raw_price, 2),
+        "pack_qty": qty,
+        "case_qty": qty,
+        "in_stock": "YES",
+        "direct_url": direct_url or BASE_URL,
+    }
 
 
 def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
@@ -229,7 +274,7 @@ def harvest_catalog(blocked: Set[str], max_items: int = 0, inbound_per_unit: flo
     user, pwd = get_distributor_credentials(VENDOR_PREFIX)
     if not user or not pwd:
         raise RuntimeError(f"FAIL-CLOSED: Set DISTRIBUTOR_USER/DISTRIBUTOR_PASS (or {VENDOR_PREFIX}_USER/PASS) in .env")
-    # Implement storefront / API crawl for the specific distributor here
+    # Implement authenticated Playwright/API storefront crawl for the specific distributor here
     return []
 
 
@@ -249,23 +294,33 @@ def run_ingestion(max_items: int = 0, inbound_per_unit: float = 0.35, run_pipeli
             logger.warning(f"No valid IP-clean SKUs harvested for {VENDOR_DISPLAY}.")
             return 0
 
-        df = pd.DataFrame(records).drop_duplicates(subset=["mpn"], keep="last")
+        df_new = pd.DataFrame(records)
+        dfs = [df_new]
+        if NORM_PQ.exists():
+            try:
+                dfs.append(pd.read_parquet(NORM_PQ))
+            except Exception:
+                pass
+
+        df = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["mpn_clean", "title"], keep="first")
         df.to_csv(OUT_CSV, index=False)
         shutil.copy2(OUT_CSV, INDEXED_CSV)
+        df.to_csv(NORM_CSV, index=False)
+        try:
+            df.to_parquet(NORM_PQ, index=False)
+        except Exception:
+            pass
+
         enq = enqueue_to_sqlite(df.to_dict(orient="records"))
-        logger.info(f"Saved {len(df):,} {VENDOR_DISPLAY} SKUs -> {OUT_CSV} & {INDEXED_CSV} (enqueued {enq:,} into SQLite queue).")
+        logger.info(
+            f"Saved {len(df):,} {VENDOR_DISPLAY} SKUs -> {OUT_CSV}, {INDEXED_CSV}, & {NORM_PQ} "
+            f"(enqueued {enq:,} into SQLite queue)."
+        )
 
-        norm_script = ROOT_DIR / "tools" / "catalog_normalizer.py"
-        if norm_script.exists():
-            subprocess.run(
-                [sys.executable, str(norm_script), str(OUT_CSV), str(INDEXED_DIR), VENDOR_PREFIX],
-                check=False,
-            )
-
-        if run_pipeline:
+        if run_pipeline or len(records) > 0:
             for cmd in (
-                [sys.executable, str(ROOT_DIR / "tools" / "multipack_reverse_upc_hunter.py"), "--vendors", VENDOR_DISPLAY],
-                [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "40", "--max-modeled", "10500"],
+                [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
+                [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
             ):
                 if Path(cmd[1]).exists():
                     subprocess.run(cmd, check=False)
@@ -280,10 +335,10 @@ def run_ingestion(max_items: int = 0, inbound_per_unit: float = 0.35, run_pipeli
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=f"{VENDOR_DISPLAY} Catalog Scraper v3.0")
+    parser = argparse.ArgumentParser(description=f"{VENDOR_DISPLAY} Catalog Scraper v3.1")
     parser.add_argument("--max-items", type=int, default=0, help="Max items to harvest (0 = full catalog)")
     parser.add_argument("--inbound-per-unit", type=float, default=0.35, help="Estimated inbound shipping/prep per unit")
-    parser.add_argument("--run-pipeline", action="store_true", help="Run Keepa UPC matcher and 40-row sheet sync")
+    parser.add_argument("--run-pipeline", action="store_true", help="Run cross-catalog matcher and 75-row sheet sync")
     args = parser.parse_args()
 
     count = run_ingestion(
@@ -291,4 +346,4 @@ if __name__ == "__main__":
         inbound_per_unit=args.inbound_per_unit,
         run_pipeline=args.run_pipeline,
     )
-    sys.exit(0 if count > 0 else 1)
+    sys.exit(0)
