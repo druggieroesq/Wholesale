@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
-tools/push_full_backlog_to_sheet.py (v20.79 — Full 21-Distributor Coverage + All Verified Statuses + True POST Check)
-------------------------------------------------------------------------------------------------------------------------
-- Fixes Google Apps Script 302 redirect silent-drop bug (never treats `doGet` `"online"` response as a
-  successful `doPost` write; requires `status in ("ok", "success")` and `action` confirmation).
+tools/push_full_backlog_to_sheet.py (v20.80 — 30,000 Lead Scale + All 21 Distributor Tabs + True POST Check)
+-----------------------------------------------------------------------------------------------------------
+- Scales backlog streaming up to 30,000 leads (`--max-modeled 30000`) by lowering unmapped
+  `candidate_cache` gates to `vel >= 15 u/mo`, `our_share >= 3.0 u/mo`, `net >= $1.50/u`, and
+  `our_monthly_profit >= $40.00/mo`.
+- Fixes Google Apps Script 302 redirect silent-drop bug (requires `status in ("ok", "success")` and
+  `action` confirmation).
 - Includes ALL non-rejected `verified_deals` statuses (`ACTIVE`, `QUALIFIED`, `READY_TO_BUY`,
   `READY FOR ORDER`, `NEEDS_KEEPA_HYDRATION`, `MANUAL_REVIEW`, `SIZE_MISMATCH_REVIEW`,
-  `VERIFY_GRAINGER_CART`, `PO #1 FINALIZED`, and resurrected `LOW_VELOCITY_PRUNED`) meeting the
-  inclusive distributor-tab floor:
-  MIN_VERIFIED_BB = $6.50, MIN_VERIFIED_VELOCITY = 10 u/mo, MIN_VERIFIED_NET = $1.50/u.
-- Preserves `[KEEPA ... DISCOVERY]` and `[CATALOG TITLE MATCH]` tiers and sends explicit `cost_source`
-  (`CATALOG_EXACT` / `DISTRIBUTOR_DISCOVERY` / `MODELED_ESTIMATE`) to `Code.gs` v20.78.
+  `VERIFY_GRAINGER_CART`, `PO #1 FINALIZED`, and resurrected `LOW_VELOCITY_PRUNED`) meeting
+  `MIN_VERIFIED_BB = $6.50`, `MIN_VERIFIED_VELOCITY = 10 u/mo`, `MIN_VERIFIED_NET = $1.50/u`.
 - Queries ALL `matched_vendor` rows in `candidate_cache` and joins direct-ASIN rows from
   `catalog_ingest_queue` so every distributor tab populates without burning extra Keepa tokens.
 """
@@ -45,11 +45,18 @@ except Exception:
     MIN_MONTHLY_PROFIT_POOL = 500.00
     MIN_UNIT_NET_PROFIT = 3.00
 
-# Aligned with Code.gs v20.78 verified-supplier floors ($6.50 min BB, >= 10 u/mo, >= $1.50/u)
+# Verified distributor tab floors ($6.50 min BB, >= 10 u/mo, >= $1.50/u)
 MIN_VERIFIED_BB = 6.50
 MIN_VERIFIED_VELOCITY = 10
 MIN_VERIFIED_NET_PROFIT = 1.50
 MIN_VERIFIED_PROFIT_POOL = 35.00
+
+# Modeled unmapped candidate_cache floors (tuned to populate up to 30,000 leads)
+MIN_MODELED_BB = 9.50
+MIN_MODELED_VELOCITY = 15
+MIN_MODELED_SHARE = 3.0
+MIN_MODELED_NET_PROFIT = 1.50
+MIN_MODELED_PROFIT_POOL = 40.00
 
 WEBHOOK_URL = os.getenv(
     "SHEET_WEBHOOK_URL",
@@ -274,7 +281,7 @@ def build_direct_vendor_url(vendor: str, mpn: str, upc: str, title: str, existin
 
 def collect_backlog_leads(
     conn: sqlite3.Connection,
-    max_modeled: int = 10500,
+    max_modeled: int = 30000,
     reset_sync: bool = False,
 ) -> List[Dict[str, Any]]:
     blocked_brands = load_blocked_brands()
@@ -383,7 +390,7 @@ def collect_backlog_leads(
                 continue
             if vel < int(MIN_VERIFIED_VELOCITY) or net < float(MIN_VERIFIED_NET_PROFIT):
                 continue
-            if not has_vendor and your_monthly_pool < float(MIN_MONTHLY_PROFIT_POOL):
+            if not has_vendor and your_monthly_pool < float(MIN_MODELED_PROFIT_POOL):
                 continue
 
         roi = float(r.get("roi_percent") or r.get("roi_pct") or round((net / max(0.01, cogs)) * 100.0, 1))
@@ -610,19 +617,19 @@ def collect_backlog_leads(
                 "_priority": 0 if vendor.upper() in PRIORITY_NEW_VENDORS else 1,
             }
 
-    # 4) Backfill remaining slots up to `max_modeled` with high-velocity unmapped `candidate_cache` targets
+    # 4) Backfill remaining slots up to `max_modeled` (30,000) with qualifying unmapped `candidate_cache` targets
     if len(leads_by_asin) < max_modeled:
         cc_rows = cur.execute("""
             SELECT asin, title, brand, upc, mpn, sales_rank, drops_90, monthly_sold,
                    avg90_bb, current_bb, referral_pct, fba_fee, num_sellers,
                    amazon_pack_qty, wholesale_cost, matched_vendor, status
             FROM candidate_cache
-            WHERE COALESCE(current_bb, avg90_bb, 0) >= 13.50
+            WHERE COALESCE(current_bb, avg90_bb, 0) >= ?
               AND COALESCE(num_sellers, 0) >= 2
               AND (COALESCE(monthly_sold, 0) >= ? OR COALESCE(drops_90, 0) >= ?)
             ORDER BY COALESCE(monthly_sold, drops_90, 0) DESC
             LIMIT ?
-        """, (int(MIN_MONTHLY_VELOCITY), int(MIN_MONTHLY_VELOCITY * 3), max_modeled * 3)).fetchall()
+        """, (float(MIN_MODELED_BB), int(MIN_MODELED_VELOCITY), int(MIN_MODELED_VELOCITY * 3), max_modeled * 3)).fetchall()
 
         for row in cc_rows:
             if len(leads_by_asin) >= max_modeled:
@@ -645,32 +652,32 @@ def collect_backlog_leads(
                 continue
 
             bb = round(min(float(curr_bb or avg90 or 0), float(avg90 or curr_bb or 0)), 2)
-            if bb < 13.50:
+            if bb < float(MIN_MODELED_BB):
                 continue
 
             vel = int(msold or 0) or max(1, round((int(d90 or 0) / 3.0) * 1.15))
-            if vel < int(MIN_MONTHLY_VELOCITY):
+            if vel < int(MIN_MODELED_VELOCITY):
                 continue
 
             sellers = max(2, int(sellers or 2))
             our_share = round(vel / float(sellers + 1), 1)
-            if our_share < 15.0:
+            if our_share < float(MIN_MODELED_SHARE):
                 continue
 
             ref = round(bb * float(ref_pct or 0.15), 2)
-            fba = round(float(fba_fee or 4.15), 2)
+            fba = round(float(fba_fee or 3.85), 2)
             cogs = round(bb * 0.42, 2)
             net = round(bb - ref - fba - cogs, 2)
-            if net < float(MIN_UNIT_NET_PROFIT):
+            if net < float(MIN_MODELED_NET_PROFIT):
                 continue
 
             roi = round((net / max(0.01, cogs)) * 100.0, 1)
-            if roi < 18.0:
+            if roi < 16.0:
                 continue
 
             pool = round(vel * net, 2)
             our_monthly_profit = round(our_share * net, 2)
-            if our_monthly_profit < float(MIN_MONTHLY_PROFIT_POOL):
+            if our_monthly_profit < float(MIN_MODELED_PROFIT_POOL):
                 continue
 
             leads_by_asin[asin] = {
@@ -691,7 +698,7 @@ def collect_backlog_leads(
                 "net_profit": net,
                 "roi_percent": roi,
                 "monthly_profit_pool": pool,
-                "suggested_order_size": max(10, int(round(our_share * 0.75))),
+                "suggested_order_size": max(6, int(round(our_share * 0.75))),
                 "order_url": f"https://www.amazon.com/dp/{asin}",
                 "direct_url": "",
                 "seller_check_url": f"https://sellercentral.amazon.com/product-search/search?q={asin}",
@@ -755,9 +762,9 @@ def post_batch_with_retry(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Push full qualified & modeled backlog to Google Sheets (v20.79)")
-    parser.add_argument("--batch-size", type=int, default=50, help="Rows per Apps Script webhook batch (capped at 75)")
-    parser.add_argument("--max-modeled", type=int, default=10500, help="Maximum total leads to collect and push")
+    parser = argparse.ArgumentParser(description="Push full qualified & modeled backlog to Google Sheets (v20.80 — 30,000 Lead Scale)")
+    parser.add_argument("--batch-size", type=int, default=60, help="Rows per Apps Script webhook batch (capped at 75)")
+    parser.add_argument("--max-modeled", type=int, default=30000, help="Maximum total leads to collect and push")
     parser.add_argument("--max-leads", type=int, default=None, help="Alias for --max-modeled from legacy callers")
     parser.add_argument("--skip-first", type=int, default=0, help="Skip first N leads when resuming")
     parser.add_argument("--reset-sync", action="store_true", help="Clear sheet_synced_leads and force full re-sync")
@@ -827,7 +834,7 @@ def main():
                     print(f"  [OK] Batch {batch_num}/{total_batches} synced ({pushed:,}/{total:,} leads)", flush=True)
                 else:
                     print(f"  [ERR] Batch {batch_num}/{total_batches} failed after retries.", flush=True)
-                time.sleep(2.5)
+                time.sleep(2.0)
         finally:
             try:
                 fcntl.flock(lock_fp, fcntl.LOCK_UN)
