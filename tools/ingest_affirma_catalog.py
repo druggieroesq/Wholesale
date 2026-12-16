@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-tools/ingest_affirma_catalog.py (v3.0 — Direct URLs + DB Queue + Full 2026 Blocklist + Indexed Sync)
------------------------------------------------------------------------------------------------------
+tools/ingest_affirma_catalog.py (v3.1 — Direct Parquet Index + ASIN Pre-Scoring + Auto-Sync)
+---------------------------------------------------------------------------------------------
 Fetches the latest Affirma Distributors Stock Sheet directly from Google Sheets CSV export,
 normalizes UPCs, OEM MPNs, brands, wholesale prices, MOQs, direct Affirma search URLs, and Amazon ASINs,
 applies Affirma's volume discount tiers plus their $1.00/unit direct FBA prep & ship fee:
@@ -10,13 +10,15 @@ applies Affirma's volume discount tiers plus their $1.00/unit direct FBA prep & 
 - $10,000+ -> 5% off + $1.00/unit FBA prep/ship
 - $15,000+ -> 7% off + $1.00/unit FBA prep/ship
 - $20,000+ -> 9% off + $1.00/unit FBA prep/ship
-Filters restricted brands via NFD-normalized 2026.12.13 data/ip_blocklist.json, writes both
-  data/catalogs/wholesale_catalogs/incoming/Affirma_Catalog.csv and indexed/Affirma_Catalog.csv,
-registers SKUs into SQLite `catalog_ingest_queue`, and runs `catalog_normalizer.py`.
+Filters restricted brands via NFD-normalized `ip_blocklist.json`, merges with existing indexed
+records, writes `incoming/Affirma_Catalog.csv`, `indexed/Affirma_Catalog.csv`, and
+`indexed/affirma_normalized.csv/.parquet`, registers SKUs into SQLite `catalog_ingest_queue`,
+and triggers `auto_cross_catalog_matcher_daemon.py` + `push_full_backlog_to_sheet.py --batch-size 75`.
 """
 
 import argparse
 import csv
+import fcntl
 import json
 import logging
 import os
@@ -32,6 +34,7 @@ from io import StringIO
 from pathlib import Path
 from typing import Any, Dict, List, Set, Tuple
 
+import pandas as pd
 import requests
 from dotenv import load_dotenv
 
@@ -40,6 +43,10 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 load_dotenv(ROOT_DIR / ".env", override=True)
+
+MIN_VERIFIED_VELOCITY = 30
+MIN_VERIFIED_NET_PROFIT = 2.50
+MIN_VERIFIED_PROFIT_POOL = 100.00
 
 _env_data_dir = os.getenv("DATA_DIR", "").strip()
 if _env_data_dir and Path(_env_data_dir).exists():
@@ -57,7 +64,10 @@ INDEXED_DIR.mkdir(parents=True, exist_ok=True)
 
 OUTPUT_CSV = INCOMING_DIR / "Affirma_Catalog.csv"
 INDEXED_CSV = INDEXED_DIR / "Affirma_Catalog.csv"
+NORM_CSV = INDEXED_DIR / "affirma_normalized.csv"
+NORM_PQ = INDEXED_DIR / "affirma_normalized.parquet"
 PRIMARY_IP_FILE = DATA_DIR / "ip_blocklist.json"
+INGEST_LOCK = Path("/tmp/ingest_affirma.lock")
 
 AFFIRMA_SHEET_ID = os.getenv("AFFIRMA_SHEET_ID", "1S8apOisvpG0Zl05iqH54uYIBskSQoUF9qdUb_tXje7U").strip()
 AFFIRMA_GID = os.getenv("AFFIRMA_GID", "0").strip()
@@ -239,141 +249,263 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
     return inserted
 
 
+def score_direct_asins_from_cache(records: List[Dict[str, Any]], blocked_brands: Set[str]) -> int:
+    """Scores Affirma rows that already include an Amazon ASIN link against `candidate_cache`."""
+    asin_records = [r for r in records if len(str(r.get("asin") or "")) == 10]
+    if not asin_records or not os.path.exists(DB_PATH):
+        return 0
+
+    conn = sqlite3.connect(DB_PATH, timeout=60.0)
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 60000")
+    cur = conn.cursor()
+
+    vd_cols = {r[1] for r in cur.execute("PRAGMA table_info(verified_deals)").fetchall()}
+    if not vd_cols:
+        conn.close()
+        return 0
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    promoted = 0
+
+    for rec in asin_records:
+        asin = rec["asin"]
+        cc = cur.execute("""
+            SELECT title, brand, sales_rank, monthly_sold, drops_90,
+                   COALESCE(NULLIF(avg90_bb, 0), current_bb, 0) AS bb,
+                   COALESCE(referral_pct, 0.15) AS ref_pct,
+                   COALESCE(fba_fee, 0) AS fba_fee,
+                   COALESCE(num_sellers, 3) AS num_sellers,
+                   COALESCE(amazon_pack_qty, 1) AS amz_pack
+            FROM candidate_cache
+            WHERE asin = ?
+        """, (asin,)).fetchone()
+        if not cc:
+            continue
+
+        amz_title, amz_brand, bsr, ms, d90, bb, ref_pct, fba_fee, sellers, amz_pack = cc
+        brand = amz_brand or rec["brand"]
+        if is_brand_restricted(brand, blocked_brands):
+            continue
+
+        bb_val = float(bb or 0.0)
+        if bb_val < 13.50:
+            continue
+
+        vel = int(ms or 0) or max(1, round((int(d90 or 0) / 3.0) * 1.15))
+        if vel < int(MIN_VERIFIED_VELOCITY):
+            continue
+
+        pack_mult = max(1, int(amz_pack or 1))
+        landed = round(float(rec["unit_cost"]) * pack_mult, 2)
+        r_pct = float(ref_pct or 0.15)
+        if r_pct > 1.0:
+            r_pct /= 100.0
+        f_fee = float(fba_fee or 0.0) or round(min(6.75, max(3.68, bb_val * 0.15)), 2)
+
+        net_profit = round(bb_val - (bb_val * r_pct) - f_fee - landed, 2)
+        roi_pct = round((net_profit / max(0.01, landed)) * 100.0, 1)
+        our_share = max(1, round(vel / float(max(2, int(sellers or 3)))))
+        your_pool = round(our_share * net_profit, 2)
+
+        if net_profit < float(MIN_VERIFIED_NET_PROFIT) or roi_pct < 25.0 or your_pool < float(MIN_VERIFIED_PROFIT_POOL):
+            continue
+
+        row_map = {
+            "asin": asin,
+            "title": str(amz_title or rec["title"])[:180],
+            "brand": norm_upper(brand),
+            "vendor": "AFFIRMA",
+            "confidence_tier": "[VERIFIED WHOLESALE]",
+            "mpn": rec["clean_mpn"],
+            "upc": rec["upc_raw"],
+            "wholesale_cost": landed,
+            "buy_box_price": bb_val,
+            "net_profit": net_profit,
+            "roi_pct": roi_pct,
+            "roi_percent": roi_pct,
+            "monthly_velocity": vel,
+            "monthly_profit_pool": round(vel * net_profit, 2),
+            "sales_rank": int(bsr or 0),
+            "notes": f"Affirma Stock Sheet COGS ${landed:.2f} ({roi_pct:.1f}% ROI) | Your Pool ${your_pool:.2f}/mo | {rec['direct_url']}",
+            "direct_url": rec["direct_url"],
+            "status": "ACTIVE" if roi_pct <= 150.0 else "MANUAL_REVIEW",
+            "created_at": now_iso,
+            "updated_at": now_iso,
+        }
+        use_cols = [c for c in vd_cols if c in row_map]
+        cur.execute(
+            f"INSERT OR REPLACE INTO verified_deals ({','.join(use_cols)}) VALUES ({','.join('?' for _ in use_cols)})",
+            [row_map[c] for c in use_cols],
+        )
+        promoted += 1
+
+    conn.commit()
+    conn.close()
+    if promoted:
+        logger.info(f"Promoted {promoted} direct-ASIN Affirma stock sheet rows into verified_deals.")
+    return promoted
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Affirma Distributors Stock Sheet Ingestor v3.0")
+    parser = argparse.ArgumentParser(description="Affirma Distributors Stock Sheet Ingestor v3.1")
     parser.add_argument("--run-upc-hunter", action="store_true", help="Chain multipack_reverse_upc_hunter.py --vendors Affirma")
     args = parser.parse_args()
 
-    blocked_brands = load_blocked_brands()
-    logger.info(f"Loaded {len(blocked_brands)} restricted brands into Affirma ingest IP filter.")
-    logger.info("Fetching Affirma Distributors Stock Sheet from Google Sheets...")
+    lock_fp = open(INGEST_LOCK, "w")
+    try:
+        fcntl.flock(lock_fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        logger.info("Another AffirmaIngest instance is already active; skipping.")
+        lock_fp.close()
+        return
 
-    resp = requests.get(EXPORT_URL, timeout=45)
-    resp.raise_for_status()
-    text = resp.content.decode("utf-8-sig", errors="replace")
+    try:
+        blocked_brands = load_blocked_brands()
+        logger.info(f"Loaded {len(blocked_brands)} restricted brands into Affirma ingest IP filter.")
+        logger.info("Fetching Affirma Distributors Stock Sheet from Google Sheets...")
 
-    reader = csv.reader(StringIO(text))
-    all_rows = list(reader)
+        resp = requests.get(EXPORT_URL, timeout=45)
+        resp.raise_for_status()
+        text = resp.content.decode("utf-8-sig", errors="replace")
 
-    header_idx = None
-    for idx, row in enumerate(all_rows[:10]):
-        normalized_cells = [re.sub(r"\s+", " ", c).strip().lower() for c in row]
-        if "sku" in normalized_cells and any("wholesale" in c for c in normalized_cells):
-            header_idx = idx
-            break
+        reader = csv.reader(StringIO(text))
+        all_rows = list(reader)
 
-    if header_idx is None:
-        raise RuntimeError("Could not locate header row ('SKU', 'Wholesale Price') in Affirma CSV export.")
+        header_idx = None
+        for idx, row in enumerate(all_rows[:10]):
+            normalized_cells = [re.sub(r"\s+", " ", c).strip().lower() for c in row]
+            if "sku" in normalized_cells and any("wholesale" in c for c in normalized_cells):
+                header_idx = idx
+                break
 
-    headers = [re.sub(r"\s+", " ", h).strip() for h in all_rows[header_idx]]
-    col_map = {h.lower(): i for i, h in enumerate(headers)}
+        if header_idx is None:
+            raise RuntimeError("Could not locate header row ('SKU', 'Wholesale Price') in Affirma CSV export.")
 
-    def get_col(row: List[str], *names: str) -> str:
-        for n in names:
-            idx = col_map.get(n.lower())
-            if idx is not None and idx < len(row):
-                return row[idx].strip()
-        return ""
+        headers = [re.sub(r"\s+", " ", h).strip() for h in all_rows[header_idx]]
+        col_map = {h.lower(): i for i, h in enumerate(headers)}
 
-    out_rows: List[Dict[str, Any]] = []
-    skipped_ip = 0
+        def get_col(row: List[str], *names: str) -> str:
+            for n in names:
+                idx = col_map.get(n.lower())
+                if idx is not None and idx < len(row):
+                    return row[idx].strip()
+            return ""
 
-    for row in all_rows[header_idx + 1:]:
-        if not row or not any(c.strip() for c in row):
-            continue
+        out_rows: List[Dict[str, Any]] = []
+        skipped_ip = 0
 
-        sku = get_col(row, "SKU")
-        title = get_col(row, "Item Name")
-        base_price = parse_price(get_col(row, "Wholesale Price"))
-        if not title or base_price <= 0.05:
-            continue
+        for row in all_rows[header_idx + 1:]:
+            if not row or not any(c.strip() for c in row):
+                continue
 
-        brand = infer_brand(title)
-        if is_brand_restricted(brand, blocked_brands):
-            skipped_ip += 1
-            continue
+            sku = get_col(row, "SKU")
+            title = get_col(row, "Item Name")
+            base_price = parse_price(get_col(row, "Wholesale Price"))
+            if not title or base_price <= 0.05:
+                continue
 
-        upc_digits = re.sub(r"\D", "", get_col(row, "UPC"))
-        if len(upc_digits) == 11:
-            upc_digits = "0" + upc_digits
-        upc_raw = upc_digits if 12 <= len(upc_digits) <= 14 else ""
-        gtin14 = upc_raw.zfill(14) if upc_raw else ""
+            brand = infer_brand(title)
+            if is_brand_restricted(brand, blocked_brands):
+                skipped_ip += 1
+                continue
 
-        clean_mpn = extract_mpn(title, sku)
-        moq_raw = re.sub(r"\D", "", get_col(row, "MOQ"))
-        moq = int(moq_raw) if moq_raw else 1
+            upc_digits = re.sub(r"\D", "", get_col(row, "UPC"))
+            if len(upc_digits) == 11:
+                upc_digits = "0" + upc_digits
+            upc_raw = upc_digits if 12 <= len(upc_digits) <= 14 else ""
+            gtin14 = upc_raw.zfill(14) if upc_raw else ""
 
-        landed_unit_cost, moq_order_total, applied_discount = compute_landed_unit_cost(base_price, moq)
+            clean_mpn = extract_mpn(title, sku)
+            moq_raw = re.sub(r"\D", "", get_col(row, "MOQ"))
+            moq = int(moq_raw) if moq_raw else 1
 
-        amz_link = get_col(row, "Amazon links")
-        asin_match = ASIN_RE.search(amz_link)
-        asin = asin_match.group(1).upper() if asin_match else ""
+            landed_unit_cost, moq_order_total, applied_discount = compute_landed_unit_cost(base_price, moq)
 
-        lookup_q = urllib.parse.quote_plus((sku or clean_mpn or upc_raw or title[:40]).strip())
-        direct_url = f"https://www.affirmadistribution.com/catalogsearch/result/?q={lookup_q}"
+            amz_link = get_col(row, "Amazon links")
+            asin_match = ASIN_RE.search(amz_link)
+            asin = asin_match.group(1).upper() if asin_match else ""
 
-        out_rows.append({
-            "vendor": "AFFIRMA",
-            "brand": norm_upper(brand),
-            "mpn": clean_mpn,
-            "clean_mpn": clean_mpn,
-            "root_mpn": clean_mpn,
-            "gtin14": gtin14,
-            "upc": upc_raw,
-            "upc_raw": upc_raw,
-            "asin": asin,
-            "title": title,
-            "unit_cost": landed_unit_cost,
-            "wholesale_cost": landed_unit_cost,
-            "raw_cost": base_price,
-            "uom": "EA",
-            "pack_qty": 1,
-            "moq": moq,
-            "moq_order_total": moq_order_total,
-            "applied_moq_discount": applied_discount,
-            "cost_tier_3k": round((base_price * 0.97) + AFFIRMA_FBA_FEE_PER_UNIT, 4),
-            "cost_tier_5k": round((base_price * 0.96) + AFFIRMA_FBA_FEE_PER_UNIT, 4),
-            "cost_tier_10k": round((base_price * 0.95) + AFFIRMA_FBA_FEE_PER_UNIT, 4),
-            "cost_tier_15k": round((base_price * 0.93) + AFFIRMA_FBA_FEE_PER_UNIT, 4),
-            "cost_tier_20k": round((base_price * 0.91) + AFFIRMA_FBA_FEE_PER_UNIT, 4),
-            "fba_handled": "YES",
-            "fba_prep_fee_per_unit": AFFIRMA_FBA_FEE_PER_UNIT,
-            "category": get_col(row, "Product Category"),
-            "offers": get_col(row, "Offers"),
-            "direct_url": direct_url,
-        })
+            lookup_q = urllib.parse.quote_plus((sku or clean_mpn or upc_raw or title[:40]).strip())
+            direct_url = f"https://www.affirmadistribution.com/catalogsearch/result/?q={lookup_q}"
 
-    fieldnames = [
-        "vendor", "brand", "mpn", "clean_mpn", "root_mpn", "gtin14", "upc", "upc_raw", "asin",
-        "title", "unit_cost", "wholesale_cost", "raw_cost", "uom", "pack_qty", "moq", "moq_order_total",
-        "applied_moq_discount", "cost_tier_3k", "cost_tier_5k", "cost_tier_10k",
-        "cost_tier_15k", "cost_tier_20k", "fba_handled", "fba_prep_fee_per_unit",
-        "category", "offers", "direct_url"
-    ]
-    with open(OUTPUT_CSV, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(out_rows)
+            out_rows.append({
+                "vendor": "AFFIRMA",
+                "brand": norm_upper(brand),
+                "sku": sku or clean_mpn,
+                "mpn": clean_mpn,
+                "mpn_clean": clean_mpn,
+                "clean_mpn": clean_mpn,
+                "root_mpn": clean_mpn,
+                "gtin14": gtin14,
+                "upc_gtin14": gtin14,
+                "upc": upc_raw,
+                "upc_raw": upc_raw,
+                "asin": asin,
+                "title": title,
+                "unit_cost": landed_unit_cost,
+                "wholesale_cost": landed_unit_cost,
+                "raw_cost": base_price,
+                "uom": "EA",
+                "pack_qty": 1,
+                "case_qty": 1,
+                "in_stock": "YES",
+                "moq": moq,
+                "moq_order_total": moq_order_total,
+                "applied_moq_discount": applied_discount,
+                "cost_tier_3k": round((base_price * 0.97) + AFFIRMA_FBA_FEE_PER_UNIT, 4),
+                "cost_tier_5k": round((base_price * 0.96) + AFFIRMA_FBA_FEE_PER_UNIT, 4),
+                "cost_tier_10k": round((base_price * 0.95) + AFFIRMA_FBA_FEE_PER_UNIT, 4),
+                "cost_tier_15k": round((base_price * 0.93) + AFFIRMA_FBA_FEE_PER_UNIT, 4),
+                "cost_tier_20k": round((base_price * 0.91) + AFFIRMA_FBA_FEE_PER_UNIT, 4),
+                "fba_handled": "YES",
+                "fba_prep_fee_per_unit": AFFIRMA_FBA_FEE_PER_UNIT,
+                "category": get_col(row, "Product Category"),
+                "offers": get_col(row, "Offers"),
+                "direct_url": direct_url,
+            })
 
-    shutil.copy2(OUTPUT_CSV, INDEXED_CSV)
-    enq = enqueue_to_sqlite(out_rows)
+        if out_rows:
+            df_new = pd.DataFrame(out_rows)
+            dfs = [df_new]
+            if NORM_PQ.exists():
+                try:
+                    dfs.append(pd.read_parquet(NORM_PQ))
+                except Exception:
+                    pass
+            df = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["mpn_clean", "title"], keep="first")
+            df.to_csv(OUTPUT_CSV, index=False)
+            shutil.copy2(OUTPUT_CSV, INDEXED_CSV)
+            df.to_csv(NORM_CSV, index=False)
+            try:
+                df.to_parquet(NORM_PQ, index=False)
+            except Exception:
+                pass
 
-    logger.info(
-        f"Saved {len(out_rows)} open-brand Affirma SKUs to {OUTPUT_CSV} & {INDEXED_CSV} "
-        f"(enqueued {enq:,} into SQLite queue | filtered {skipped_ip} restricted-brand rows)."
-    )
+            enq = enqueue_to_sqlite(out_rows)
+            promoted = score_direct_asins_from_cache(out_rows, blocked_brands)
+            logger.info(
+                f"Saved {len(df)} open-brand Affirma SKUs to {OUTPUT_CSV}, {INDEXED_CSV}, & {NORM_PQ} "
+                f"(enqueued {enq:,} into SQLite queue | promoted {promoted} direct ASINs | filtered {skipped_ip} restricted-brand rows)."
+            )
 
-    norm_script = ROOT_DIR / "tools" / "catalog_normalizer.py"
-    if norm_script.exists() and out_rows:
-        subprocess.run(
-            [sys.executable, str(norm_script), str(OUTPUT_CSV), str(INDEXED_DIR), "AFFIRMA"],
-            check=False,
-        )
+            for cmd in (
+                [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
+                [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
+            ):
+                if Path(cmd[1]).exists():
+                    subprocess.run(cmd, check=False)
 
-    if args.run_upc_hunter and out_rows:
-        hunter_script = ROOT_DIR / "tools" / "multipack_reverse_upc_hunter.py"
-        if hunter_script.exists():
-            subprocess.run([sys.executable, str(hunter_script), "--vendors", "Affirma"], check=False)
+        if args.run_upc_hunter and out_rows:
+            hunter_script = ROOT_DIR / "tools" / "multipack_reverse_upc_hunter.py"
+            if hunter_script.exists():
+                subprocess.run([sys.executable, str(hunter_script), "--vendors", "Affirma"], check=False)
+    finally:
+        try:
+            fcntl.flock(lock_fp, fcntl.LOCK_UN)
+            lock_fp.close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
