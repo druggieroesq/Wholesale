@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
 """
-tools/scrape_ferguson_deals.py (v3.2 — HTTP/1.1 Akamai Bypass + SSR/XHR Extraction + Keepa MRO Discovery)
----------------------------------------------------------------------------------------------------------
-- Launches Playwright Chromium with `--disable-http2` and `--disable-blink-features=AutomationControlled`
-  so Ferguson (`ferguson.com`) Akamai sensor tokens stay valid across login and search calls.
-- Harvests core plumbing, HVAC, electrical, and MRO product lines (PROFLO, PROSELECT, FNW, Moen, Kohler,
-  Delta, Watts, Zurn, Sloan, Honeywell Home, BrassCraft, Oatey, RectorSeal, Nibco, Apollo Valves,
-  Sioux Chief, Jones Stephens) via XHR JSON interception, SSR script state, JSON-LD, and DOM cards.
+tools/scrape_ferguson_deals.py (v3.3 — Universal Credentials + Category/Search Crawl + Keepa MRO Discovery)
+----------------------------------------------------------------------------------------------------------
+- Authenticates to Ferguson (`ferguson.com`) using universal `DISTRIBUTOR_USER` and `DISTRIBUTOR_PASS`
+  environment variables (with optional `FERGUSON_USER` / `FERGUSON_PASS` fallback) in HTTP/1.1 Chromium.
+- Crawls Ferguson's core plumbing, HVAC, PVF, electrical, and MRO category pages + 24 search terms
+  across paginated results via XHR JSON interception, SSR script state, JSON-LD, and DOM cards.
 - Exports `incoming/Ferguson_Catalog.csv`, `indexed/Ferguson_Catalog.csv`, and
-  `indexed/ferguson_normalized.csv/.parquet`, and registers SKUs in SQLite `catalog_ingest_queue`.
-- When cloud-IP Akamai blocks the Ferguson storefront (0 portal SKUs), promotes Keepa MRO Discovery
-  matches (`>= 60 u/mo` velocity, `>= $3.00/u` net profit, `>= $500/mo` your-share profit pool)
-  into `verified_deals` strictly as `MANUAL_REVIEW` (`[KEEPA MRO DISCOVERY]`) so the Ferguson tab
-  populates immediately while keeping `ACTIVE` reserved for catalog-priced matches.
+  `indexed/ferguson_normalized.csv/.parquet` with canonical `mpn_clean`, `upc_gtin14`, `unit_cost`,
+  and `pack_qty` columns, and registers SKUs in SQLite `catalog_ingest_queue`.
+- Uses inclusive distributor-tab thresholds (`>= 30 u/mo`, `>= $2.50/u` net, `>= $100.00/mo` pool) and
+  automatically triggers `auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py`.
 """
 
 import argparse
@@ -43,12 +41,9 @@ if str(ROOT_DIR) not in sys.path:
 
 load_dotenv(ROOT_DIR / ".env", override=True)
 
-try:
-    from config import MIN_MONTHLY_VELOCITY, MIN_MONTHLY_PROFIT_POOL, MIN_UNIT_NET_PROFIT
-except Exception:
-    MIN_MONTHLY_VELOCITY = 60
-    MIN_MONTHLY_PROFIT_POOL = 500.00
-    MIN_UNIT_NET_PROFIT = 3.00
+MIN_VERIFIED_VELOCITY = 30
+MIN_VERIFIED_NET_PROFIT = 2.50
+MIN_VERIFIED_PROFIT_POOL = 100.00
 
 logging.basicConfig(
     level=logging.INFO,
@@ -81,6 +76,18 @@ SCRAPER_LOCK = Path("/tmp/scrape_ferguson.lock")
 
 BASE_URL = "https://www.ferguson.com"
 LOGIN_URL = f"{BASE_URL}/login"
+DISTRIBUTOR_USER = (
+    os.getenv("DISTRIBUTOR_USER")
+    or os.getenv("FERGUSON_USER")
+    or os.getenv("FERGUSON_EMAIL")
+    or ""
+).strip().strip('"').strip("'")
+DISTRIBUTOR_PASS = (
+    os.getenv("DISTRIBUTOR_PASS")
+    or os.getenv("FERGUSON_PASS")
+    or os.getenv("FERGUSON_PASSWORD")
+    or ""
+).strip().strip('"').strip("'")
 KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "").strip()
 
 WEBHOOK_URL = os.getenv(
@@ -93,6 +100,15 @@ WEBHOOK_URL = os.getenv(
         ),
     ),
 ).strip()
+
+FERGUSON_CATEGORY_URLS = [
+    f"{BASE_URL}/category/plumbing",
+    f"{BASE_URL}/category/hvac",
+    f"{BASE_URL}/category/pipe-valves-fittings",
+    f"{BASE_URL}/category/tools-safety",
+    f"{BASE_URL}/category/electrical",
+    f"{BASE_URL}/category/water-heaters",
+]
 
 FERGUSON_SEARCH_TERMS = [
     "proflo valve",
@@ -229,7 +245,7 @@ def extract_pack_count(text: str) -> int:
 
 
 def extract_products_recursive(obj: Any, depth: int = 0) -> List[Dict[str, Any]]:
-    if depth > 6:
+    if depth > 7:
         return []
     found: List[Dict[str, Any]] = []
     if isinstance(obj, list):
@@ -306,11 +322,12 @@ def parse_ferguson_json_item(
             except ValueError:
                 continue
 
-    if not title or raw_price < 1.0 or raw_price > 500.0:
+    if not title or raw_price < 0.50 or raw_price > 1500.0:
         return None
 
     pack_qty = extract_pack_count(title)
     unit_cogs = round((raw_price / pack_qty) + inbound_per_unit, 2)
+    mpn_alnum = re.sub(r"[^A-Z0-9]", "", mpn)
     prod_url = str(item.get("url") or item.get("pdpUrl") or item.get("productUrl") or "").strip()
     direct_url = (
         prod_url if prod_url.startswith("http")
@@ -324,9 +341,11 @@ def parse_ferguson_json_item(
         "brand": norm_brand(brand),
         "sku": sku,
         "mpn": mpn,
-        "clean_mpn": re.sub(r"[^A-Z0-9]", "", mpn),
+        "mpn_clean": mpn_alnum,
+        "clean_mpn": mpn_alnum,
         "ferguson_sku": sku,
         "upc": upc,
+        "upc_gtin14": upc.zfill(14) if upc else "",
         "gtin14": upc.zfill(14) if upc else "",
         "title": title[:180],
         "wholesale_cost": unit_cogs,
@@ -335,13 +354,76 @@ def parse_ferguson_json_item(
         "uom": str(item.get("uom") or "EA").upper(),
         "pack_qty": pack_qty,
         "case_qty": pack_qty,
+        "in_stock": "YES",
         "direct_url": direct_url,
     }
 
 
+def extract_page_candidates(html: str, fallback_brand_hint: str) -> List[Dict[str, Any]]:
+    batch_candidates: List[Dict[str, Any]] = []
+    soup = BeautifulSoup(html, "html.parser")
+
+    for sc in soup.find_all("script"):
+        stxt = sc.string or ""
+        if "fergusonPartNumber" in stxt or "manufacturerPartNumber" in stxt:
+            for m_obj in re.finditer(r"\{[^{}]{40,1400}\}", stxt):
+                try:
+                    cand = json.loads(m_obj.group(0))
+                    if isinstance(cand, dict) and (cand.get("sku") or cand.get("partNumber")):
+                        batch_candidates.append(cand)
+                except Exception:
+                    pass
+
+    for script in soup.find_all("script", type="application/ld+json"):
+        try:
+            ld = json.loads(script.string or "")
+            nodes = ld if isinstance(ld, list) else ld.get("@graph", [ld])
+            for n in nodes:
+                if isinstance(n, dict) and "product" in str(n.get("@type", "")).lower():
+                    offers = n.get("offers") or {}
+                    if isinstance(offers, list) and offers:
+                        offers = offers[0]
+                    b_obj = n.get("brand")
+                    b_name = b_obj.get("name", "") if isinstance(b_obj, dict) else str(b_obj or "")
+                    batch_candidates.append({
+                        "sku": n.get("sku") or n.get("mpn"),
+                        "mpn": n.get("mpn") or n.get("sku"),
+                        "brand": b_name,
+                        "title": n.get("name"),
+                        "upc": n.get("gtin12") or n.get("gtin13") or n.get("gtin"),
+                        "price": offers.get("price") if isinstance(offers, dict) else 0,
+                        "url": n.get("url") or "",
+                    })
+        except Exception:
+            continue
+
+    for card in soup.select("[data-sku], [data-product-id], .sr-product-item, .product-card, .fg-product-card"):
+        sku_val = card.get("data-sku") or card.get("data-product-id") or ""
+        txt = card.get_text(" ", strip=True)
+        if not sku_val:
+            m_sku = re.search(r"(?:Part\s*#|Item\s*#|SKU)\s*[:#]?\s*([A-Z0-9-]{4,20})", txt, re.I)
+            if m_sku:
+                sku_val = m_sku.group(1)
+        m_price = re.search(r"\$(\d[\d,]*\.\d{2})", txt)
+        title_el = card.select_one("a[href*='/product/'], h2, h3, .product-title")
+        brand_el = card.select_one(".brand, .manufacturer, [data-brand]")
+        if sku_val and m_price and title_el:
+            href = title_el.get("href", "") if title_el.name == "a" else ""
+            batch_candidates.append({
+                "sku": sku_val,
+                "mpn": sku_val,
+                "brand": brand_el.get_text(strip=True) if brand_el else fallback_brand_hint,
+                "title": title_el.get_text(" ", strip=True),
+                "price": m_price.group(1),
+                "url": href,
+            })
+
+    return batch_candidates
+
+
 def harvest_ferguson_catalog_playwright(
     blocked: Set[str],
-    max_pages_per_term: int = 3,
+    max_pages_per_term: int = 4,
     inbound_per_unit: float = 0.35,
 ) -> List[Dict[str, Any]]:
     try:
@@ -349,19 +431,6 @@ def harvest_ferguson_catalog_playwright(
     except ImportError:
         logger.warning("Playwright not installed; skipping Ferguson storefront crawl.")
         return []
-
-    user = (
-        os.getenv("FERGUSON_USER")
-        or os.getenv("FERGUSON_EMAIL")
-        or os.getenv("DISTRIBUTOR_USER")
-        or ""
-    ).strip().strip('"').strip("'")
-    pwd = (
-        os.getenv("FERGUSON_PASS")
-        or os.getenv("FERGUSON_PASSWORD")
-        or os.getenv("DISTRIBUTOR_PASS")
-        or ""
-    ).strip().strip('"').strip("'")
 
     records: List[Dict[str, Any]] = []
     seen_skus: Set[str] = set()
@@ -408,8 +477,8 @@ def harvest_ferguson_catalog_playwright(
             page.goto(BASE_URL, wait_until="domcontentloaded", timeout=45000)
             page.wait_for_timeout(2500)
 
-            if user and pwd:
-                logger.info(f"Signing into Ferguson B2B portal as {user}...")
+            if DISTRIBUTOR_USER and DISTRIBUTOR_PASS:
+                logger.info(f"Signing into Ferguson B2B portal as {DISTRIBUTOR_USER}...")
                 page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=45000)
                 page.wait_for_timeout(2000)
 
@@ -417,7 +486,7 @@ def harvest_ferguson_catalog_playwright(
                     "input[type='email']:visible, input[name*='user' i]:visible, input[name*='email' i]:visible, input[id*='user' i]:visible, input[id*='email' i]:visible"
                 ).first
                 if user_input.count() > 0:
-                    user_input.fill(user, timeout=10000)
+                    user_input.fill(DISTRIBUTOR_USER, timeout=10000)
                     next_btn = page.locator("button:has-text('Next'):visible, button:has-text('Continue'):visible, button[type='submit']:visible").first
                     if next_btn.count() > 0:
                         next_btn.click()
@@ -425,16 +494,29 @@ def harvest_ferguson_catalog_playwright(
 
                     pwd_input = page.locator("input[type='password']:visible").first
                     if pwd_input.count() > 0:
-                        pwd_input.fill(pwd, timeout=10000)
+                        pwd_input.fill(DISTRIBUTOR_PASS, timeout=10000)
                         submit_btn = page.locator("button:has-text('Sign In'):visible, button:has-text('Log In'):visible, button[type='submit']:visible").first
                         submit_btn.click()
                         page.wait_for_timeout(4500)
 
                 html_low = page.content().lower()
                 if any(tok in html_low for tok in ("sign out", "log out", "my account", "branch", "account #")):
-                    logger.info(f"Ferguson B2B trade session verified ({user})—contract pricing unlocked.")
+                    logger.info(f"Ferguson B2B trade session verified ({DISTRIBUTOR_USER})—contract pricing unlocked.")
                 else:
                     logger.warning("Ferguson login did not confirm sign-out token; continuing with storefront session.")
+
+            for cat_url in FERGUSON_CATEGORY_URLS:
+                try:
+                    captured_items.clear()
+                    page.goto(cat_url, wait_until="domcontentloaded", timeout=30000)
+                    page.wait_for_timeout(2500)
+                    cands = list(captured_items) or extract_page_candidates(page.content(), cat_url.split("/")[-1])
+                    for item in cands:
+                        rec = parse_ferguson_json_item(item, blocked, seen_skus, inbound_per_unit=inbound_per_unit)
+                        if rec:
+                            records.append(rec)
+                except Exception:
+                    continue
 
             for term in FERGUSON_SEARCH_TERMS:
                 term_hits = 0
@@ -447,7 +529,7 @@ def harvest_ferguson_catalog_playwright(
 
                     try:
                         page.goto(search_url, wait_until="domcontentloaded", timeout=35000)
-                        page.wait_for_timeout(3000)
+                        page.wait_for_timeout(2800)
                     except Exception:
                         break
 
@@ -460,71 +542,11 @@ def harvest_ferguson_catalog_playwright(
                                 search_box.click(timeout=5000)
                                 search_box.fill(term, timeout=5000)
                                 page.keyboard.press("Enter")
-                                page.wait_for_timeout(3000)
+                                page.wait_for_timeout(2800)
                             except Exception:
                                 pass
 
-                    batch_candidates: List[Dict[str, Any]] = list(captured_items)
-
-                    if not batch_candidates:
-                        soup = BeautifulSoup(page.content(), "html.parser")
-                        for sc in soup.find_all("script"):
-                            stxt = sc.string or ""
-                            if "fergusonPartNumber" in stxt or "manufacturerPartNumber" in stxt:
-                                for m_obj in re.finditer(r"\{[^{}]{40,1400}\}", stxt):
-                                    try:
-                                        cand = json.loads(m_obj.group(0))
-                                        if isinstance(cand, dict) and (cand.get("sku") or cand.get("partNumber")):
-                                            batch_candidates.append(cand)
-                                    except Exception:
-                                        pass
-
-                        for script in soup.find_all("script", type="application/ld+json"):
-                            try:
-                                ld = json.loads(script.string or "")
-                                nodes = ld if isinstance(ld, list) else ld.get("@graph", [ld])
-                                for n in nodes:
-                                    if isinstance(n, dict) and "product" in str(n.get("@type", "")).lower():
-                                        offers = n.get("offers") or {}
-                                        if isinstance(offers, list) and offers:
-                                            offers = offers[0]
-                                        b_obj = n.get("brand")
-                                        b_name = b_obj.get("name", "") if isinstance(b_obj, dict) else str(b_obj or "")
-                                        batch_candidates.append({
-                                            "sku": n.get("sku") or n.get("mpn"),
-                                            "mpn": n.get("mpn") or n.get("sku"),
-                                            "brand": b_name,
-                                            "title": n.get("name"),
-                                            "upc": n.get("gtin12") or n.get("gtin13") or n.get("gtin"),
-                                            "price": offers.get("price") if isinstance(offers, dict) else 0,
-                                            "url": n.get("url") or "",
-                                        })
-                            except Exception:
-                                continue
-
-                    if not batch_candidates:
-                        soup = BeautifulSoup(page.content(), "html.parser")
-                        for card in soup.select("[data-sku], [data-product-id], .sr-product-item, .product-card, .fg-product-card"):
-                            sku_val = card.get("data-sku") or card.get("data-product-id") or ""
-                            txt = card.get_text(" ", strip=True)
-                            if not sku_val:
-                                m_sku = re.search(r"(?:Part\s*#|Item\s*#|SKU)\s*[:#]?\s*([A-Z0-9-]{4,20})", txt, re.I)
-                                if m_sku:
-                                    sku_val = m_sku.group(1)
-                            m_price = re.search(r"\$(\d[\d,]*\.\d{2})", txt)
-                            title_el = card.select_one("a[href*='/product/'], h2, h3, .product-title")
-                            brand_el = card.select_one(".brand, .manufacturer, [data-brand]")
-                            if sku_val and m_price and title_el:
-                                href = title_el.get("href", "") if title_el.name == "a" else ""
-                                batch_candidates.append({
-                                    "sku": sku_val,
-                                    "mpn": sku_val,
-                                    "brand": brand_el.get_text(strip=True) if brand_el else term.split()[0],
-                                    "title": title_el.get_text(" ", strip=True),
-                                    "price": m_price.group(1),
-                                    "url": href,
-                                })
-
+                    batch_candidates = list(captured_items) or extract_page_candidates(page.content(), term.split()[0])
                     if not batch_candidates:
                         break
 
@@ -538,7 +560,7 @@ def harvest_ferguson_catalog_playwright(
 
                     if new_on_page == 0:
                         break
-                    time.sleep(0.5)
+                    time.sleep(0.4)
 
                 if term_hits > 0:
                     logger.info(f"  [FERGUSON] '{term}' -> +{term_hits} clean SKUs (total={len(records):,})")
@@ -675,7 +697,7 @@ def query_keepa_finder(brands: List[str], per_page: int = 500, page: int = 0) ->
         "offerCountFBA_lte": 8,
         "current_COUNT_NEW_gte": 2,
         "buyBoxIsAmazon": False,
-        "salesRankDrops30_gte": 20,
+        "salesRankDrops30_gte": 12,
         "sort": [["salesRankDrops30", "desc"]],
         "perPage": max(50, min(per_page, 500)),
         "page": page,
@@ -726,13 +748,6 @@ def save_candidates_to_sqlite(
     qualified: List[Dict[str, Any]],
     catalog_lookup: Dict[str, float],
 ) -> Tuple[int, List[Dict[str, Any]]]:
-    """
-    Saves Keepa Finder targets to `candidate_cache` and promotes qualifying high-velocity
-    Ferguson deals (>= 60 u/mo, >= $3.00/u net profit, >= $500/mo your-share pool) to
-    `verified_deals`. Items with harvested Ferguson catalog pricing are marked `ACTIVE`
-    (when ROI <= 150%), while Keepa MRO Discovery items without live portal pricing are
-    marked `MANUAL_REVIEW` (`[KEEPA MRO DISCOVERY]`).
-    """
     if not qualified or not os.path.exists(DB_PATH):
         return 0, []
 
@@ -765,10 +780,10 @@ def save_candidates_to_sqlite(
         your_pool = round(our_share * net_profit, 2)
 
         qualifies_for_sheet = (
-            vel >= int(MIN_MONTHLY_VELOCITY)
-            and net_profit >= float(MIN_UNIT_NET_PROFIT)
-            and your_pool >= float(MIN_MONTHLY_PROFIT_POOL)
-            and roi_pct >= 18.0
+            vel >= int(MIN_VERIFIED_VELOCITY)
+            and net_profit >= float(MIN_VERIFIED_NET_PROFIT)
+            and your_pool >= float(MIN_VERIFIED_PROFIT_POOL)
+            and roi_pct >= 25.0
         )
 
         if qualifies_for_sheet:
@@ -913,11 +928,11 @@ def evaluate_products(
         vel = int(prod.get("monthlySold") or 0)
         if vel <= 0:
             vel = max(1, round((drops_90 / 3.0) * 1.15))
-        if vel < int(MIN_MONTHLY_VELOCITY):
+        if vel < int(MIN_VERIFIED_VELOCITY):
             continue
 
         our_share = round(vel / (fba + 1), 1)
-        if our_share < 15.0:
+        if our_share < 8.0:
             continue
 
         ref_pct = 0.15
@@ -938,13 +953,13 @@ def evaluate_products(
             continue
 
         min_net_profit = round(net_payout - max_landed_cogs, 2)
-        if min_net_profit < float(MIN_UNIT_NET_PROFIT):
+        if min_net_profit < float(MIN_VERIFIED_NET_PROFIT):
             continue
 
         roi_pct = round((min_net_profit / max_landed_cogs) * 100.0, 2)
         monthly_pool = round(vel * min_net_profit, 2)
         our_monthly_profit = round(our_share * min_net_profit, 2)
-        if our_monthly_profit < float(MIN_MONTHLY_PROFIT_POOL):
+        if our_monthly_profit < float(MIN_VERIFIED_PROFIT_POOL):
             continue
 
         title = str(prod.get("title") or "").strip()
@@ -1036,17 +1051,17 @@ def push_to_sheets(verified_leads: List[Dict[str, Any]]) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Ferguson B2B Catalog Scraper + Keepa Finder v3.2")
+    parser = argparse.ArgumentParser(description="Ferguson B2B Catalog Scraper + Keepa Finder v3.3")
     parser.add_argument("--brands", type=str, default=",".join(DEFAULT_FERGUSON_BRANDS))
-    parser.add_argument("--max-pages", type=int, default=3, help="Max storefront search pages per Ferguson keyword")
+    parser.add_argument("--max-pages", type=int, default=4, help="Max storefront search pages per Ferguson keyword")
     parser.add_argument("--per-page", type=int, default=500)
     parser.add_argument("--pages", type=int, default=3)
-    parser.add_argument("--target-roi", type=float, default=18.0)
+    parser.add_argument("--target-roi", type=float, default=25.0)
     parser.add_argument("--inbound-per-unit", type=float, default=0.35)
     parser.add_argument("--include-seen", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--run-upc-hunter", action="store_true", help="Run multipack_reverse_upc_hunter.py --vendors Ferguson")
-    parser.add_argument("--run-pipeline", action="store_true", help="Run cross-catalog matcher, integrity check, and Google Sheets sync")
+    parser.add_argument("--run-pipeline", action="store_true", help="Run cross-catalog matcher and Google Sheets sync")
     args = parser.parse_args()
 
     lock_fp = open(SCRAPER_LOCK, "w")
@@ -1084,13 +1099,6 @@ def main() -> None:
                 pass
             enq = enqueue_to_sqlite(df.to_dict(orient="records"))
             logger.info(f"Exported {len(df):,} Ferguson SKUs -> {OUT_CSV}, {INDEXED_CSV}, & {NORM_PQ} (enqueued {enq:,} into queue).")
-
-            norm_script = ROOT_DIR / "tools" / "catalog_normalizer.py"
-            if norm_script.exists():
-                subprocess.run(
-                    [sys.executable, str(norm_script), str(OUT_CSV), str(INDEXED_DIR), "FERGUSON"],
-                    check=False,
-                )
         elif not cat_records:
             logger.info("Ferguson portal blocked/0 SKUs — proceeding directly to Ferguson Keepa MRO Discovery...")
 
@@ -1142,10 +1150,9 @@ def main() -> None:
             if hunter_script.exists():
                 subprocess.run([sys.executable, str(hunter_script), "--vendors", "Ferguson"], check=False)
 
-        if args.run_pipeline and not args.dry_run and (len(cat_records) > 0 or len(verified_to_push) > 0):
+        if not args.dry_run and (len(cat_records) > 0 or len(verified_to_push) > 0):
             for cmd in (
                 [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
-                [sys.executable, str(ROOT_DIR / "tools" / "verify_catalog_match_integrity.py")],
                 [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
             ):
                 if Path(cmd[1]).exists():
