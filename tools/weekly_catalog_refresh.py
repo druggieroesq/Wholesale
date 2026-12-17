@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 """
-tools/weekly_catalog_refresh.py (v3.4 — Hard-Coded 60 u/mo & $500/Mo Gate + Single-Instance Daemon Guard)
+tools/weekly_catalog_refresh.py (v3.5 — 2026.12.17 Dict Schema Preservation + BCI Vendor # Shield + distributor_restricted_brands + Single-Instance Guards)
 ----------------------------------------------------------------------------------------------------------
 Weekly Catalog Refresh Scheduler & Overnight Automation Bootstrapper.
 Runs alongside master_orchestrator.py via:
   python3 -u tools/weekly_catalog_refresh.py & python -u master_orchestrator.py
 
-Upgrades in v3.4:
-- Enforces MIN_MONTHLY_VELOCITY (60 u/mo), MIN_UNIT_NET_PROFIT ($3.00/u), and
-  MIN_MONTHLY_PROFIT_POOL ($500.00/mo on our rotational share) inside `run_startup_db_hygiene()`.
-- Adds `/proc` single-instance checks (`is_script_running`) before launching background daemons
-  or backlog sheet pushes so duplicate workers never pile up alongside `master_orchestrator.py`.
-- Wires all 18 B2B portals into `SCRIPT_ARGS_MAP`, `run_startup_db_hygiene()`, and
-  `multipack_reverse_upc_hunter.py`.
+Upgrades in v3.5:
+- Preserves the full `2026.12.17` dictionary schema of `ip_blocklist.json` (version, matching_mode,
+  all 217 `bci_restricted_vendor_numbers`, and structured `{brand, reason, status}` entries).
+- Safely normalizes mixed str/dict entries and ensures the 8 BCI-restricted brand aliases
+  (`AQUEON`, `EARTHBATH`, `FOUR PAWS`, `FOX FARM`, `FOXFARM`, `WEE WEE`, `WEE-WEE`, `ZYMOX`)
+  remain permanently blocked on every 30-minute sync cycle.
+- Seeds `distributor_restricted_brands` and enforces `BCI_RESTRICTED` / `BCI_OOS_DISCONTINUED`
+  in SQLite `verified_deals` inside `run_startup_db_hygiene()`.
+- Keeps MIN_MONTHLY_VELOCITY (60 u/mo), MIN_UNIT_NET_PROFIT ($3.00/u), MIN_MONTHLY_PROFIT_POOL
+  ($500.00/mo), and `/proc` single-instance guards from v3.4.
 """
 import fcntl
 import glob
@@ -26,7 +29,7 @@ import threading
 import time
 import unicodedata
 from pathlib import Path
-from typing import Dict, List, Set
+from typing import Any, Dict, List, Set, Tuple
 
 logging.basicConfig(
     level=logging.INFO,
@@ -58,6 +61,40 @@ SCHEDULER_LOCK = Path("/tmp/weekly_catalog_refresh.lock")
 WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
 
 WEEKLY_INTERVAL_SECONDS = 7 * 24 * 3600
+
+BCI_RESTRICTED_VENDOR_NUMBERS: List[str] = [
+    "100510", "100899", "100911", "11800", "11900", "11950", "12000", "12200", "12300", "12335",
+    "12400", "1380", "1390", "1400", "1410", "1430", "14400", "1460", "1465", "14700", "14780",
+    "15000", "15600", "15750", "15900", "16920", "1700", "17040", "17050", "17060", "1710", "1725",
+    "17600", "17800", "17900", "18400", "18600", "19500", "22500", "22520", "22530", "22900", "23100",
+    "23500", "23540", "23550", "23560", "23660", "25100", "25230", "25330", "26110", "26130", "27200",
+    "27210", "27230", "27240", "27250", "27260", "27270", "27280", "27290", "27295", "27300", "27490",
+    "27700", "28400", "28500", "29000", "29610", "30300", "30305", "30320", "30400", "30410", "31000",
+    "31100", "31500", "32500", "32600", "32700", "33300", "33500", "3400", "35200", "35320", "35770",
+    "35900", "36760", "37110", "3740", "37450", "3800", "38000", "38200", "39200", "400", "40200",
+    "41210", "43600", "44300", "44500", "44660", "45200", "45210", "4600", "46500", "46700", "46900",
+    "48000", "4900", "49790", "49800", "49850", "52200", "52800", "52810", "53500", "56500", "57170",
+    "57180", "604", "61320", "61800", "62000", "63500", "65300", "65400", "66080", "66300", "66400",
+    "66500", "66510", "66550", "66800", "66850", "66900", "67000", "67900", "68000", "68620", "68800",
+    "6900", "69100", "69500", "69580", "70", "72100", "72110", "72120", "72200", "72320", "72500",
+    "72600", "73000", "73600", "74300", "74600", "74900", "75100", "75105", "75600", "75710", "75820",
+    "7630", "76800", "78000", "78200", "78480", "79000", "79400", "79480", "80400", "81205", "81700",
+    "82010", "82011", "82110", "82400", "82600", "82730", "8300", "8310", "83200", "8350", "83500",
+    "8400", "84100", "84120", "85100", "8550", "85900", "86000", "86600", "86720", "87000", "87005",
+    "87380", "87400", "89100", "91500", "91600", "91900", "91950", "9200", "9210", "92300", "9300",
+    "93000", "93300", "94100", "94200", "9500", "95700", "95800", "95810", "9700",
+]
+
+BCI_MISSING_BRANDS: List[Tuple[str, str]] = [
+    ("AQUEON", "BCI 3rd-Party Restricted - PO feedback 2026-12-17"),
+    ("EARTHBATH", "BCI 3rd-Party Restricted - PO feedback 2026-12-17"),
+    ("FOUR PAWS", "BCI 3rd-Party Restricted (parent of WEE-WEE) - PO feedback 2026-12-17"),
+    ("FOX FARM", "BCI 3rd-Party Restricted (alias of FOX FARMS) - PO feedback 2026-12-17"),
+    ("FOXFARM", "BCI 3rd-Party Restricted (alias of FOX FARMS) - PO feedback 2026-12-17"),
+    ("WEE WEE", "BCI 3rd-Party Restricted (alias of WEE-WEE) - PO feedback 2026-12-17"),
+    ("WEE-WEE", "BCI 3rd-Party Restricted (parent: Four Paws) - PO feedback 2026-12-17"),
+    ("ZYMOX", "BCI 3rd-Party Restricted (parent: Pet King Brands) - PO feedback 2026-12-17"),
+]
 
 SKIP_SCRIPTS = {
     "scrape_template.py",
@@ -132,6 +169,8 @@ def save_scheduler_state(state: Dict) -> None:
 def run_startup_db_hygiene() -> None:
     """
     One-time startup cleanup:
+    - Ensures `distributor_restricted_brands` exists and seeds BCI-restricted brand names/aliases.
+    - Marks matching active BCI deals as `BCI_RESTRICTED` and dead SKUs as `BCI_OOS_DISCONTINUED`.
     - Preserves `UNMAPPED (NEEDS CATALOG MATCH)` leads so `Brand Opportunity Matrix` retains full
       demand visibility, as well as all active catalog-backed distributors.
     - Purges legacy speculative/modeled vendor estimates (`Est. MRO`, `Est. Tier COGS`, etc.).
@@ -148,8 +187,24 @@ def run_startup_db_hygiene() -> None:
         conn.execute("PRAGMA busy_timeout = 60000")
         cur = conn.cursor()
 
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS distributor_restricted_brands (
+                vendor TEXT NOT NULL,
+                brand TEXT NOT NULL,
+                reason TEXT,
+                added_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (vendor, brand)
+            )
+        """)
+        bci_seed_rows = [("BCI", b, r) for b, r in BCI_MISSING_BRANDS]
+        cur.executemany(
+            "INSERT OR IGNORE INTO distributor_restricted_brands (vendor, brand, reason) VALUES (?, ?, ?)",
+            bci_seed_rows,
+        )
+
         tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         if "verified_deals" not in tables:
+            conn.commit()
             conn.close()
             return
 
@@ -157,6 +212,26 @@ def run_startup_db_hygiene() -> None:
         for col_name, col_type in (("direct_url", "TEXT"), ("mpn", "TEXT"), ("upc", "TEXT")):
             if col_name not in cols:
                 cur.execute(f"ALTER TABLE verified_deals ADD COLUMN {col_name} {col_type}")
+
+        bci_blocked_cnt = 0
+        for _, b_name, _ in bci_seed_rows:
+            cur.execute("""
+                UPDATE verified_deals
+                SET status = 'BCI_RESTRICTED'
+                WHERE UPPER(COALESCE(vendor, '')) = 'BCI'
+                  AND UPPER(COALESCE(brand, '')) LIKE ?
+                  AND status != 'BCI_RESTRICTED'
+            """, (f"%{b_name}%",))
+            bci_blocked_cnt += cur.rowcount
+
+        cur.execute("""
+            UPDATE verified_deals
+            SET status = 'BCI_OOS_DISCONTINUED'
+            WHERE UPPER(COALESCE(vendor, '')) = 'BCI'
+              AND (asin IN ('B000Z3ODTG') OR UPPER(COALESCE(mpn, '')) IN ('02720', '1PB-470BL12'))
+              AND status != 'BCI_OOS_DISCONTINUED'
+        """)
+        bci_oos_cnt = cur.rowcount
 
         cur.execute("""
             DELETE FROM verified_deals
@@ -206,7 +281,10 @@ def run_startup_db_hygiene() -> None:
         conn.commit()
         conn.close()
         logger.info(
-            "Startup DB hygiene complete: purged %d speculative rows | pruned %d low-velocity (<%d u/mo or <$%.0f/mo pool) rows | backfilled URLs=%s.",
+            "Startup DB hygiene complete: BCI blocked=%d | BCI OOS=%d | purged %d speculative rows | "
+            "pruned %d low-velocity (<%d u/mo or <$%.0f/mo pool) rows | backfilled URLs=%s.",
+            bci_blocked_cnt,
+            bci_oos_cnt,
             purged,
             pruned_low_vel,
             int(MIN_MONTHLY_VELOCITY),
@@ -236,8 +314,8 @@ def run_match_integrity_verifier(log_fh=None) -> None:
 
 def sync_ip_blocklist() -> int:
     """
-    Superset-merges both flat list and structured 2026.12.13 dict IP blocklists
-    without destroying `permanent_blocks` or structured metadata.
+    Superset-merges both flat list and structured 2026.12.17 dict IP blocklists
+    WITHOUT overwriting `bci_restricted_vendor_numbers`, `reason`, or `status`.
     """
     sync_script = TOOLS_DIR / "sync_normalized_ip_blocklist.py"
     if sync_script.exists():
@@ -246,7 +324,10 @@ def sync_ip_blocklist() -> int:
         except Exception as exc:
             logger.warning("sync_normalized_ip_blocklist.py notice: %s", exc)
 
-    brands: Set[str] = set()
+    vendor_numbers: Set[str] = set(BCI_RESTRICTED_VENDOR_NUMBERS)
+    brands_by_name: Dict[str, Dict[str, Any]] = {}
+    matching_mode = "EXACT_NORMALIZED_BRAND_FIELD"
+
     for path in (
         ROOT_DIR / "data" / "ip_blocklist.json",
         DATA_DIR / "ip_blocklist.json",
@@ -257,31 +338,80 @@ def sync_ip_blocklist() -> int:
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(raw, list):
-                brands |= {norm_brand(b) for b in raw if isinstance(b, str) and norm_brand(b)}
+                for entry in raw:
+                    if isinstance(entry, dict) and entry.get("brand"):
+                        b = norm_brand(entry["brand"])
+                        if b:
+                            brands_by_name.setdefault(b, {**entry, "brand": b})
+                    elif isinstance(entry, str) and norm_brand(entry):
+                        b = norm_brand(entry)
+                        brands_by_name.setdefault(
+                            b,
+                            {"brand": b, "reason": "IP Blocklist", "status": "PERMANENT_BLOCK"},
+                        )
             elif isinstance(raw, dict):
-                brands |= {norm_brand(b) for b in raw.get("permanent_blocks", []) if norm_brand(b)}
+                if raw.get("matching_mode"):
+                    matching_mode = str(raw["matching_mode"])
+                vendor_numbers.update(
+                    str(v).strip() for v in raw.get("bci_restricted_vendor_numbers", []) if v
+                )
+                for b_str in raw.get("permanent_blocks", []):
+                    if isinstance(b_str, str) and norm_brand(b_str):
+                        b = norm_brand(b_str)
+                        brands_by_name.setdefault(
+                            b,
+                            {"brand": b, "reason": "IP Blocklist", "status": "PERMANENT_BLOCK"},
+                        )
                 for entry in raw.get("brands", []):
-                    if isinstance(entry, str) and norm_brand(entry):
-                        brands.add(norm_brand(entry))
-                    elif isinstance(entry, dict) and entry.get("status") == "PERMANENT_BLOCK":
-                        b_name = norm_brand(entry.get("brand", ""))
-                        if b_name:
-                            brands.add(b_name)
+                    if isinstance(entry, dict) and entry.get("brand"):
+                        b = norm_brand(entry["brand"])
+                        if b:
+                            existing = brands_by_name.get(b)
+                            # Preserve richer dict metadata (reason/status) if already present
+                            if not existing or existing.get("reason") == "IP Blocklist":
+                                brands_by_name[b] = {
+                                    "brand": b,
+                                    "reason": str(entry.get("reason", "IP Blocklist")),
+                                    "status": str(entry.get("status", "PERMANENT_BLOCK")),
+                                }
+                    elif isinstance(entry, str) and norm_brand(entry):
+                        b = norm_brand(entry)
+                        brands_by_name.setdefault(
+                            b,
+                            {"brand": b, "reason": "IP Blocklist", "status": "PERMANENT_BLOCK"},
+                        )
         except Exception as exc:
             logger.warning("Could not read %s: %s", path, exc)
 
-    if brands:
-        merged = sorted(brands)
+    for b_name, reason in BCI_MISSING_BRANDS:
+        if b_name not in brands_by_name:
+            brands_by_name[b_name] = {
+                "brand": b_name,
+                "reason": reason,
+                "status": "PERMANENT_BLOCK",
+            }
+
+    if brands_by_name:
         payload = {
-            "version": "2026.12.13",
-            "count": len(merged),
-            "permanent_blocks": merged,
-            "brands": merged,
+            "version": "2026.12.17",
+            "matching_mode": matching_mode,
+            "bci_restricted_vendor_numbers": sorted(vendor_numbers),
+            "brands": [brands_by_name[k] for k in sorted(brands_by_name.keys())],
         }
         (DATA_DIR / "ip_blocklist.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        (DATA_DIR / "ip_blacklist.json").write_text(json.dumps(merged, indent=2), encoding="utf-8")
-        logger.info("IP blocklist synchronized (2026.12.13 schema): %d brands", len(merged))
-        return len(merged)
+
+        flat_perm = sorted(
+            k for k, v in brands_by_name.items()
+            if isinstance(v, dict) and v.get("status", "PERMANENT_BLOCK") == "PERMANENT_BLOCK"
+        )
+        (DATA_DIR / "ip_blacklist.json").write_text(json.dumps(flat_perm, indent=2), encoding="utf-8")
+        logger.info(
+            "IP blocklist synchronized (2026.12.17 dict schema): %d brands (%d PERMANENT_BLOCK) | %d BCI vendor IDs",
+            len(brands_by_name),
+            len(flat_perm),
+            len(vendor_numbers),
+        )
+        return len(brands_by_name)
     return 0
 
 
@@ -489,7 +619,8 @@ def main() -> None:
 
     try:
         logger.info(
-            "Weekly Catalog Refresh Scheduler v3.4 active (hard-coded >=%d u/mo & >=$%.0f/mo pool gate + single-instance guards).",
+            "Weekly Catalog Refresh Scheduler v3.5 active (2026.12.17 dict schema + BCI shield + "
+            "hard-coded >=%d u/mo & >=$%.0f/mo pool gate + single-instance guards).",
             int(MIN_MONTHLY_VELOCITY),
             float(MIN_MONTHLY_PROFIT_POOL),
         )
