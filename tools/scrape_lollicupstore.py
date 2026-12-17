@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """
-tools/scrape_lollicupstore.py (v3.1 — Universal Credentials + Full Shopify/Collection Crawl + Keepa Discovery)
+tools/scrape_lollicupstore.py (v3.2 — Optional RESIDENTIAL_PROXY + Keepa 20/min Pacing)
 -------------------------------------------------------------------------------------------------------------
 - Authenticates to LollicupStore (`lollicupstore.com`) using universal `DISTRIBUTOR_USER` and
   `DISTRIBUTOR_PASS` environment variables (with optional `LOLLICUP_USER` / `LOLLICUP_PASS` fallback).
+- Routes `requests.Session` and Playwright through `RESIDENTIAL_PROXY` if set (runs directly from
+  Railway when unset).
 - Harvests open-brand Karat, Tea Zone, and foodservice/janitorial SKUs via paginated Shopify
   `/products.json` and `/collections/<handle>/products.json` endpoints + HTML fallback.
 - Merges new SKUs with existing indexed rows and exports canonical `LollicupStore_Catalog.csv`,
   `lollicupstore_normalized.csv/.parquet`, and `lollicup_normalized.parquet` to `incoming/` and `indexed/`.
-- Runs Keepa Reverse-Discovery across LollicupStore's core foodservice/disposable brands using inclusive
-  distributor-tab thresholds (`>= 30 u/mo`, `>= $2.50/u` net, `>= $100/mo` rotational pool) and triggers
-  `auto_cross_catalog_matcher_daemon.py` + `push_full_backlog_to_sheet.py`.
+- Runs Keepa Reverse-Discovery tuned for a 20 tokens/min bucket (`perPage=100`, `tokensLeft <= 5`,
+  `time.sleep(15)`) using inclusive distributor-tab thresholds (`>= 30 u/mo`, `>= $2.50/u` net,
+  `>= $100/mo` rotational pool) and triggers `auto_cross_catalog_matcher_daemon.py` +
+  `push_full_backlog_to_sheet.py`.
 """
 
 import argparse
@@ -27,7 +30,7 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
-from urllib.parse import quote_plus, urljoin
+from urllib.parse import quote_plus, urljoin, urlparse
 
 import pandas as pd
 import requests
@@ -128,6 +131,46 @@ HEADERS = {
 }
 
 
+def get_playwright_proxy() -> Optional[Dict[str, str]]:
+    """Parses RESIDENTIAL_PROXY (or PLAYWRIGHT_PROXY) into Playwright's dict format."""
+    raw = (
+        os.getenv("RESIDENTIAL_PROXY")
+        or os.getenv("PLAYWRIGHT_PROXY")
+        or ""
+    ).strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = f"http://{raw}"
+
+    parsed = urlparse(raw)
+    if not parsed.hostname or not parsed.port:
+        logger.warning("Invalid RESIDENTIAL_PROXY format (expected http://[user:pass@]host:port): %s", raw)
+        return None
+
+    proxy_cfg: Dict[str, str] = {
+        "server": f"{parsed.scheme or 'http'}://{parsed.hostname}:{parsed.port}",
+    }
+    if parsed.username and parsed.password:
+        proxy_cfg["username"] = parsed.username
+        proxy_cfg["password"] = parsed.password
+    return proxy_cfg
+
+
+def get_requests_proxies() -> Optional[Dict[str, str]]:
+    """Returns a requests-compatible proxies dict from RESIDENTIAL_PROXY / PLAYWRIGHT_PROXY."""
+    raw = (
+        os.getenv("RESIDENTIAL_PROXY")
+        or os.getenv("PLAYWRIGHT_PROXY")
+        or ""
+    ).strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = f"http://{raw}"
+    return {"http": raw, "https": raw}
+
+
 def norm_brand(text: Any) -> str:
     s = unicodedata.normalize("NFKD", str(text or ""))
     s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
@@ -177,10 +220,14 @@ def login_lollicup_session(sess: requests.Session) -> requests.Session:
         from playwright.sync_api import sync_playwright
 
         with sync_playwright() as p:
-            browser = p.chromium.launch(
-                headless=True,
-                args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-http2"],
-            )
+            launch_kwargs: Dict[str, Any] = {
+                "headless": True,
+                "args": ["--no-sandbox", "--disable-dev-shm-usage", "--disable-http2"],
+            }
+            proxy_cfg = get_playwright_proxy()
+            if proxy_cfg:
+                launch_kwargs["proxy"] = proxy_cfg
+            browser = p.chromium.launch(**launch_kwargs)
             ctx = browser.new_context(user_agent=HEADERS["User-Agent"])
             page = ctx.new_page()
             page.goto(f"{BASE_URL}/account/login", timeout=30000, wait_until="domcontentloaded")
@@ -435,8 +482,9 @@ def keepa_request_with_retry(
 
         resp.raise_for_status()
         data = resp.json()
-        if isinstance(data.get("tokensLeft"), (int, float)) and data["tokensLeft"] <= 35:
-            time.sleep(35)
+        if isinstance(data.get("tokensLeft"), (int, float)) and data["tokensLeft"] <= 5:
+            logger.info("[KEEPA-PACE] tokensLeft=%s; sleeping 15s...", data["tokensLeft"])
+            time.sleep(15)
         return data
     raise RuntimeError("Keepa rate limit persisted.")
 
@@ -499,7 +547,7 @@ def run_lollicup_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float
             "buyBoxIsAmazon": False,
             "salesRankDrops30_gte": 12,
             "sort": [["salesRankDrops30", "desc"]],
-            "perPage": 400,
+            "perPage": 100,
             "page": page,
         }
         try:
@@ -512,7 +560,7 @@ def run_lollicup_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float
             batch = [str(a).strip().upper() for a in (data.get("asinList") or []) if a]
             logger.info("[LOLLICUP-KEEPA-FINDER] Matched %s total ASINs (page %d: %d)", data.get("totalResults", len(batch)), page, len(batch))
             candidate_asins.extend(batch)
-            if len(batch) < 400:
+            if len(batch) < 100:
                 break
         except Exception as e:
             logger.warning("LollicupStore Keepa Finder error: %s", e)
@@ -671,7 +719,7 @@ def run_lollicup_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="LollicupStore Full B2B Catalog Scraper + Keepa Discovery (v3.1)")
+    parser = argparse.ArgumentParser(description="LollicupStore Full B2B Catalog Scraper + Keepa Discovery (v3.2)")
     parser.add_argument("--max-items", type=int, default=15000)
     parser.add_argument("--max-pages", type=int, default=6)
     parser.add_argument("--keepa-pages", type=int, default=3)
@@ -689,6 +737,9 @@ def main() -> None:
         blocked = load_blocked_brands()
         sess = requests.Session()
         sess.headers.update(HEADERS)
+        req_proxies = get_requests_proxies()
+        if req_proxies:
+            sess.proxies.update(req_proxies)
         sess = login_lollicup_session(sess)
 
         records = scrape_shopify_products_json(sess, max_items=args.max_items, blocked=blocked)
@@ -700,7 +751,7 @@ def main() -> None:
         catalog_lookup.update({r["clean_mpn"]: float(r["unit_cost"]) for r in records if r.get("clean_mpn")})
 
         keepa_leads = run_lollicup_keepa_finder(blocked, catalog_lookup, pages=args.keepa_pages)
-        logger.info("LollicupStore v3.1 complete: portal_skus=%d, keepa_leads=%d", len(records), keepa_leads)
+        logger.info("LollicupStore v3.2 complete: portal_skus=%d, keepa_leads=%d", len(records), keepa_leads)
 
         if len(records) > 0 or keepa_leads > 0:
             for cmd in (
