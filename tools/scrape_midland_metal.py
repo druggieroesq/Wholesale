@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-tools/scrape_midland_metal.py (v3.3 — Universal Credentials + Authenticated Multi-Page Crawl + Keepa MRO Discovery)
+tools/scrape_midland_metal.py (v3.4 — Universal Credentials + Keepa 20/min Pacing + Visible Nav Logging)
 --------------------------------------------------------------------------------------------------------------------
 - Authenticates to Midland Industries (`midlandindustries.com`) using universal `DISTRIBUTOR_USER` and
   `DISTRIBUTOR_PASS` environment variables (with optional `MIDLAND_USER` / `MIDLAND_PASS` fallback).
@@ -419,8 +419,9 @@ def keepa_request_with_retry(
 
         resp.raise_for_status()
         data = resp.json()
-        if isinstance(data.get("tokensLeft"), (int, float)) and data["tokensLeft"] <= 35:
-            time.sleep(35)
+        if isinstance(data.get("tokensLeft"), (int, float)) and data["tokensLeft"] <= 5:
+            logger.info("[KEEPA-PACE] tokensLeft=%s; sleeping 15s...", data["tokensLeft"])
+            time.sleep(15)
         return data
     raise RuntimeError("Keepa rate limit persisted.")
 
@@ -483,7 +484,7 @@ def run_midland_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float]
             "buyBoxIsAmazon": False,
             "salesRankDrops30_gte": 12,
             "sort": [["salesRankDrops30", "desc"]],
-            "perPage": 400,
+            "perPage": 100,
             "page": page,
         }
         try:
@@ -496,7 +497,7 @@ def run_midland_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float]
             batch = [str(a).strip().upper() for a in (data.get("asinList") or []) if a]
             logger.info("[MIDLAND-KEEPA-FINDER] Matched %s total ASINs (page %d: %d)", data.get("totalResults", len(batch)), page, len(batch))
             candidate_asins.extend(batch)
-            if len(batch) < 400:
+            if len(batch) < 100:
                 break
         except Exception as e:
             logger.warning("Midland Metal Keepa Finder error: %s", e)
@@ -655,7 +656,7 @@ def run_midland_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float]
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Midland Metal Full B2B Scraper + Keepa MRO Discovery (v3.3)")
+    parser = argparse.ArgumentParser(description="Midland Metal Full B2B Scraper + Keepa MRO Discovery (v3.4)")
     parser.add_argument("--max-items", type=int, default=15000)
     parser.add_argument("--max-pages", type=int, default=6)
     parser.add_argument("--keepa-pages", type=int, default=3)
@@ -742,7 +743,8 @@ def main() -> None:
                         added = _add_records(cards)
                         if added == 0 and pg > 1:
                             break
-                    except Exception:
+                    except Exception as nav_err:
+                        logger.warning("Navigation error on %s page %d: %s", page.url, pg, nav_err)
                         break
 
             for term in SEARCH_TERMS:
@@ -764,7 +766,8 @@ def main() -> None:
                         added = _add_records(cards)
                         if added == 0 and pg > 1:
                             break
-                    except Exception:
+                    except Exception as nav_err:
+                        logger.warning("Navigation error on %s page %d: %s", page.url, pg, nav_err)
                         break
 
             browser.close()
@@ -795,7 +798,7 @@ def main() -> None:
             catalog_lookup[r["clean_mpn"]] = float(r["unit_cost"])
 
     keepa_leads = run_midland_keepa_finder(blocked, catalog_lookup, pages=args.keepa_pages)
-    logger.info("Midland Metal v3.3 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
+    logger.info("Midland Metal v3.4 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
 
     if len(rows) > 0 or keepa_leads > 0:
         for cmd in (
