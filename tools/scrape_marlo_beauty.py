@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """
-tools/scrape_marlo_beauty.py (v3.3 — Universal Credentials + Full Salon/Beauty Crawl + Keepa Discovery)
+tools/scrape_marlo_beauty.py (v3.4 — Optional RESIDENTIAL_PROXY + Keepa 20/min Pacing)
 ------------------------------------------------------------------------------------------------------
 - Authenticates to Marlo Beauty Supply (`marlobeauty.com`) using universal `DISTRIBUTOR_USER` and
   `DISTRIBUTOR_PASS` environment variables (with optional `MARLO_USER` / `MARLO_PASS` / `MARLO_COOKIE` fallback).
+- Routes `requests.Session` and Playwright through `RESIDENTIAL_PROXY` if set (runs directly from
+  Railway when unset).
 - Harvests open-brand salon, haircare, nail, skincare, and spa supply SKUs across 14 category URLs and
   24 search terms via authenticated HTTP + HTTP/1.1 Chromium fallback, filtering out `ip_blocklist.json`.
 - Merges new SKUs with existing indexed records and exports canonical `Marlo_Beauty_Catalog.csv`,
   `indexed/marlo_beauty_normalized.csv/.parquet`, and `indexed/marlo_normalized.csv/.parquet`.
-- Runs Keepa Reverse-Beauty discovery across Marlo's salon/spa brands using inclusive distributor-tab
-  thresholds (`>= 30 u/mo`, `>= $2.50/u` net, `>= $100/mo` pool) and triggers
-  `auto_cross_catalog_matcher_daemon.py` + `push_full_backlog_to_sheet.py`.
+- Runs Keepa Reverse-Beauty discovery tuned for a 20 tokens/min bucket (`perPage=100`, `tokensLeft <= 5`,
+  `time.sleep(15)`) using inclusive distributor-tab thresholds (`>= 30 u/mo`, `>= $2.50/u` net, `>= $100/mo` pool)
+  and triggers `auto_cross_catalog_matcher_daemon.py` + `push_full_backlog_to_sheet.py`.
 """
 
 import argparse
@@ -28,7 +30,7 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
-from urllib.parse import quote_plus, urljoin
+from urllib.parse import quote_plus, urljoin, urlparse
 
 import pandas as pd
 import requests
@@ -175,6 +177,46 @@ USER_AGENT = (
 )
 
 
+def get_playwright_proxy() -> Optional[Dict[str, str]]:
+    """Parses RESIDENTIAL_PROXY (or PLAYWRIGHT_PROXY) into Playwright's dict format."""
+    raw = (
+        os.getenv("RESIDENTIAL_PROXY")
+        or os.getenv("PLAYWRIGHT_PROXY")
+        or ""
+    ).strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = f"http://{raw}"
+
+    parsed = urlparse(raw)
+    if not parsed.hostname or not parsed.port:
+        logger.warning("Invalid RESIDENTIAL_PROXY format (expected http://[user:pass@]host:port): %s", raw)
+        return None
+
+    proxy_cfg: Dict[str, str] = {
+        "server": f"{parsed.scheme or 'http'}://{parsed.hostname}:{parsed.port}",
+    }
+    if parsed.username and parsed.password:
+        proxy_cfg["username"] = parsed.username
+        proxy_cfg["password"] = parsed.password
+    return proxy_cfg
+
+
+def get_requests_proxies() -> Optional[Dict[str, str]]:
+    """Returns a requests-compatible proxies dict from RESIDENTIAL_PROXY / PLAYWRIGHT_PROXY."""
+    raw = (
+        os.getenv("RESIDENTIAL_PROXY")
+        or os.getenv("PLAYWRIGHT_PROXY")
+        or ""
+    ).strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = f"http://{raw}"
+    return {"http": raw, "https": raw}
+
+
 def norm_brand(text: Any) -> str:
     s = unicodedata.normalize("NFKD", str(text or ""))
     s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
@@ -272,6 +314,9 @@ def create_authenticated_marlo_session() -> requests.Session:
         "Accept-Language": "en-US,en;q=0.9",
         "Referer": f"{BASE_URL}/",
     })
+    req_proxies = get_requests_proxies()
+    if req_proxies:
+        sess.proxies.update(req_proxies)
 
     if MARLO_COOKIE:
         for part in MARLO_COOKIE.split(";"):
@@ -296,15 +341,20 @@ def create_authenticated_marlo_session() -> requests.Session:
     try:
         logger.info(f"Attempting headless Playwright B2B login (HTTP/1.1 mode) as {DISTRIBUTOR_USER} at {BASE_URL}/login.php...")
         with sync_playwright() as p:
-            browser = p.chromium.launch(
-                headless=True,
-                args=[
+            launch_kwargs: Dict[str, Any] = {
+                "headless": True,
+                "args": [
                     "--no-sandbox",
                     "--disable-dev-shm-usage",
                     "--disable-http2",
                     "--disable-blink-features=AutomationControlled",
                 ],
-            )
+            }
+            proxy_cfg = get_playwright_proxy()
+            if proxy_cfg:
+                launch_kwargs["proxy"] = proxy_cfg
+                logger.info("Routing Marlo Beauty Chromium through RESIDENTIAL_PROXY (%s)", proxy_cfg["server"])
+            browser = p.chromium.launch(**launch_kwargs)
             ctx = browser.new_context(
                 user_agent=USER_AGENT,
                 viewport={"width": 1366, "height": 900},
@@ -501,8 +551,9 @@ def keepa_request_with_retry(
 
         resp.raise_for_status()
         data = resp.json()
-        if isinstance(data.get("tokensLeft"), (int, float)) and data["tokensLeft"] <= 35:
-            time.sleep(35)
+        if isinstance(data.get("tokensLeft"), (int, float)) and data["tokensLeft"] <= 5:
+            logger.info("[KEEPA-PACE] tokensLeft=%s; sleeping 15s...", data["tokensLeft"])
+            time.sleep(15)
         return data
     raise RuntimeError("Keepa rate limit persisted.")
 
@@ -565,7 +616,7 @@ def run_marlo_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float], 
             "buyBoxIsAmazon": False,
             "salesRankDrops30_gte": 12,
             "sort": [["salesRankDrops30", "desc"]],
-            "perPage": 400,
+            "perPage": 100,
             "page": page,
         }
         try:
@@ -578,7 +629,7 @@ def run_marlo_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float], 
             batch = [str(a).strip().upper() for a in (data.get("asinList") or []) if a]
             logger.info("[MARLO-KEEPA-FINDER] Matched %s total ASINs (page %d: %d)", data.get("totalResults", len(batch)), page, len(batch))
             candidate_asins.extend(batch)
-            if len(batch) < 400:
+            if len(batch) < 100:
                 break
         except Exception as e:
             logger.warning("Marlo Beauty Keepa Finder error: %s", e)
@@ -743,7 +794,7 @@ def run_marlo_beauty_ingestion(
     inbound_per_unit: float = 0.35,
     dry_run: bool = False,
 ) -> int:
-    logger.info("Starting authenticated full-catalog Marlo Beauty Supply scrape (v3.3)...")
+    logger.info("Starting authenticated full-catalog Marlo Beauty Supply scrape (v3.4)...")
     blocked = load_blocked_brands()
     session = create_authenticated_marlo_session()
 
@@ -825,7 +876,7 @@ def run_marlo_beauty_ingestion(
             catalog_lookup[r["clean_mpn"]] = float(r["unit_cost"])
 
     keepa_leads = run_marlo_keepa_finder(blocked, catalog_lookup, pages=keepa_pages) if not dry_run else 0
-    logger.info("Marlo Beauty v3.3 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
+    logger.info("Marlo Beauty v3.4 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
 
     if not dry_run and (len(rows) > 0 or keepa_leads > 0):
         for cmd in (
@@ -839,7 +890,7 @@ def run_marlo_beauty_ingestion(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Authenticated Marlo Beauty Supply Catalog Scraper (v3.3)")
+    parser = argparse.ArgumentParser(description="Authenticated Marlo Beauty Supply Catalog Scraper (v3.4)")
     parser.add_argument("--max-items", type=int, default=15000)
     parser.add_argument("--max-pages", type=int, default=6)
     parser.add_argument("--keepa-pages", type=int, default=3)
