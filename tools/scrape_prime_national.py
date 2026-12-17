@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """
-tools/scrape_prime_national.py (v3.3 — Universal Credentials + Multi-Page Category/Search Crawl + Keepa Discovery)
+tools/scrape_prime_national.py (v3.4 — Optional RESIDENTIAL_PROXY + Keepa 20/min Pacing)
 --------------------------------------------------------------------------------------------------------------
 - Authenticates to Prime National Distribution (`primenationaldistribution.com`) using universal
   `DISTRIBUTOR_USER` and `DISTRIBUTOR_PASS` environment variables (with optional `PRIME_NATIONAL_USER` /
   `PRIME_NATIONAL_PASS` fallback) in HTTP/1.1 Chromium.
+- Routes Playwright through `RESIDENTIAL_PROXY` if set (runs directly from Railway when unset, since
+  `primenationaldistribution.com` returns HTTP 200).
 - Crawls 8 core category pages + 24 high-ROI search terms across `page=1..max_pages`, intercepting live
   XHR JSON payloads, embedded SSR script objects, and DOM product cards.
 - Merges newly scraped SKUs with existing indexed rows and exports canonical `Prime_National_Catalog.csv`
   and `indexed/prime_national_normalized.csv/.parquet`.
-- Uses inclusive distributor-tab thresholds (`>= 30 u/mo`, `>= $2.50/u` net, `>= $100.00/mo` pool) and
+- Runs Keepa Reverse-Discovery tuned for a 20 tokens/min bucket (`perPage=100`, `tokensLeft <= 5` throttle),
+  using inclusive distributor-tab thresholds (`>= 30 u/mo`, `>= $2.50/u` net, `>= $100.00/mo` pool), and
   automatically triggers `auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py`.
 """
 
@@ -29,6 +32,7 @@ import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import urlparse
 
 import pandas as pd
 import requests
@@ -165,6 +169,32 @@ HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
 }
+
+
+def get_playwright_proxy() -> Optional[Dict[str, str]]:
+    """Parses RESIDENTIAL_PROXY (or PLAYWRIGHT_PROXY) into Playwright's dict format."""
+    raw = (
+        os.getenv("RESIDENTIAL_PROXY")
+        or os.getenv("PLAYWRIGHT_PROXY")
+        or ""
+    ).strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = f"http://{raw}"
+
+    parsed = urlparse(raw)
+    if not parsed.hostname or not parsed.port:
+        logger.warning("Invalid RESIDENTIAL_PROXY format (expected http://[user:pass@]host:port): %s", raw)
+        return None
+
+    proxy_cfg: Dict[str, str] = {
+        "server": f"{parsed.scheme or 'http'}://{parsed.hostname}:{parsed.port}",
+    }
+    if parsed.username and parsed.password:
+        proxy_cfg["username"] = parsed.username
+        proxy_cfg["password"] = parsed.password
+    return proxy_cfg
 
 
 def norm_brand(text: Any) -> str:
@@ -413,15 +443,21 @@ def harvest_prime_national_playwright(
     seen_skus: Set[str] = set()
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=True,
-            args=[
+        launch_kwargs: Dict[str, Any] = {
+            "headless": True,
+            "args": [
                 "--no-sandbox",
                 "--disable-dev-shm-usage",
                 "--disable-http2",
                 "--disable-blink-features=AutomationControlled",
             ],
-        )
+        }
+        proxy_cfg = get_playwright_proxy()
+        if proxy_cfg:
+            launch_kwargs["proxy"] = proxy_cfg
+            logger.info("Routing Prime National Chromium through RESIDENTIAL_PROXY (%s)", proxy_cfg["server"])
+
+        browser = p.chromium.launch(**launch_kwargs)
         ctx = browser.new_context(
             user_agent=HEADERS["User-Agent"],
             viewport={"width": 1366, "height": 900},
@@ -594,7 +630,7 @@ def keepa_request_with_retry(
     url: str,
     params: Dict[str, Any],
     json_body: Optional[Dict[str, Any]] = None,
-    max_retries: int = 25,
+    max_retries: int = 15,
 ) -> Dict[str, Any]:
     for attempt in range(1, max_retries + 1):
         try:
@@ -630,18 +666,16 @@ def keepa_request_with_retry(
         data = resp.json()
 
         tokens_left = data.get("tokensLeft")
-        if isinstance(tokens_left, (int, float)) and tokens_left <= 35:
-            refill_ms = int(data.get("refillIn") or 45000)
-            wait_sec = max(30, min(90, int(refill_ms / 1000) + 8))
-            logger.info(f"[KEEPA-THROTTLE] tokensLeft={tokens_left}; pausing {wait_sec}s for refill...")
-            time.sleep(wait_sec)
+        if isinstance(tokens_left, (int, float)) and tokens_left <= 5:
+            logger.info(f"[KEEPA-PACE] tokensLeft={tokens_left}; sleeping 15s...")
+            time.sleep(15)
 
         return data
 
     raise RuntimeError("Keepa API rate limit (429) persisted after max retries.")
 
 
-def query_keepa_finder(brands: List[str], per_page: int = 500, page: int = 0) -> List[str]:
+def query_keepa_finder(brands: List[str], per_page: int = 100, page: int = 0) -> List[str]:
     if not KEEPA_API_KEY:
         logger.warning("KEEPA_API_KEY is not set; skipping Keepa Product Finder.")
         return []
@@ -655,7 +689,7 @@ def query_keepa_finder(brands: List[str], per_page: int = 500, page: int = 0) ->
         "buyBoxIsAmazon": False,
         "salesRankDrops30_gte": 12,
         "sort": [["salesRankDrops30", "desc"]],
-        "perPage": max(50, min(per_page, 500)),
+        "perPage": max(50, min(per_page, 100)),
         "page": page,
     }
 
@@ -1006,10 +1040,10 @@ def push_to_sheets(verified_leads: List[Dict[str, Any]]) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Prime National Full B2B Catalog Scraper + Keepa Finder v3.3")
+    parser = argparse.ArgumentParser(description="Prime National Full B2B Catalog Scraper + Keepa Finder v3.4")
     parser.add_argument("--brands", type=str, default=",".join(DEFAULT_BRANDS))
     parser.add_argument("--max-pages", type=int, default=5, help="Max storefront search pages per keyword")
-    parser.add_argument("--per-page", type=int, default=500)
+    parser.add_argument("--per-page", type=int, default=100)
     parser.add_argument("--pages", type=int, default=3)
     parser.add_argument("--target-roi", type=float, default=25.0)
     parser.add_argument("--inbound-per-unit", type=float, default=0.35)
