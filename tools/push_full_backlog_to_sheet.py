@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """
-tools/push_full_backlog_to_sheet.py (v20.83 — Chokepoint IP Sync + Reverify-Queue Quarantine + SKU/UPC/MPN Export)
--------------------------------------------------------------------------------------------------------------------
-Streams verified_deals and modeled candidate_cache leads to Google Sheets via Code.gs v20.83:
+tools/push_full_backlog_to_sheet.py (v20.84 — Chokepoint IP Sync + Reverify-Queue Quarantine + SKU/UPC/MPN + Unmapped AI Vendor Suggest)
+-----------------------------------------------------------------------------------------------------------------------------------------
+Streams verified_deals and modeled candidate_cache leads to Google Sheets via Code.gs v20.83+:
 - Loads & syncs ip_blocklist.json (including sub-brand token matching) to Apps Script via SYNC_BLOCKLIST.
 - Hard-quarantines 'Sub-15% COGS / Pack Check' mismatches into SQLite `reverify_queue` instead of pushing.
 - Exports `vendor_sku`, `upc`, and `mpn` for Columns AO ('Vendor SKU') and AP ('UPC / MPN').
+- Enriches every 'Unmapped (Needs Catalog Match)' row with a rule-based AI vendor suggestion in
+  `confidence_tier` and `notes` (`Suggested Source: <VENDOR> | UPC: <UPC|N/A>`).
 - Preserves lock-free read-only SQLite collection, WAL write retry, and 75-row non-contending batching.
 """
 
@@ -63,6 +65,28 @@ VERIFIED_VENDOR_TOKENS = (
 )
 
 MIN_VERIFIED_COGS_RATIO = float(os.getenv("MIN_VERIFIED_COGS_RATIO", "0.15"))
+
+
+def _suggest_vendor_for_unmapped(brand: str, category: str, title: str) -> str:
+    txt = f"{brand} {category} {title}".upper()
+    rules = [
+        ("MOTION INDUSTRIES", ("BEARING", "VALVE", "PUMP", "BELT", "SEAL", "COUPLING", "HYDRAULIC", "PNEUMATIC")),
+        ("MSC DIRECT", ("END MILL", "DRILL BIT", "CALIPER", "MICROMETER", "TAP", "DIE", "CARBIDE", "MACHIN")),
+        ("FASTENAL", ("BOLT", "SCREW", "HEX NUT", "WASHER", "FASTENER", "ANCHOR", "THREAD")),
+        ("FERGUSON", ("FAUCET", "PLUMBING", "PIPE", "TOILET", "SHOWER", "FLANGE", "PV", "COPPER")),
+        ("GRAINGER", ("SAFETY", "GLOVE", "RESPIRATOR", "EXTINGUISHER", "LOCKOUT", "PPE")),
+        ("JB TOOLS", ("SOCKET", "WRENCH", "RATCHET", "TORQUE", "OBD", "SCANNER", "DIAGNOSTIC", "AUTOMOTIVE")),
+        ("IMPERIAL DADE", ("JANITOR", "TRASH BAG", "CAN LINER", "MOP", "DISINFECT", "SANITIZ", "PAPER TOWEL")),
+        ("LOLLICUPSTORE", ("CUP", "LID", "STRAW", "BOBA", "SYRUP", "TAKEOUT", "PORTION", "NAPKIN")),
+        ("ATLANTIC SPICE", ("SPICE", "HERB", "SEASONING", "PEPPER", "CINNAMON", "TEA", "OREGANO", "PAPRIKA")),
+        ("FRONTIER CO-OP", ("ORGANIC", "BOTANICAL", "ESSENTIAL OIL", "BULK HERB")),
+        ("MARLO BEAUTY SUPPLY", ("SHAMPOO", "CONDITIONER", "CLIPPER", "TRIMMER", "SALON", "WAX", "GEL POLISH", "NAIL")),
+        ("PETEDGE", ("DOG", "CAT", "PET", "GROOM", "LEASH", "COLLAR", "CLIPPER BLADE", "KENNEL")),
+    ]
+    for vendor, kws in rules:
+        if any(k in txt for k in kws):
+            return vendor
+    return "OPEN WHOLESALE SEARCH"
 
 
 def is_verified_vendor(vendor: Any) -> bool:
@@ -381,6 +405,8 @@ def collect_backlog_leads(
             if bb < 9.50:
                 continue
             est_ws = round(bb * 0.40, 2)
+            upc_val = str(d.get("upc") or "").strip()
+            suggested_vendor = _suggest_vendor_for_unmapped(brand, d.get("category") or "", d.get("title") or "")
             seen_asins.add(asin)
             leads.append({
                 "asin": asin,
@@ -389,7 +415,7 @@ def collect_backlog_leads(
                 "category": d.get("category") or "",
                 "vendor": "Unmapped (Needs Catalog Match)",
                 "vendor_sku": "",
-                "upc": str(d.get("upc") or "").strip(),
+                "upc": upc_val,
                 "mpn": str(d.get("mpn") or "").strip(),
                 "cost_source": "MODELED_ESTIMATE",
                 "is_ungated": d.get("is_ungated") or "NO",
@@ -402,7 +428,8 @@ def collect_backlog_leads(
                 "competitive_fba": int(d.get("fba_sellers") if d.get("fba_sellers") is not None else 0),
                 "total_sellers": int(d.get("num_sellers") or 2),
                 "sales_rank": int(d.get("sales_rank") or d.get("rank") or 0),
-                "confidence_tier": "[CANDIDATE — NEEDS CATALOG MATCH]",
+                "confidence_tier": f"[UNMAPPED — SUGGEST: {suggested_vendor}]",
+                "notes": f"Suggested Source: {suggested_vendor} | UPC: {upc_val or 'N/A'}",
                 "status": "Candidate Cache Target (Modeled Estimate)",
                 "_source_table": "candidate_cache",
             })
@@ -492,7 +519,7 @@ def post_batch_with_retry(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Stream backlog leads to Google Sheets safely (v20.83).")
+    parser = argparse.ArgumentParser(description="Stream backlog leads to Google Sheets safely (v20.84).")
     parser.add_argument("--batch-size", type=int, default=75)
     parser.add_argument("--max-modeled", type=int, default=30000)
     parser.add_argument("--reset-sync", action="store_true")
