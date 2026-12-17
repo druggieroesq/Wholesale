@@ -1,17 +1,14 @@
 #!/usr/bin/env python3
 """
-tools/scrape_fastenal_deals.py (v2.4 — Universal Credentials + Multi-Page Akamai Bypass + Keepa MRO Discovery)
+tools/scrape_fastenal_deals.py (v2.5 — Optional RESIDENTIAL_PROXY + Clean Skip + Keepa 20/min Pacing)
 -------------------------------------------------------------------------------------------------------------
 - Authenticates to Fastenal (`fastenal.com`) using universal `DISTRIBUTOR_USER` and `DISTRIBUTOR_PASS`
   environment variables (with optional `FASTENAL_USER` / `FASTENAL_PASS` fallback) in HTTP/1.1 Chromium.
-- Captures `/catalog/api/` XHR responses, embedded SSR JSON state, and DOM product cards across
-  paginated storefront search pages (`page=1..max_pages`).
-- Falls back to Keepa MRO brand discovery (`FASTENAL_MRO_BRANDS`), marking catalog-priced matches as
-  `ACTIVE` (`[VERIFIED WHOLESALE]`) and Keepa-discovered MRO candidates without live portal pricing as
-  `MANUAL_REVIEW` (`[KEEPA MRO DISCOVERY]`).
-- Uses inclusive distributor-tab thresholds (`>= 30 u/mo`, `>= $2.50/u` net, `>= $100.00/mo` pool) and
-  automatically syncs newly harvested SKUs/leads through `auto_cross_catalog_matcher_daemon.py` and
-  `push_full_backlog_to_sheet.py`.
+- Routes Playwright through `RESIDENTIAL_PROXY` (if set) to bypass Akamai datacenter blocks; if unset,
+  skips the blocked storefront crawl cleanly (unless `FORCE_NO_PROXY_SCRAPE=1`) so it never stalls
+  `weekly_catalog_refresh.py`.
+- Runs Keepa MRO brand discovery (`FASTENAL_MRO_BRANDS`) tuned for a 20 tokens/min bucket (`perPage=100`,
+  `tokensLeft <= 5` throttle).
 """
 
 import argparse
@@ -30,6 +27,7 @@ import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
+from urllib.parse import urlparse
 
 import pandas as pd
 import requests
@@ -176,6 +174,35 @@ HEADERS = {
     "Accept": "application/json, text/plain, */*",
     "Accept-Language": "en-US,en;q=0.9",
 }
+
+
+def get_playwright_proxy() -> Optional[Dict[str, str]]:
+    """
+    Parses RESIDENTIAL_PROXY (or PLAYWRIGHT_PROXY) into Playwright's
+    required {'server', 'username', 'password'} dictionary.
+    """
+    raw = (
+        os.getenv("RESIDENTIAL_PROXY")
+        or os.getenv("PLAYWRIGHT_PROXY")
+        or ""
+    ).strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = f"http://{raw}"
+
+    parsed = urlparse(raw)
+    if not parsed.hostname or not parsed.port:
+        logger.warning("Invalid RESIDENTIAL_PROXY format (expected http://[user:pass@]host:port): %s", raw)
+        return None
+
+    proxy_cfg: Dict[str, str] = {
+        "server": f"{parsed.scheme or 'http'}://{parsed.hostname}:{parsed.port}",
+    }
+    if parsed.username and parsed.password:
+        proxy_cfg["username"] = parsed.username
+        proxy_cfg["password"] = parsed.password
+    return proxy_cfg
 
 
 def norm_brand(b: Any) -> str:
@@ -392,6 +419,14 @@ def harvest_via_playwright(
     max_pages_per_term: int = 5,
     freight_per_unit: float = 0.75,
 ) -> List[Dict[str, Any]]:
+    proxy_cfg = get_playwright_proxy()
+    if not proxy_cfg and os.getenv("FORCE_NO_PROXY_SCRAPE", "0") != "1":
+        logger.info(
+            "Skipping Fastenal Playwright portal crawl: RESIDENTIAL_PROXY is not set "
+            "(Akamai blocks Railway IP with HTTP 403). Proceeding straight to Keepa MRO discovery."
+        )
+        return []
+
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
@@ -402,15 +437,20 @@ def harvest_via_playwright(
     seen_skus: Set[str] = set()
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=True,
-            args=[
+        launch_kwargs: Dict[str, Any] = {
+            "headless": True,
+            "args": [
                 "--no-sandbox",
                 "--disable-dev-shm-usage",
                 "--disable-http2",
                 "--disable-blink-features=AutomationControlled",
             ],
-        )
+        }
+        if proxy_cfg:
+            launch_kwargs["proxy"] = proxy_cfg
+            logger.info("Routing Fastenal Chromium through RESIDENTIAL_PROXY (%s)", proxy_cfg["server"])
+
+        browser = p.chromium.launch(**launch_kwargs)
         ctx = browser.new_context(
             user_agent=HEADERS["User-Agent"],
             viewport={"width": 1366, "height": 900},
@@ -651,11 +691,9 @@ def keepa_request_with_retry(
         resp.raise_for_status()
         data = resp.json()
         tokens_left = data.get("tokensLeft")
-        if isinstance(tokens_left, (int, float)) and tokens_left <= 35:
-            refill_ms = int(data.get("refillIn") or 45000)
-            wait_sec = max(30, min(90, int(refill_ms / 1000) + 8))
-            logger.info(f"[KEEPA-THROTTLE] tokensLeft={tokens_left}; pausing {wait_sec}s for refill...")
-            time.sleep(wait_sec)
+        if isinstance(tokens_left, (int, float)) and tokens_left <= 5:
+            logger.info(f"[KEEPA-PACE] tokensLeft={tokens_left}; pausing 15s for refill...")
+            time.sleep(15)
         return data
 
     raise RuntimeError("Keepa rate limit persisted.")
@@ -701,7 +739,7 @@ def post_leads_safe(leads: List[Dict[str, Any]]) -> None:
 def run_fastenal_keepa_finder(
     blocked: Set[str],
     catalog_lookup: Dict[str, float],
-    per_page: int = 500,
+    per_page: int = 100,
     pages: int = 3,
 ) -> int:
     if not KEEPA_API_KEY:
@@ -727,7 +765,7 @@ def run_fastenal_keepa_finder(
             "buyBoxIsAmazon": False,
             "salesRankDrops30_gte": 12,
             "sort": [["salesRankDrops30", "desc"]],
-            "perPage": max(50, min(per_page, 500)),
+            "perPage": max(50, min(per_page, 100)),
             "page": page,
         }
         try:
@@ -944,7 +982,7 @@ def run_fastenal_ingestion(max_pages_per_term: int = 5, pages: int = 3) -> int:
         return 0
 
     try:
-        logger.info("Starting Fastenal B2B Catalog & Keepa Reverse-MRO Sourcing Engine (v2.4)...")
+        logger.info("Starting Fastenal B2B Catalog & Keepa Reverse-MRO Sourcing Engine (v2.5)...")
         blocked = load_blocked_brands()
 
         cat_records = fetch_fastenal_catalog_records(
@@ -972,9 +1010,9 @@ def run_fastenal_ingestion(max_pages_per_term: int = 5, pages: int = 3) -> int:
                 if mpn_clean:
                     catalog_lookup[mpn_clean] = float(r["unit_cost"])
         else:
-            logger.info("Fastenal storefront blocked/0 SKUs — proceeding directly to Fastenal Keepa-Finder MRO discovery...")
+            logger.info("Fastenal storefront skipped/0 SKUs — proceeding directly to Fastenal Keepa-Finder MRO discovery...")
 
-        keepa_leads = run_fastenal_keepa_finder(blocked, catalog_lookup, per_page=500, pages=pages)
+        keepa_leads = run_fastenal_keepa_finder(blocked, catalog_lookup, per_page=100, pages=pages)
         return len(cat_records) + keepa_leads
     finally:
         try:
@@ -985,9 +1023,9 @@ def run_fastenal_ingestion(max_pages_per_term: int = 5, pages: int = 3) -> int:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Fastenal B2B Catalog + Keepa Reverse-MRO Sourcing Engine v2.4")
+    parser = argparse.ArgumentParser(description="Fastenal B2B Catalog + Keepa Reverse-MRO Sourcing Engine v2.5")
     parser.add_argument("--max-pages", type=int, default=5, help="Max storefront search pages per MRO keyword")
-    parser.add_argument("--keepa-pages", type=int, default=3, help="Max Keepa Finder pages (500 ASINs/page)")
+    parser.add_argument("--keepa-pages", type=int, default=3, help="Max Keepa Finder pages (100 ASINs/page)")
     parser.add_argument("--run-pipeline", action="store_true", help="Run cross-catalog matcher and Google Sheets sync after scraping")
     args = parser.parse_args()
     count = run_fastenal_ingestion(max_pages_per_term=args.max_pages, pages=args.keepa_pages)
