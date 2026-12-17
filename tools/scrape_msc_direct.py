@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
-tools/scrape_msc_direct.py (v3.3 — Universal Credentials + Multi-Page Akamai Bypass + Keepa MRO Discovery)
+tools/scrape_msc_direct.py (v3.4 — Optional RESIDENTIAL_PROXY + Clean Skip + Keepa 20/min Pacing)
 ----------------------------------------------------------------------------------------------------------
 - Authenticates to MSC Industrial Supply (`mscdirect.com`) using universal `DISTRIBUTOR_USER` and
   `DISTRIBUTOR_PASS` environment variables (with optional `MSC_USER` / `MSC_PASS` fallback).
-- Crawls 10 core MRO categories + 24 high-ROI MRO search terms across `page=1..max_pages` in HTTP/1.1
-  Chromium, intercepting live XHR JSON payloads, SSR script state, JSON-LD, and DOM product cards.
+- Routes Playwright through `RESIDENTIAL_PROXY` (if set) to bypass bot-wall blocks; if unset,
+  skips the blocked storefront crawl cleanly (unless `FORCE_NO_PROXY_SCRAPE=1`) so it never stalls
+  `weekly_catalog_refresh.py`.
 - Saves canonical `MSC DIRECT` catalog files (`MSC_Direct_Catalog.csv`, `msc_normalized.csv/.parquet`,
   and `msc_direct_normalized.csv/.parquet`) to both `incoming/` and `indexed/`.
-- Runs Keepa Reverse-MRO discovery across MSC's core metalworking, measuring, abrasive, and MRO brands
-  using inclusive distributor-tab thresholds (`>= 30 u/mo`, `>= $2.50/u` net, `>= $100/mo` pool) and
-  triggers `auto_cross_catalog_matcher_daemon.py` + `push_full_backlog_to_sheet.py`.
+- Runs Keepa Reverse-MRO discovery tuned for a 20 tokens/min bucket (`perPage=100`, `tokensLeft <= 5`
+  throttle) and triggers `auto_cross_catalog_matcher_daemon.py` + `push_full_backlog_to_sheet.py`.
 """
 
 import argparse
@@ -26,7 +26,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
-from urllib.parse import quote_plus, urljoin
+from urllib.parse import quote_plus, urljoin, urlparse
 
 import pandas as pd
 import requests
@@ -144,6 +144,35 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+
+def get_playwright_proxy() -> Optional[Dict[str, str]]:
+    """
+    Parses RESIDENTIAL_PROXY (or PLAYWRIGHT_PROXY) into Playwright's
+    required {'server', 'username', 'password'} dictionary.
+    """
+    raw = (
+        os.getenv("RESIDENTIAL_PROXY")
+        or os.getenv("PLAYWRIGHT_PROXY")
+        or ""
+    ).strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = f"http://{raw}"
+
+    parsed = urlparse(raw)
+    if not parsed.hostname or not parsed.port:
+        logger.warning("Invalid RESIDENTIAL_PROXY format (expected http://[user:pass@]host:port): %s", raw)
+        return None
+
+    proxy_cfg: Dict[str, str] = {
+        "server": f"{parsed.scheme or 'http'}://{parsed.hostname}:{parsed.port}",
+    }
+    if parsed.username and parsed.password:
+        proxy_cfg["username"] = parsed.username
+        proxy_cfg["password"] = parsed.password
+    return proxy_cfg
 
 
 def load_blocked_brands() -> Set[str]:
@@ -476,8 +505,9 @@ def keepa_request_with_retry(
 
         resp.raise_for_status()
         data = resp.json()
-        if isinstance(data.get("tokensLeft"), (int, float)) and data["tokensLeft"] <= 35:
-            time.sleep(35)
+        if isinstance(data.get("tokensLeft"), (int, float)) and data["tokensLeft"] <= 5:
+            logger.info("[KEEPA-PACE] tokensLeft=%s; sleeping 15s...", data["tokensLeft"])
+            time.sleep(15)
         return data
     raise RuntimeError("Keepa rate limit persisted.")
 
@@ -540,7 +570,7 @@ def run_msc_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float], pa
             "buyBoxIsAmazon": False,
             "salesRankDrops30_gte": 12,
             "sort": [["salesRankDrops30", "desc"]],
-            "perPage": 400,
+            "perPage": 100,
             "page": page,
         }
         try:
@@ -553,7 +583,7 @@ def run_msc_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float], pa
             batch = [str(a).strip().upper() for a in (data.get("asinList") or []) if a]
             logger.info("[MSC-KEEPA-FINDER] Matched %s total ASINs (page %d: %d)", data.get("totalResults", len(batch)), page, len(batch))
             candidate_asins.extend(batch)
-            if len(batch) < 400:
+            if len(batch) < 100:
                 break
         except Exception as e:
             logger.warning("MSC Keepa Finder error: %s", e)
@@ -712,7 +742,7 @@ def run_msc_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float], pa
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="MSC Direct Full B2B Scraper + Keepa MRO Discovery (v3.3)")
+    parser = argparse.ArgumentParser(description="MSC Direct Full B2B Scraper + Keepa MRO Discovery (v3.4)")
     parser.add_argument("--max-items", type=int, default=15000)
     parser.add_argument("--max-pages", type=int, default=5)
     parser.add_argument("--keepa-pages", type=int, default=3)
@@ -733,110 +763,122 @@ def main() -> None:
                 added += 1
         return added
 
-    try:
-        from playwright.sync_api import sync_playwright
-        with sync_playwright() as p:
-            browser = p.chromium.launch(
-                headless=True,
-                args=[
-                    "--no-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--disable-http2",
-                    "--disable-blink-features=AutomationControlled",
-                ],
-            )
-            ctx = browser.new_context(
-                user_agent=USER_AGENT,
-                viewport={"width": 1366, "height": 900},
-                locale="en-US",
-                ignore_https_errors=True,
-            )
-            ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
-            page = ctx.new_page()
+    proxy_cfg = get_playwright_proxy()
+    if not proxy_cfg and os.getenv("FORCE_NO_PROXY_SCRAPE", "0") != "1":
+        logger.info(
+            "Skipping MSC Direct Playwright portal crawl: RESIDENTIAL_PROXY is not set "
+            "(bot-wall blocks Railway IP with 'Pardon Our Interruption'). "
+            "Proceeding straight to Keepa MRO discovery."
+        )
+    else:
+        try:
+            from playwright.sync_api import sync_playwright
+            with sync_playwright() as p:
+                launch_kwargs: Dict[str, Any] = {
+                    "headless": True,
+                    "args": [
+                        "--no-sandbox",
+                        "--disable-dev-shm-usage",
+                        "--disable-http2",
+                        "--disable-blink-features=AutomationControlled",
+                    ],
+                }
+                if proxy_cfg:
+                    launch_kwargs["proxy"] = proxy_cfg
+                    logger.info("Routing MSC Direct Chromium through RESIDENTIAL_PROXY (%s)", proxy_cfg["server"])
 
-            def _on_response(resp) -> None:
-                try:
-                    ct = (resp.headers.get("content-type") or "").lower()
-                    if "json" not in ct or resp.status >= 400:
-                        return
-                    if any(k in resp.url.lower() for k in ("product", "search", "catalog", "browse", "price", "graphql", "item")):
-                        added = _add_records(extract_records_from_json_payload(resp.json(), blocked))
-                        if added > 0:
-                            logger.info("Intercepted +%d SKUs from MSC JSON | total=%d", added, len(records_by_key))
-                except Exception:
-                    pass
+                browser = p.chromium.launch(**launch_kwargs)
+                ctx = browser.new_context(
+                    user_agent=USER_AGENT,
+                    viewport={"width": 1366, "height": 900},
+                    locale="en-US",
+                    ignore_https_errors=True,
+                )
+                ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
+                page = ctx.new_page()
 
-            page.on("response", _on_response)
-            try:
-                page.goto(BASE_URL, timeout=30000, wait_until="domcontentloaded")
-                page.wait_for_timeout(2000)
-            except Exception:
-                pass
-
-            if DISTRIBUTOR_USER and DISTRIBUTOR_PASS:
-                try:
-                    logger.info("Authenticating to MSC Direct portal as %s...", DISTRIBUTOR_USER)
-                    page.goto(
-                        f"{BASE_URL}/webapp/wcs/stores/servlet/LogonForm",
-                        timeout=30000,
-                        wait_until="domcontentloaded",
-                    )
-                    page.wait_for_timeout(1500)
-                    user_el = page.locator("input[name='logonId'], input[type='email'], input[name*='user' i]").first
-                    pass_el = page.locator("input[name='logonPassword'], input[type='password']").first
-                    if user_el.count() > 0 and pass_el.count() > 0:
-                        user_el.fill(DISTRIBUTOR_USER)
-                        pass_el.fill(DISTRIBUTOR_PASS)
-                        pass_el.press("Enter")
-                        page.wait_for_timeout(3500)
-                        logger.info("MSC Direct login submitted; current URL: %s", page.url)
-                except Exception as login_err:
-                    logger.warning("MSC Direct login notice: %s", login_err)
-
-            for cat_url in CATEGORY_URLS:
-                if len(records_by_key) >= args.max_items:
-                    break
-                for pg in range(1, min(args.max_pages, 4) + 1):
-                    if len(records_by_key) >= args.max_items:
-                        break
-                    target_url = f"{cat_url}?page={pg}" if pg > 1 else cat_url
+                def _on_response(resp) -> None:
                     try:
-                        resp = page.goto(target_url, timeout=25000, wait_until="domcontentloaded")
-                        if not resp or resp.status >= 400:
-                            break
-                        page.wait_for_timeout(1800)
-                        cards, _ = harvest_rendered_cards(page.content(), blocked)
-                        added = _add_records(cards)
-                        if added == 0 and pg > 1:
-                            break
+                        ct = (resp.headers.get("content-type") or "").lower()
+                        if "json" not in ct or resp.status >= 400:
+                            return
+                        if any(k in resp.url.lower() for k in ("product", "search", "catalog", "browse", "price", "graphql", "item")):
+                            added = _add_records(extract_records_from_json_payload(resp.json(), blocked))
+                            if added > 0:
+                                logger.info("Intercepted +%d SKUs from MSC JSON | total=%d", added, len(records_by_key))
                     except Exception:
-                        break
+                        pass
 
-            for term in SEARCH_TERMS:
-                if len(records_by_key) >= args.max_items:
-                    break
-                for pg in range(1, args.max_pages + 1):
-                    if len(records_by_key) >= args.max_items:
-                        break
+                page.on("response", _on_response)
+                try:
+                    page.goto(BASE_URL, timeout=30000, wait_until="domcontentloaded")
+                    page.wait_for_timeout(2000)
+                except Exception as nav_err:
+                    logger.warning("MSC Direct homepage navigation notice: %s", nav_err)
+
+                if DISTRIBUTOR_USER and DISTRIBUTOR_PASS:
                     try:
-                        resp = page.goto(
-                            f"{BASE_URL}/browse/tn/?searchterm={quote_plus(term)}&page={pg}",
-                            timeout=25000,
+                        logger.info("Authenticating to MSC Direct portal as %s...", DISTRIBUTOR_USER)
+                        page.goto(
+                            f"{BASE_URL}/webapp/wcs/stores/servlet/LogonForm",
+                            timeout=30000,
                             wait_until="domcontentloaded",
                         )
-                        if not resp or resp.status >= 400:
-                            break
-                        page.wait_for_timeout(1800)
-                        cards, _ = harvest_rendered_cards(page.content(), blocked)
-                        added = _add_records(cards)
-                        if added == 0 and pg > 1:
-                            break
-                    except Exception:
-                        break
+                        page.wait_for_timeout(1500)
+                        user_el = page.locator("input[name='logonId'], input[type='email'], input[name*='user' i]").first
+                        pass_el = page.locator("input[name='logonPassword'], input[type='password']").first
+                        if user_el.count() > 0 and pass_el.count() > 0:
+                            user_el.fill(DISTRIBUTOR_USER)
+                            pass_el.fill(DISTRIBUTOR_PASS)
+                            pass_el.press("Enter")
+                            page.wait_for_timeout(3500)
+                            logger.info("MSC Direct login submitted; current URL: %s", page.url)
+                    except Exception as login_err:
+                        logger.warning("MSC Direct login notice: %s", login_err)
 
-            browser.close()
-    except Exception as exc:
-        logger.warning("Playwright notice: %s", exc)
+                for cat_url in CATEGORY_URLS:
+                    if len(records_by_key) >= args.max_items:
+                        break
+                    for pg in range(1, min(args.max_pages, 4) + 1):
+                        if len(records_by_key) >= args.max_items:
+                            break
+                        target_url = f"{cat_url}?page={pg}" if pg > 1 else cat_url
+                        try:
+                            resp = page.goto(target_url, timeout=25000, wait_until="domcontentloaded")
+                            if not resp or resp.status >= 400:
+                                break
+                            page.wait_for_timeout(1800)
+                            cards, _ = harvest_rendered_cards(page.content(), blocked)
+                            added = _add_records(cards)
+                            if added == 0 and pg > 1:
+                                break
+                        except Exception as nav_err:
+                            logger.warning("Navigation error on %s page %d: %s", target_url, pg, nav_err)
+                            break
+
+                for term in SEARCH_TERMS:
+                    if len(records_by_key) >= args.max_items:
+                        break
+                    for pg in range(1, args.max_pages + 1):
+                        if len(records_by_key) >= args.max_items:
+                            break
+                        search_url = f"{BASE_URL}/browse/tn/?searchterm={quote_plus(term)}&page={pg}"
+                        try:
+                            resp = page.goto(search_url, timeout=25000, wait_until="domcontentloaded")
+                            if not resp or resp.status >= 400:
+                                break
+                            page.wait_for_timeout(1800)
+                            cards, _ = harvest_rendered_cards(page.content(), blocked)
+                            added = _add_records(cards)
+                            if added == 0 and pg > 1:
+                                break
+                        except Exception as nav_err:
+                            logger.warning("Navigation error on %s page %d: %s", search_url, pg, nav_err)
+                            break
+
+                browser.close()
+        except Exception as exc:
+            logger.warning("Playwright notice: %s", exc)
 
     rows = list(records_by_key.values())[: args.max_items]
     save_catalog(rows)
@@ -844,9 +886,9 @@ def main() -> None:
     catalog_lookup.update({r["clean_mpn"]: float(r["unit_cost"]) for r in rows if r.get("clean_mpn")})
 
     if not rows:
-        logger.info("MSC Direct portal returned 0 SKUs — running MSC Keepa-Finder MRO discovery...")
+        logger.info("MSC Direct portal skipped/0 SKUs — running MSC Keepa-Finder MRO discovery...")
     keepa_leads = run_msc_keepa_finder(blocked, catalog_lookup, pages=args.keepa_pages)
-    logger.info("MSC Direct v3.3 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
+    logger.info("MSC Direct v3.4 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
 
     if len(rows) > 0 or keepa_leads > 0:
         for cmd in (
