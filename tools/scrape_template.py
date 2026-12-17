@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """
-tools/scrape_template.py (v3.2 — Shared DISTRIBUTOR_USER/PASS + KeepaClient Circuit Breaker + Parquet Index)
+tools/scrape_template.py (v3.3 — Optional RESIDENTIAL_PROXY + KeepaClient v2.0 + Shared Credentials)
 ------------------------------------------------------------------------------------------------------------
 Standardized template for newly approved wholesale/B2B distributor scrapers:
 - Reads shared global `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS` (and `DISTRIBUTOR_EMAIL` /
   `DISTRIBUTOR_PASSWORD`) first, with optional vendor-specific `<VENDOR>_USER` / `<VENDOR>_PASS` fallback.
-- Uses shared `tools/keepa_client.py` (`KeepaClient`, max 2 retries / 15s cap) instead of local 15x60s 429 loops.
+- Provides `get_playwright_proxy()` for optional `RESIDENTIAL_PROXY` / `PLAYWRIGHT_PROXY` support and
+  a `REQUIRES_RESIDENTIAL_PROXY` flag to skip Akamai/Imperva-blocked portals cleanly when unset.
+- Uses shared `tools/keepa_client.py` (`KeepaClient` v2.0, `min_tokens_floor=5`, `pace_sleep_sec=15`).
 - Enforces NFD-normalized IP blocklist (`permanent_blocks` + structured entries) and <= 10.0 lb ceiling.
 - Writes normalized CSV and Parquet files (`<Vendor>_Catalog.csv`, `<vendor_prefix>_normalized.csv/.parquet`)
   to `incoming/` and `indexed/` with canonical `mpn_clean`, `upc_gtin14`, `unit_cost`, and `pack_qty` columns.
@@ -27,6 +29,7 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import urlparse
 
 import pandas as pd
 from dotenv import load_dotenv
@@ -46,6 +49,7 @@ VENDOR_PREFIX = "NEWDIST"
 BASE_URL = "https://www.example-distributor.com"
 LOGIN_URL = f"{BASE_URL}/login"
 CATALOG_FILENAME = "New_Distributor_Catalog.csv"
+REQUIRES_RESIDENTIAL_PROXY = False  # Set True for Akamai/Imperva-blocked distributors
 
 logging.basicConfig(
     level=logging.INFO,
@@ -83,6 +87,35 @@ HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
 }
+
+
+def get_playwright_proxy() -> Optional[Dict[str, str]]:
+    """
+    Parses RESIDENTIAL_PROXY (or PLAYWRIGHT_PROXY) into Playwright's
+    required {'server', 'username', 'password'} dictionary.
+    """
+    raw = (
+        os.getenv("RESIDENTIAL_PROXY")
+        or os.getenv("PLAYWRIGHT_PROXY")
+        or ""
+    ).strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = f"http://{raw}"
+
+    parsed = urlparse(raw)
+    if not parsed.hostname or not parsed.port:
+        logger.warning("Invalid RESIDENTIAL_PROXY format (expected http://[user:pass@]host:port): %s", raw)
+        return None
+
+    proxy_cfg: Dict[str, str] = {
+        "server": f"{parsed.scheme or 'http'}://{parsed.hostname}:{parsed.port}",
+    }
+    if parsed.username and parsed.password:
+        proxy_cfg["username"] = parsed.username
+        proxy_cfg["password"] = parsed.password
+    return proxy_cfg
 
 
 def get_distributor_credentials(vendor_env_prefix: str = VENDOR_PREFIX) -> Tuple[str, str]:
@@ -271,13 +304,30 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
 
 
 def harvest_catalog(blocked: Set[str], max_items: int = 0, inbound_per_unit: float = 0.35) -> List[Dict[str, Any]]:
+    proxy_cfg = get_playwright_proxy()
+    if REQUIRES_RESIDENTIAL_PROXY and not proxy_cfg and os.getenv("FORCE_NO_PROXY_SCRAPE", "0") != "1":
+        logger.info(
+            "Skipping %s Playwright portal crawl: RESIDENTIAL_PROXY is not set. "
+            "Set RESIDENTIAL_PROXY in Railway Variables or drop CSV into incoming/.",
+            VENDOR_DISPLAY,
+        )
+        return []
+
     user, pwd = get_distributor_credentials(VENDOR_PREFIX)
     if not user or not pwd:
         raise RuntimeError(f"FAIL-CLOSED: Set DISTRIBUTOR_USER/DISTRIBUTOR_PASS (or {VENDOR_PREFIX}_USER/PASS) in .env")
+
     # Implement authenticated Playwright/API storefront crawl for the specific distributor here.
-    # For any optional Keepa fallback lookup, use `KeepaClient`:
+    # Pass `proxy=proxy_cfg` into `p.chromium.launch(...)` when `proxy_cfg` is not None.
+    # For any optional Keepa fallback lookup, use `KeepaClient` (v2.0):
     if KEEPA_API_KEY:
-        _ = KeepaClient(api_key=KEEPA_API_KEY, max_retries=2, max_wait_sec=15)
+        _ = KeepaClient(
+            api_key=KEEPA_API_KEY,
+            max_retries=2,
+            max_wait_sec=15,
+            min_tokens_floor=5,
+            pace_sleep_sec=15,
+        )
     return []
 
 
@@ -343,7 +393,7 @@ def run_ingestion(max_items: int = 0, inbound_per_unit: float = 0.35, run_pipeli
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=f"{VENDOR_DISPLAY} Catalog Scraper v3.2")
+    parser = argparse.ArgumentParser(description=f"{VENDOR_DISPLAY} Catalog Scraper v3.3")
     parser.add_argument("--max-items", type=int, default=0, help="Max items to harvest (0 = full catalog)")
     parser.add_argument("--inbound-per-unit", type=float, default=0.35, help="Estimated inbound shipping/prep per unit")
     parser.add_argument("--run-pipeline", action="store_true", help="Run cross-catalog matcher and 75-row sheet sync")
