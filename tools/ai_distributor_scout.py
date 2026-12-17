@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
 """
-AI Unmapped-Lead Distributor Scout Bot (v1.6)
+AI Unmapped-Lead Distributor Scout Bot (v1.7 - Anti-Hallucination Free Tier)
 GitHub path: tools/ai_distributor_scout.py
 
-Updates in v1.6:
-- Wrapped `PRAGMA journal_mode=WAL;` and `enforce_catalog_price_precedence()` in `try/except sqlite3.OperationalError`
-  so busy SQLite locks from concurrent daemons never crash startup.
-- Added safe `try/except sqlite3.OperationalError` retries around DB writes during Gemini discovery loops.
-- Uses `gemini-3.5-flash-lite` by default.
-- Removed non-existent `is_ungated` column reference from `candidate_cache` query.
-- Checks both DB_PATH and MRO_DB_PATH env vars.
-- Uses shared `/tmp/sheet_webhook.lock` (fcntl.flock) so it never collides with push_full_backlog_to_sheet.py.
-- Includes fallback Google Sheets webhook URL.
+Updates in v1.7:
+- Designed for Gemini Free Tier (google_search disabled by default; toggle with GEMINI_USE_SEARCH=1).
+- Forces `product_url` to root domain and `ai_estimated_unit_cost` to NULL in free-tier mode
+  to eliminate fake deep links and hallucinated unit prices.
+- Adds live HTTP domain verification (`verify_domain_live`) to drop dead/hallucinated domains.
+- Instructs Gemini to abstain (return empty list) for obscure/private-label brands.
+- Tags free-tier results as `BRAND_LEVEL_FREE_TIER` / `UNVERIFIED_FREE_TIER`.
+- Keeps WAL mode, 60s busy_timeout, try/except DB write safety, and /tmp/sheet_webhook.lock.
 """
 
 import fcntl
@@ -39,6 +38,7 @@ SHEET_WEBHOOK_URL = (
 )
 WEBHOOK_LOCK = "/tmp/sheet_webhook.lock"
 GEMINI_MODEL = os.getenv("GEMINI_SCOUT_MODEL", "gemini-3.5-flash-lite")
+USE_GOOGLE_SEARCH = os.getenv("GEMINI_USE_SEARCH", "0").strip().lower() in {"1", "true", "yes"}
 
 RETAIL_EXCLUDED_DOMAINS = {
     "amazon.com", "walmart.com", "ebay.com", "target.com", "homedepot.com",
@@ -61,6 +61,8 @@ BASELINE_EXISTING_DISTRIBUTORS = {
     "clearbrand", "clearbrand.com", "lollicup", "lollicupstore.com"
 }
 
+DOMAIN_CACHE = {}
+
 
 def normalize_domain(url_or_domain: str) -> str:
     if not url_or_domain:
@@ -72,6 +74,34 @@ def normalize_domain(url_or_domain: str) -> str:
     if host.startswith("www."):
         host = host[4:]
     return host
+
+
+def verify_domain_live(domain: str, timeout: float = 5.0) -> bool:
+    """Confirm the suggested distributor domain actually resolves and serves HTTP."""
+    if not domain or "." not in domain:
+        return False
+    if domain in DOMAIN_CACHE:
+        return DOMAIN_CACHE[domain]
+
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; MROScoutBot/1.7)"}
+    ok = False
+    for scheme in ("https://", "http://"):
+        url = f"{scheme}{domain}"
+        try:
+            resp = requests.head(url, headers=headers, timeout=timeout, allow_redirects=True)
+            if resp.status_code in (200, 301, 302, 403):
+                ok = True
+                break
+            if resp.status_code in (405, 400):
+                resp = requests.get(url, headers=headers, timeout=timeout, allow_redirects=True, stream=True)
+                if resp.status_code in (200, 301, 302, 403):
+                    ok = True
+                    break
+        except Exception:
+            continue
+
+    DOMAIN_CACHE[domain] = ok
+    return ok
 
 
 def load_existing_distributor_exclusions(conn: sqlite3.Connection):
@@ -136,8 +166,8 @@ def init_db(conn: sqlite3.Connection):
                 distributor_domain TEXT NOT NULL,
                 product_url TEXT,
                 ai_estimated_unit_cost REAL,
-                ai_price_status TEXT DEFAULT 'PROVISIONAL_PUBLIC_WEB',
-                match_type TEXT DEFAULT 'EXACT_SKU_VERIFIED',
+                ai_price_status TEXT DEFAULT 'UNVERIFIED_FREE_TIER',
+                match_type TEXT DEFAULT 'BRAND_LEVEL_FREE_TIER',
                 b2b_account_signals TEXT,
                 confidence REAL DEFAULT 0.0,
                 monthly_velocity REAL DEFAULT 0.0,
@@ -159,7 +189,7 @@ def enforce_catalog_price_precedence(conn: sqlite3.Connection):
             UPDATE ai_distributor_discoveries
             SET ai_estimated_unit_cost = NULL,
                 ai_price_status = 'SUPERSEDED_BY_CATALOG'
-            WHERE ai_price_status = 'PROVISIONAL_PUBLIC_WEB'
+            WHERE ai_price_status IN ('PROVISIONAL_PUBLIC_WEB', 'UNVERIFIED_FREE_TIER')
               AND asin IN (
                   SELECT asin FROM verified_deals
                   WHERE vendor IS NOT NULL
@@ -174,7 +204,7 @@ def enforce_catalog_price_precedence(conn: sqlite3.Connection):
         return 0
 
 
-def fetch_unmapped_brand_batches(conn: sqlite3.Connection, max_brands: int = 20, reps_per_brand: int = 3):
+def fetch_unmapped_brand_batches(conn: sqlite3.Connection, max_brands: int = 20, reps_per_brand: int = 2):
     blocked_brands = set()
     if os.path.exists(IP_BLOCKLIST_PATH):
         try:
@@ -188,7 +218,6 @@ def fetch_unmapped_brand_batches(conn: sqlite3.Connection, max_brands: int = 20,
         except Exception:
             pass
 
-    # 1. Check verified_deals for any explicitly unmapped rows
     try:
         rows = conn.execute("""
             SELECT asin, brand, title, upc, mpn,
@@ -206,7 +235,6 @@ def fetch_unmapped_brand_batches(conn: sqlite3.Connection, max_brands: int = 20,
         print(f"[WARN] Could not read unmapped verified_deals (DB busy): {e}", flush=True)
         rows = []
 
-    # 2. Pull unmapped high-velocity targets directly from candidate_cache
     try:
         cc_rows = conn.execute("""
             SELECT asin, brand, title, upc, mpn,
@@ -252,7 +280,8 @@ def fetch_unmapped_brand_batches(conn: sqlite3.Connection, max_brands: int = 20,
 
 
 def query_gemini_for_sku(client: genai.Client, sku: dict, excluded_tokens: set, excluded_domains: set):
-    prompt = f"""
+    if USE_GOOGLE_SEARCH:
+        prompt = f"""
 Find up to TOP 3 net-new legitimate B2B wholesale, industrial MRO, janitorial, foodservice, or specialty trade distributors in the USA that stock this exact commercial product or brand online:
 - Brand: {sku['brand']}
 - Product Title: {sku['title']}
@@ -263,8 +292,7 @@ Find up to TOP 3 net-new legitimate B2B wholesale, industrial MRO, janitorial, f
 STRICT RULES:
 1. EXCLUDE retail marketplaces and big-box consumer stores (Amazon, Walmart, eBay, Target, Home Depot, Lowe's, Chewy, Costco).
 2. EXCLUDE these distributors already in our system: {', '.join(sorted(list(excluded_domains))[:30])}.
-3. Check whether each distributor site has a wholesale/B2B account portal, accepts resale certificates, or offers Net-30 terms.
-4. If a public unit price is visible on the distributor's product page, extract it as a float; otherwise return null.
+3. If a public unit price is visible on the distributor's product page, extract it as a float; otherwise return null.
 
 Return ONLY valid JSON matching this exact structure (no markdown fences):
 {{
@@ -280,13 +308,42 @@ Return ONLY valid JSON matching this exact structure (no markdown fences):
   ]
 }}
 """
+        config = types.GenerateContentConfig(
+            tools=[types.Tool(google_search=types.GoogleSearch())],
+            temperature=0.1,
+        )
+    else:
+        prompt = f"""
+You are a US B2B wholesale sourcing researcher. Identify up to TOP 3 well-established, REAL USA wholesale/trade distributors that are known to carry this brand's product category:
+- Brand: {sku['brand']}
+- Sample Product: {sku['title']}
+
+ANTI-HALLUCINATION RULES:
+1. Do NOT invent product URLs, SKUs, or prices. Return ONLY the distributor's real root domain (e.g., "kehe.com", "unfi.com", "phillipspet.com", "webstaurantstore.com").
+2. If this brand looks like an obscure Amazon private-label brand with no known US wholesale distributor, ABSTAIN and return {{"distributors": []}}.
+3. EXCLUDE retail marketplaces and big-box consumer stores (Amazon, Walmart, eBay, Target, Home Depot, Lowe's, Chewy, Costco).
+4. EXCLUDE these distributors already in our system: {', '.join(sorted(list(excluded_domains))[:30])}.
+
+Return ONLY valid JSON matching this exact structure (no markdown fences):
+{{
+  "distributors": [
+    {{
+      "name": "Distributor Name",
+      "domain": "example.com",
+      "b2b_signals": "B2B Wholesale Distributor",
+      "confidence": 0.80
+    }}
+  ]
+}}
+"""
+        config = types.GenerateContentConfig(
+            temperature=0.0,
+        )
+
     response = client.models.generate_content(
         model=GEMINI_MODEL,
         contents=prompt,
-        config=types.GenerateContentConfig(
-            tools=[types.Tool(google_search=types.GoogleSearch())],
-            temperature=0.1,
-        ),
+        config=config,
     )
     text = (response.text or "").strip()
     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE | re.DOTALL).strip()
@@ -301,19 +358,29 @@ Return ONLY valid JSON matching this exact structure (no markdown fences):
             continue
         if is_excluded_distributor(name, dom, excluded_tokens, excluded_domains):
             continue
+        if not verify_domain_live(dom):
+            print(f"  [DROP] Dead/unreachable domain filtered out: {dom}", flush=True)
+            continue
+
         seen_domains.add(dom)
-        price = item.get("public_unit_price")
-        try:
-            price = float(price) if price is not None else None
-        except (ValueError, TypeError):
+        if USE_GOOGLE_SEARCH:
+            price = item.get("public_unit_price")
+            try:
+                price = float(price) if price is not None else None
+            except (ValueError, TypeError):
+                price = None
+            product_url = item.get("product_url") or f"https://{dom}"
+        else:
             price = None
+            product_url = f"https://{dom}"
+
         clean_hits.append({
             "name": name or dom,
             "domain": dom,
-            "product_url": item.get("product_url") or f"https://{dom}",
+            "product_url": product_url,
             "public_unit_price": price,
             "b2b_signals": str(item.get("b2b_signals") or "B2B Distributor"),
-            "confidence": float(item.get("confidence") or 0.75),
+            "confidence": float(item.get("confidence") or 0.70),
         })
         if len(clean_hits) >= 3:
             break
@@ -376,6 +443,10 @@ def run_scout_cycle(max_brands: int = 20, sleep_sec: float = 2.0):
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY environment variable is missing.")
 
+    mode_label = "GROUNDED_SEARCH" if USE_GOOGLE_SEARCH else "FREE_TIER_ROOT_DOMAIN_ONLY"
+    match_type = "EXACT_SKU_VERIFIED" if USE_GOOGLE_SEARCH else "BRAND_LEVEL_FREE_TIER"
+    price_status = "PROVISIONAL_PUBLIC_WEB" if USE_GOOGLE_SEARCH else "UNVERIFIED_FREE_TIER"
+
     client = genai.Client(api_key=api_key)
     conn = sqlite3.connect(DB_PATH, timeout=60.0)
     try:
@@ -390,8 +461,8 @@ def run_scout_cycle(max_brands: int = 20, sleep_sec: float = 2.0):
         print(f"[INFO] Invalidated {superseded} provisional ScoutBot prices now superseded by real catalog mappings.", flush=True)
 
     excluded_tokens, excluded_domains = load_existing_distributor_exclusions(conn)
-    batches = fetch_unmapped_brand_batches(conn, max_brands=max_brands, reps_per_brand=3)
-    print(f"[INFO] Loaded {len(batches)} unmapped brand batches (excluding {len(excluded_domains)} onboarded/retail domains).", flush=True)
+    batches = fetch_unmapped_brand_batches(conn, max_brands=max_brands, reps_per_brand=2)
+    print(f"[INFO] Mode={mode_label} | Model={GEMINI_MODEL} | Loaded {len(batches)} brand batches (excluding {len(excluded_domains)} domains).", flush=True)
 
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     for brand, rep_skus, sibling_skus in batches:
@@ -399,18 +470,19 @@ def run_scout_cycle(max_brands: int = 20, sleep_sec: float = 2.0):
         for sku in rep_skus:
             try:
                 hits = query_gemini_for_sku(client, sku, excluded_tokens, excluded_domains)
-                print(f"[HIT] {brand} | {sku['asin']} -> {[h['name'] for h in hits]}", flush=True)
+                print(f"[HIT] {brand} | {sku['asin']} -> {[h['domain'] for h in hits]}", flush=True)
                 for idx, h in enumerate(hits, start=1):
                     conn.execute("""
                         INSERT OR REPLACE INTO ai_distributor_discoveries
                         (asin, brand, title, upc, mpn, hit_rank, suggested_distributor, distributor_domain,
                          product_url, ai_estimated_unit_cost, ai_price_status, match_type, b2b_account_signals,
                          confidence, monthly_velocity, buy_box_price, est_monthly_profit_pool, gating_status, discovered_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PROVISIONAL_PUBLIC_WEB', 'EXACT_SKU_VERIFIED', ?, ?, ?, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """, (
                         sku["asin"], sku["brand"], sku["title"], sku["upc"], sku["mpn"], idx,
                         h["name"], h["domain"], h["product_url"], h["public_unit_price"],
-                        h["b2b_signals"], h["confidence"], sku["vel"], sku["bb"], sku["pool"], sku["gating"], now_iso
+                        price_status, match_type, h["b2b_signals"], h["confidence"],
+                        sku["vel"], sku["bb"], sku["pool"], sku["gating"], now_iso
                     ))
                     brand_distributor_votes.setdefault(h["domain"], h)
                 conn.commit()
@@ -430,11 +502,12 @@ def run_scout_cycle(max_brands: int = 20, sleep_sec: float = 2.0):
                             (asin, brand, title, upc, mpn, hit_rank, suggested_distributor, distributor_domain,
                              product_url, ai_estimated_unit_cost, ai_price_status, match_type, b2b_account_signals,
                              confidence, monthly_velocity, buy_box_price, est_monthly_profit_pool, gating_status, discovered_at)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'PROVISIONAL_PUBLIC_WEB', 'BRAND_LEVEL_INFERRED', ?, ?, ?, ?, ?, ?, ?)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 'BRAND_LEVEL_INFERRED', ?, ?, ?, ?, ?, ?, ?)
                         """, (
                             sib["asin"], sib["brand"], sib["title"], sib["upc"], sib["mpn"], idx,
-                            h["name"], h["domain"], f"https://{h['domain']}", h["b2b_signals"],
-                            round(h["confidence"] * 0.85, 2), sib["vel"], sib["bb"], sib["pool"], sib["gating"], now_iso
+                            h["name"], h["domain"], f"https://{h['domain']}", price_status,
+                            h["b2b_signals"], round(h["confidence"] * 0.85, 2),
+                            sib["vel"], sib["bb"], sib["pool"], sib["gating"], now_iso
                         ))
                 conn.commit()
             except sqlite3.OperationalError as e:
