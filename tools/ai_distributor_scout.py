@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
 """
-AI Unmapped-Lead Distributor Scout Bot (v1.1)
+AI Unmapped-Lead Distributor Scout Bot (v1.2)
 GitHub path: tools/ai_distributor_scout.py
 
-What it does:
-- Uses Google GenAI SDK (`google-genai`) with `gemini-2.5-flash` and `google_search` grounding.
-- Groups unmapped leads (`vendor` is NULL/empty/'unmapped') by Brand, querying the top 3 SKUs per brand
-  and propagating discovered authorized B2B distributors to sibling unmapped SKUs.
-- Strictly excludes ALL existing onboarded distributors + retail marketplaces (Amazon, Walmart, eBay, etc.).
-- Captures UP TO TOP 3 net-new B2B wholesale distributors per lead with provisional public web pricing.
-- Automatically invalidates provisional pricing (`SUPERSEDED_BY_CATALOG`) once an ASIN maps to a real vendor.
-- Syncs results directly to the `AI Distributor Discovery` tab via your Google Sheets webhook.
+Updates in v1.2:
+- Checks both DB_PATH and MRO_DB_PATH env vars.
+- Queries unmapped high-velocity leads from `candidate_cache` (plus any unmapped rows in `verified_deals`).
+- Uses shared `/tmp/sheet_webhook.lock` (fcntl.flock) so it never collides with push_full_backlog_to_sheet.py.
+- Includes fallback Google Sheets webhook URL.
 """
 
+import fcntl
 import json
 import os
 import re
@@ -25,15 +23,17 @@ import requests
 from google import genai
 from google.genai import types
 
-DB_PATH = os.getenv("MRO_DB_PATH", "/app/data/hunter_engine.db")
+DB_PATH = os.getenv("DB_PATH") or os.getenv("MRO_DB_PATH") or "/app/data/hunter_engine.db"
 DEALER_PROFILE_PATH = os.getenv("DEALER_PROFILE_PATH", "/app/data/dealer_profile.json")
 IP_BLOCKLIST_PATH = os.getenv("IP_BLOCKLIST_PATH", "/app/data/ip_blocklist.json")
 SHEET_WEBHOOK_URL = (
     os.getenv("GOOGLE_SHEETS_WEBHOOK_URL")
     or os.getenv("SHEET_WEBHOOK_URL")
+    or os.getenv("BUY_LIST_WEBHOOK_URL")
     or os.getenv("APPS_SCRIPT_WEBHOOK_URL")
-    or ""
+    or "https://script.google.com/macros/s/AKfycbwwRsM3DWfYtE0D_Tr6cmayvo-twV8gXMLo0MzT8bvqbqsIRFbWIJpoQRW7TzDcxR9Y/exec"
 )
+WEBHOOK_LOCK = "/tmp/sheet_webhook.lock"
 GEMINI_MODEL = os.getenv("GEMINI_SCOUT_MODEL", "gemini-2.5-flash")
 
 RETAIL_EXCLUDED_DOMAINS = {
@@ -91,7 +91,7 @@ def load_existing_distributor_exclusions(conn: sqlite3.Connection):
     try:
         cur = conn.execute(
             "SELECT DISTINCT vendor FROM verified_deals "
-            "WHERE vendor IS NOT NULL AND TRIM(vendor) != '' AND LOWER(TRIM(vendor)) != 'unmapped'"
+            "WHERE vendor IS NOT NULL AND TRIM(vendor) != '' AND LOWER(TRIM(vendor)) NOT LIKE '%unmapped%'"
         )
         for (dist,) in cur.fetchall():
             d_clean = str(dist).strip().lower()
@@ -156,7 +156,7 @@ def enforce_catalog_price_precedence(conn: sqlite3.Connection):
               SELECT asin FROM verified_deals
               WHERE vendor IS NOT NULL
                 AND TRIM(vendor) != ''
-                AND LOWER(TRIM(vendor)) != 'unmapped'
+                AND LOWER(TRIM(vendor)) NOT LIKE '%unmapped%'
           )
     """)
     conn.commit()
@@ -169,13 +169,15 @@ def fetch_unmapped_brand_batches(conn: sqlite3.Connection, max_brands: int = 20,
         try:
             with open(IP_BLOCKLIST_PATH, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            blocked_brands = {
-                b.strip().upper()
-                for b in (data.get("blocked_brands", []) if isinstance(data, dict) else data)
-            }
+            raw_list = (
+                data.get("permanent_blocks", []) + data.get("blocked_brands", [])
+                if isinstance(data, dict) else data
+            )
+            blocked_brands = {str(b).strip().upper() for b in raw_list if b}
         except Exception:
             pass
 
+    # 1. Check verified_deals for any explicitly unmapped rows
     rows = conn.execute("""
         SELECT asin, brand, title, upc, mpn,
                COALESCE(monthly_velocity, 0) AS vel,
@@ -183,18 +185,38 @@ def fetch_unmapped_brand_batches(conn: sqlite3.Connection, max_brands: int = 20,
                COALESCE(monthly_profit_pool, COALESCE(net_profit, 0) * COALESCE(monthly_velocity, 0)) AS profit_pool,
                COALESCE(status, 'UNKNOWN') AS gating
         FROM verified_deals
-        WHERE (vendor IS NULL OR TRIM(vendor) = '' OR LOWER(TRIM(vendor)) = 'unmapped')
+        WHERE (vendor IS NULL OR TRIM(vendor) = '' OR LOWER(TRIM(vendor)) LIKE '%unmapped%')
           AND asin NOT IN (SELECT DISTINCT asin FROM ai_distributor_discoveries)
         ORDER BY profit_pool DESC
-        LIMIT 2500
+        LIMIT 1000
+    """).fetchall()
+
+    # 2. Pull unmapped high-velocity targets directly from candidate_cache
+    cc_rows = conn.execute("""
+        SELECT asin, brand, title, upc, mpn,
+               COALESCE(monthly_sold, 0) AS vel,
+               COALESCE(current_bb, avg90_bb, 0) AS bb,
+               ROUND(COALESCE(monthly_sold, 0) * COALESCE(current_bb, avg90_bb, 0) * 0.20, 2) AS est_profit_pool,
+               COALESCE(is_ungated, 'UNKNOWN') AS gating
+        FROM candidate_cache
+        WHERE COALESCE(current_bb, avg90_bb, 0) >= 12.00
+          AND COALESCE(monthly_sold, 0) >= 20
+          AND asin NOT IN (SELECT DISTINCT asin FROM verified_deals WHERE vendor IS NOT NULL AND TRIM(vendor) != '')
+          AND asin NOT IN (SELECT DISTINCT asin FROM ai_distributor_discoveries)
+        ORDER BY est_profit_pool DESC
+        LIMIT 2000
     """).fetchall()
 
     brand_groups = {}
-    for r in rows:
+    seen_asins = set()
+    for r in list(rows) + list(cc_rows):
         asin, brand, title, upc, mpn, vel, bb, pool, gating = r
-        b_key = (brand or "UNKNOWN").strip()
-        if b_key.upper() in blocked_brands:
+        if not asin or asin in seen_asins:
             continue
+        b_key = (brand or "").strip()
+        if not b_key or b_key.upper() in blocked_brands:
+            continue
+        seen_asins.add(asin)
         brand_groups.setdefault(b_key, []).append({
             "asin": asin, "brand": b_key, "title": title or "",
             "upc": upc or "", "mpn": mpn or "",
@@ -309,11 +331,21 @@ def sync_discoveries_to_sheet(conn: sqlite3.Connection):
         "action": "SYNC_AI_DISCOVERY",
         "leads": list(grouped.values())[:250]
     }
+    lock_fd = None
     try:
-        resp = requests.post(SHEET_WEBHOOK_URL, json=payload, timeout=30)
+        lock_fd = open(WEBHOOK_LOCK, "w")
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        resp = requests.post(SHEET_WEBHOOK_URL, json=payload, timeout=35, allow_redirects=True)
         print(f"[INFO] Synced {len(payload['leads'])} leads to AI Distributor Discovery (HTTP {resp.status_code}).", flush=True)
     except Exception as e:
         print(f"[WARN] Webhook sync failed: {e}", flush=True)
+    finally:
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                lock_fd.close()
+            except Exception:
+                pass
 
 
 def run_scout_cycle(max_brands: int = 20, sleep_sec: float = 2.0):
@@ -322,7 +354,7 @@ def run_scout_cycle(max_brands: int = 20, sleep_sec: float = 2.0):
         raise RuntimeError("GEMINI_API_KEY environment variable is missing.")
 
     client = genai.Client(api_key=api_key)
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30.0)
     init_db(conn)
 
     superseded = enforce_catalog_price_precedence(conn)
