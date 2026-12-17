@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
 """
-tools/scrape_midland_metal.py (v3.4 — Universal Credentials + Keepa 20/min Pacing + Visible Nav Logging)
+tools/scrape_midland_metal.py (v3.5 — Real /catalog/ Paths + Universal Credentials + Keepa 20/min Pacing)
 --------------------------------------------------------------------------------------------------------------------
 - Authenticates to Midland Industries (`midlandindustries.com`) using universal `DISTRIBUTOR_USER` and
   `DISTRIBUTOR_PASS` environment variables (with optional `MIDLAND_USER` / `MIDLAND_PASS` fallback).
-- Crawls all brass, stainless, valve, nipple, barb, and pneumatic categories + 16 MRO search terms
-  across `page=1..max_pages`, intercepting live XHR JSON payloads and rendered DOM product cards.
+- Crawls the verified live `/catalog/...` category paths + 16 MRO search terms across `page=1..max_pages`,
+  intercepting live XHR JSON payloads and rendered DOM product cards.
 - Merges new SKUs with existing indexed records and writes `Midland_Metal_Catalog.csv`,
   `midland_normalized.csv/.parquet`, and `midland_metal_normalized.csv/.parquet` to `incoming/` and `indexed/`.
-- Runs Keepa Reverse-MRO discovery across Midland's fluid-power, pneumatic, and brass/stainless valve
-  brands using inclusive distributor-tab thresholds (`>= 30 u/mo`, `>= $2.50/u` net, `>= $100/mo` pool)
+- Runs Keepa Reverse-MRO discovery tuned for a 20 tokens/min bucket (`perPage=100`, `tokensLeft <= 5` throttle)
   and triggers `auto_cross_catalog_matcher_daemon.py` + `push_full_backlog_to_sheet.py`.
 """
 
@@ -78,16 +77,18 @@ WEBHOOK_URL = os.getenv(
 ).strip()
 
 CATEGORY_PATHS = [
-    "/products/brass-fittings",
-    "/products/stainless-steel-fittings",
-    "/products/valves",
-    "/products/pipe-nipples",
-    "/products/hose-barbs",
-    "/products/push-to-connect",
-    "/products/compression-fittings",
-    "/products/flare-fittings",
-    "/products/quick-disconnects",
-    "/products/gauges-thermometers",
+    "/catalog/Hose-Fittings/Economy-Aluminum-Cam-and-Groove",
+    "/catalog/Hydraulics/Steel-Metric-Compression-Fittings",
+    "/catalog/Hydraulics",
+    "/catalog/Lead-Free-Valves/Tankless-Water-Heater-Valves",
+    "/catalog/Nipples-and-Fittings/Chrome-Plated-Brass-Fittings",
+    "/catalog/Nipples-and-Fittings/SP-114-Fittings-304-SS",
+    "/catalog/Plumbing-Accessories/Lead-Free-Curb-Stop-Valves",
+    "/catalog/Plumbing-Accessories/Lead-Free-Supply-Stops",
+    "/catalog/Stainless-Steel-Adapters/Mid-Lok-SS-Instrumentation-Fittings",
+    "/catalog/Stainless-Steel-Adapters",
+    "/catalog/Tubing",
+    "/catalog/Valves/Full-Port-Ball-Valves/600-WOG-CSA-Only",
 ]
 
 SEARCH_TERMS = [
@@ -301,7 +302,7 @@ def harvest_rendered_cards(html: str, blocked: Set[str]) -> tuple[List[Dict[str,
 
     for a in soup.find_all("a", href=True):
         href = urljoin(BASE_URL, a["href"].split("?")[0].split("#")[0])
-        if BASE_URL in href and any(seg in href.lower() for seg in ("/product/", "/item/", "/p/")) and href not in pdp_urls:
+        if BASE_URL in href and any(seg in href.lower() for seg in ("/product/", "/item/", "/p/", "/catalog/")) and href not in pdp_urls:
             pdp_urls.append(href)
 
     for card in soup.select("[class*='product'], [class*='item'], [data-testid*='product'], article, tr, li"):
@@ -309,7 +310,7 @@ def harvest_rendered_cards(html: str, blocked: Set[str]) -> tuple[List[Dict[str,
         if not link:
             continue
         href = urljoin(BASE_URL, link["href"].split("?")[0].split("#")[0])
-        if not any(seg in href.lower() for seg in ("/product/", "/item/", "/p/")):
+        if not any(seg in href.lower() for seg in ("/product/", "/item/", "/p/", "/catalog/")):
             continue
         card_text = re.sub(r"\s+", " ", card.get_text(" ", strip=True))
         price = parse_price(card_text)
@@ -656,7 +657,7 @@ def run_midland_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float]
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Midland Metal Full B2B Scraper + Keepa MRO Discovery (v3.4)")
+    parser = argparse.ArgumentParser(description="Midland Metal Full B2B Scraper + Keepa MRO Discovery (v3.5)")
     parser.add_argument("--max-items", type=int, default=15000)
     parser.add_argument("--max-pages", type=int, default=6)
     parser.add_argument("--keepa-pages", type=int, default=3)
@@ -734,8 +735,9 @@ def main() -> None:
                 for pg in range(1, args.max_pages + 1):
                     if len(records_by_key) >= args.max_items:
                         break
+                    target_url = f"{BASE_URL}{path}?page={pg}"
                     try:
-                        resp = page.goto(f"{BASE_URL}{path}?page={pg}", timeout=25000, wait_until="domcontentloaded")
+                        resp = page.goto(target_url, timeout=25000, wait_until="domcontentloaded")
                         if not resp or resp.status >= 400:
                             break
                         page.wait_for_timeout(1600)
@@ -744,7 +746,7 @@ def main() -> None:
                         if added == 0 and pg > 1:
                             break
                     except Exception as nav_err:
-                        logger.warning("Navigation error on %s page %d: %s", page.url, pg, nav_err)
+                        logger.warning("Navigation error on %s page %d: %s", target_url, pg, nav_err)
                         break
 
             for term in SEARCH_TERMS:
@@ -753,12 +755,9 @@ def main() -> None:
                 for pg in range(1, min(args.max_pages, 4) + 1):
                     if len(records_by_key) >= args.max_items:
                         break
+                    search_url = f"{BASE_URL}/search?q={quote_plus(term)}&page={pg}"
                     try:
-                        resp = page.goto(
-                            f"{BASE_URL}/search?q={quote_plus(term)}&page={pg}",
-                            timeout=25000,
-                            wait_until="domcontentloaded",
-                        )
+                        resp = page.goto(search_url, timeout=25000, wait_until="domcontentloaded")
                         if not resp or resp.status >= 400:
                             break
                         page.wait_for_timeout(1600)
@@ -767,7 +766,7 @@ def main() -> None:
                         if added == 0 and pg > 1:
                             break
                     except Exception as nav_err:
-                        logger.warning("Navigation error on %s page %d: %s", page.url, pg, nav_err)
+                        logger.warning("Navigation error on %s page %d: %s", search_url, pg, nav_err)
                         break
 
             browser.close()
@@ -798,7 +797,7 @@ def main() -> None:
             catalog_lookup[r["clean_mpn"]] = float(r["unit_cost"])
 
     keepa_leads = run_midland_keepa_finder(blocked, catalog_lookup, pages=args.keepa_pages)
-    logger.info("Midland Metal v3.4 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
+    logger.info("Midland Metal v3.5 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
 
     if len(rows) > 0 or keepa_leads > 0:
         for cmd in (
