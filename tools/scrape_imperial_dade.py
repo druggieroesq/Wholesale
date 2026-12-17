@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """
-tools/scrape_imperial_dade.py (v3.3 — Universal Credentials + Multi-Page Category/Search Crawl + Keepa MRO Discovery)
+tools/scrape_imperial_dade.py (v3.4 — Optional RESIDENTIAL_PROXY + Keepa 20/min Pacing)
 --------------------------------------------------------------------------------------------------------------------
 - Authenticates to Imperial Dade (`imperialdade.com`) using universal `DISTRIBUTOR_USER` and
   `DISTRIBUTOR_PASS` environment variables (with optional `IMPERIAL_USER` / `IMPERIAL_PASS` fallback).
+- Routes Playwright through `RESIDENTIAL_PROXY` if set (runs directly from Railway when unset).
 - Crawls 8 core janitorial/foodservice categories + 22 high-ROI search terms across `page=1..max_pages`
   in HTTP/1.1 Chromium, intercepting live XHR JSON payloads, SSR script objects, JSON-LD, and DOM cards.
 - Saves canonical `IMPERIAL DADE` catalog files (`Imperial_Dade_Catalog.csv`,
   `imperial_dade_normalized.csv/.parquet`, and `imperial_normalized.csv/.parquet`) to `incoming/` and `indexed/`.
-- Runs Keepa Reverse-MRO discovery across Imperial Dade's janitorial & foodservice brands using inclusive
-  distributor-tab thresholds (`>= 30 u/mo`, `>= $2.50/u` net, `>= $100/mo` pool) and triggers
-  `auto_cross_catalog_matcher_daemon.py` + `push_full_backlog_to_sheet.py`.
+- Runs Keepa Reverse-MRO discovery tuned for a 20 tokens/min bucket (`perPage=100`, `tokensLeft <= 5`,
+  `time.sleep(15)`) using inclusive distributor-tab thresholds (`>= 30 u/mo`, `>= $2.50/u` net, `>= $100/mo` pool)
+  and triggers `auto_cross_catalog_matcher_daemon.py` + `push_full_backlog_to_sheet.py`.
 """
 
 import argparse
@@ -26,7 +27,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
-from urllib.parse import quote_plus, urljoin
+from urllib.parse import quote_plus, urljoin, urlparse
 
 import pandas as pd
 import requests
@@ -140,6 +141,32 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+
+def get_playwright_proxy() -> Optional[Dict[str, str]]:
+    """Parses RESIDENTIAL_PROXY (or PLAYWRIGHT_PROXY) into Playwright's dict format."""
+    raw = (
+        os.getenv("RESIDENTIAL_PROXY")
+        or os.getenv("PLAYWRIGHT_PROXY")
+        or ""
+    ).strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = f"http://{raw}"
+
+    parsed = urlparse(raw)
+    if not parsed.hostname or not parsed.port:
+        logger.warning("Invalid RESIDENTIAL_PROXY format (expected http://[user:pass@]host:port): %s", raw)
+        return None
+
+    proxy_cfg: Dict[str, str] = {
+        "server": f"{parsed.scheme or 'http'}://{parsed.hostname}:{parsed.port}",
+    }
+    if parsed.username and parsed.password:
+        proxy_cfg["username"] = parsed.username
+        proxy_cfg["password"] = parsed.password
+    return proxy_cfg
 
 
 def load_blocked_brands() -> Set[str]:
@@ -488,8 +515,9 @@ def keepa_request_with_retry(
 
         resp.raise_for_status()
         data = resp.json()
-        if isinstance(data.get("tokensLeft"), (int, float)) and data["tokensLeft"] <= 35:
-            time.sleep(35)
+        if isinstance(data.get("tokensLeft"), (int, float)) and data["tokensLeft"] <= 5:
+            logger.info("[KEEPA-PACE] tokensLeft=%s; sleeping 15s...", data["tokensLeft"])
+            time.sleep(15)
         return data
     raise RuntimeError("Keepa rate limit persisted.")
 
@@ -552,7 +580,7 @@ def run_imperial_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float
             "buyBoxIsAmazon": False,
             "salesRankDrops30_gte": 12,
             "sort": [["salesRankDrops30", "desc"]],
-            "perPage": 400,
+            "perPage": 100,
             "page": page,
         }
         try:
@@ -565,7 +593,7 @@ def run_imperial_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float
             batch = [str(a).strip().upper() for a in (data.get("asinList") or []) if a]
             logger.info("[IMPERIAL-KEEPA-FINDER] Matched %s total ASINs (page %d: %d)", data.get("totalResults", len(batch)), page, len(batch))
             candidate_asins.extend(batch)
-            if len(batch) < 400:
+            if len(batch) < 100:
                 break
         except Exception as e:
             logger.warning("Imperial Dade Keepa Finder error: %s", e)
@@ -724,7 +752,7 @@ def run_imperial_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Imperial Dade Full B2B Scraper + Keepa MRO Discovery (v3.3)")
+    parser = argparse.ArgumentParser(description="Imperial Dade Full B2B Scraper + Keepa MRO Discovery (v3.4)")
     parser.add_argument("--max-items", type=int, default=15000)
     parser.add_argument("--max-pages", type=int, default=5)
     parser.add_argument("--keepa-pages", type=int, default=3)
@@ -748,15 +776,21 @@ def main() -> None:
     try:
         from playwright.sync_api import sync_playwright
         with sync_playwright() as p:
-            browser = p.chromium.launch(
-                headless=True,
-                args=[
+            launch_kwargs: Dict[str, Any] = {
+                "headless": True,
+                "args": [
                     "--no-sandbox",
                     "--disable-dev-shm-usage",
                     "--disable-http2",
                     "--disable-blink-features=AutomationControlled",
                 ],
-            )
+            }
+            proxy_cfg = get_playwright_proxy()
+            if proxy_cfg:
+                launch_kwargs["proxy"] = proxy_cfg
+                logger.info("Routing Imperial Dade Chromium through RESIDENTIAL_PROXY (%s)", proxy_cfg["server"])
+
+            browser = p.chromium.launch(**launch_kwargs)
             ctx = browser.new_context(
                 user_agent=USER_AGENT,
                 viewport={"width": 1366, "height": 900},
@@ -864,7 +898,7 @@ def main() -> None:
     if not rows:
         logger.info("Imperial Dade portal returned 0 SKUs — running Imperial Dade Keepa-Finder MRO discovery...")
     keepa_leads = run_imperial_keepa_finder(blocked, catalog_lookup, pages=args.keepa_pages)
-    logger.info("Imperial Dade v3.3 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
+    logger.info("Imperial Dade v3.4 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
 
     if len(rows) > 0 or keepa_leads > 0:
         for cmd in (
