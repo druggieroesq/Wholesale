@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """
-tools/scrape_ferguson_deals.py (v3.3 — Universal Credentials + Category/Search Crawl + Keepa MRO Discovery)
+tools/scrape_ferguson_deals.py (v3.4 — Optional RESIDENTIAL_PROXY + Clean Skip + Keepa 20/min Pacing)
 ----------------------------------------------------------------------------------------------------------
 - Authenticates to Ferguson (`ferguson.com`) using universal `DISTRIBUTOR_USER` and `DISTRIBUTOR_PASS`
   environment variables (with optional `FERGUSON_USER` / `FERGUSON_PASS` fallback) in HTTP/1.1 Chromium.
-- Crawls Ferguson's core plumbing, HVAC, PVF, electrical, and MRO category pages + 24 search terms
-  across paginated results via XHR JSON interception, SSR script state, JSON-LD, and DOM cards.
+- Routes Playwright through `RESIDENTIAL_PROXY` (if set) to bypass Akamai HTTP 403; if unset, skips
+  the blocked storefront crawl cleanly (unless `FORCE_NO_PROXY_SCRAPE=1`) so it never stalls
+  `weekly_catalog_refresh.py`.
 - Exports `incoming/Ferguson_Catalog.csv`, `indexed/Ferguson_Catalog.csv`, and
   `indexed/ferguson_normalized.csv/.parquet` with canonical `mpn_clean`, `upc_gtin14`, `unit_cost`,
   and `pack_qty` columns, and registers SKUs in SQLite `catalog_ingest_queue`.
-- Uses inclusive distributor-tab thresholds (`>= 30 u/mo`, `>= $2.50/u` net, `>= $100.00/mo` pool) and
-  automatically triggers `auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py`.
+- Runs Keepa Reverse-MRO discovery tuned for a 20 tokens/min bucket (`perPage=100`, `tokensLeft <= 5`
+  throttle) and automatically triggers `auto_cross_catalog_matcher_daemon.py` and
+  `push_full_backlog_to_sheet.py`.
 """
 
 import argparse
@@ -29,6 +31,7 @@ import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import urlparse
 
 import pandas as pd
 import requests
@@ -168,6 +171,35 @@ HEADERS = {
     "Accept": "application/json, text/html, */*",
     "Accept-Language": "en-US,en;q=0.9",
 }
+
+
+def get_playwright_proxy() -> Optional[Dict[str, str]]:
+    """
+    Parses RESIDENTIAL_PROXY (or PLAYWRIGHT_PROXY) into Playwright's
+    required {'server', 'username', 'password'} dictionary.
+    """
+    raw = (
+        os.getenv("RESIDENTIAL_PROXY")
+        or os.getenv("PLAYWRIGHT_PROXY")
+        or ""
+    ).strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = f"http://{raw}"
+
+    parsed = urlparse(raw)
+    if not parsed.hostname or not parsed.port:
+        logger.warning("Invalid RESIDENTIAL_PROXY format (expected http://[user:pass@]host:port): %s", raw)
+        return None
+
+    proxy_cfg: Dict[str, str] = {
+        "server": f"{parsed.scheme or 'http'}://{parsed.hostname}:{parsed.port}",
+    }
+    if parsed.username and parsed.password:
+        proxy_cfg["username"] = parsed.username
+        proxy_cfg["password"] = parsed.password
+    return proxy_cfg
 
 
 def norm_brand(text: Any) -> str:
@@ -426,6 +458,15 @@ def harvest_ferguson_catalog_playwright(
     max_pages_per_term: int = 4,
     inbound_per_unit: float = 0.35,
 ) -> List[Dict[str, Any]]:
+    proxy_cfg = get_playwright_proxy()
+    if not proxy_cfg and os.getenv("FORCE_NO_PROXY_SCRAPE", "0") != "1":
+        logger.info(
+            "Skipping Ferguson Playwright portal crawl: RESIDENTIAL_PROXY is not set "
+            "(Akamai blocks Railway IP with HTTP 403 'Access Denied'). "
+            "Proceeding straight to Keepa MRO discovery."
+        )
+        return []
+
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
@@ -436,15 +477,20 @@ def harvest_ferguson_catalog_playwright(
     seen_skus: Set[str] = set()
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=True,
-            args=[
+        launch_kwargs: Dict[str, Any] = {
+            "headless": True,
+            "args": [
                 "--no-sandbox",
                 "--disable-dev-shm-usage",
                 "--disable-http2",
                 "--disable-blink-features=AutomationControlled",
             ],
-        )
+        }
+        if proxy_cfg:
+            launch_kwargs["proxy"] = proxy_cfg
+            logger.info("Routing Ferguson Chromium through RESIDENTIAL_PROXY (%s)", proxy_cfg["server"])
+
+        browser = p.chromium.launch(**launch_kwargs)
         ctx = browser.new_context(
             user_agent=HEADERS["User-Agent"],
             viewport={"width": 1366, "height": 900},
@@ -515,7 +561,8 @@ def harvest_ferguson_catalog_playwright(
                         rec = parse_ferguson_json_item(item, blocked, seen_skus, inbound_per_unit=inbound_per_unit)
                         if rec:
                             records.append(rec)
-                except Exception:
+                except Exception as nav_err:
+                    logger.warning("Navigation error on %s: %s", cat_url, nav_err)
                     continue
 
             for term in FERGUSON_SEARCH_TERMS:
@@ -530,7 +577,8 @@ def harvest_ferguson_catalog_playwright(
                     try:
                         page.goto(search_url, wait_until="domcontentloaded", timeout=35000)
                         page.wait_for_timeout(2800)
-                    except Exception:
+                    except Exception as nav_err:
+                        logger.warning("Navigation error on %s page %d: %s", search_url, page_num, nav_err)
                         break
 
                     if not captured_items and page_num == 1:
@@ -638,7 +686,7 @@ def keepa_request_with_retry(
     url: str,
     params: Dict[str, Any],
     json_body: Optional[Dict[str, Any]] = None,
-    max_retries: int = 25,
+    max_retries: int = 15,
 ) -> Dict[str, Any]:
     for attempt in range(1, max_retries + 1):
         try:
@@ -674,18 +722,16 @@ def keepa_request_with_retry(
         data = resp.json()
 
         tokens_left = data.get("tokensLeft")
-        if isinstance(tokens_left, (int, float)) and tokens_left <= 35:
-            refill_ms = int(data.get("refillIn") or 45000)
-            wait_sec = max(30, min(90, int(refill_ms / 1000) + 8))
-            logger.info(f"[KEEPA-THROTTLE] tokensLeft={tokens_left}; pausing {wait_sec}s to let bucket refill...")
-            time.sleep(wait_sec)
+        if isinstance(tokens_left, (int, float)) and tokens_left <= 5:
+            logger.info(f"[KEEPA-PACE] tokensLeft={tokens_left}; sleeping 15s...")
+            time.sleep(15)
 
         return data
 
     raise RuntimeError("Keepa API rate limit (429) persisted after max retries.")
 
 
-def query_keepa_finder(brands: List[str], per_page: int = 500, page: int = 0) -> List[str]:
+def query_keepa_finder(brands: List[str], per_page: int = 100, page: int = 0) -> List[str]:
     if not KEEPA_API_KEY:
         logger.warning("KEEPA_API_KEY is not set; skipping Keepa Product Finder.")
         return []
@@ -699,7 +745,7 @@ def query_keepa_finder(brands: List[str], per_page: int = 500, page: int = 0) ->
         "buyBoxIsAmazon": False,
         "salesRankDrops30_gte": 12,
         "sort": [["salesRankDrops30", "desc"]],
-        "perPage": max(50, min(per_page, 500)),
+        "perPage": max(50, min(per_page, 100)),
         "page": page,
     }
 
@@ -1051,10 +1097,10 @@ def push_to_sheets(verified_leads: List[Dict[str, Any]]) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Ferguson B2B Catalog Scraper + Keepa Finder v3.3")
+    parser = argparse.ArgumentParser(description="Ferguson B2B Catalog Scraper + Keepa Finder v3.4")
     parser.add_argument("--brands", type=str, default=",".join(DEFAULT_FERGUSON_BRANDS))
     parser.add_argument("--max-pages", type=int, default=4, help="Max storefront search pages per Ferguson keyword")
-    parser.add_argument("--per-page", type=int, default=500)
+    parser.add_argument("--per-page", type=int, default=100)
     parser.add_argument("--pages", type=int, default=3)
     parser.add_argument("--target-roi", type=float, default=25.0)
     parser.add_argument("--inbound-per-unit", type=float, default=0.35)
@@ -1100,7 +1146,7 @@ def main() -> None:
             enq = enqueue_to_sqlite(df.to_dict(orient="records"))
             logger.info(f"Exported {len(df):,} Ferguson SKUs -> {OUT_CSV}, {INDEXED_CSV}, & {NORM_PQ} (enqueued {enq:,} into queue).")
         elif not cat_records:
-            logger.info("Ferguson portal blocked/0 SKUs — proceeding directly to Ferguson Keepa MRO Discovery...")
+            logger.info("Ferguson portal skipped/0 SKUs — proceeding directly to Ferguson Keepa MRO Discovery...")
 
         brands = [b.strip() for b in args.brands.split(",") if b.strip() and not is_blocked(b, blocked_brands)]
         seen_asins = set() if args.include_seen else load_seen_asins()
