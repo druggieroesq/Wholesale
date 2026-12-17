@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """
-AI Unmapped-Lead Distributor Scout Bot (v1.7 - Anti-Hallucination Free Tier)
+AI Unmapped-Lead Distributor Scout Bot (v1.8 - Anti-Hallucination Free Tier + 15 RPM Pacing)
 GitHub path: tools/ai_distributor_scout.py
 
-Updates in v1.7:
+Updates in v1.8:
+- Slowed default `sleep_sec` from 2.0s to 4.5s (~13 RPM) to stay under the Free Tier 15 RPM cap.
+- Added a 1-time 55s backoff retry inside `query_gemini_for_sku()` on 429 / RESOURCE_EXHAUSTED errors.
 - Designed for Gemini Free Tier (google_search disabled by default; toggle with GEMINI_USE_SEARCH=1).
 - Forces `product_url` to root domain and `ai_estimated_unit_cost` to NULL in free-tier mode
   to eliminate fake deep links and hallucinated unit prices.
@@ -83,7 +85,7 @@ def verify_domain_live(domain: str, timeout: float = 5.0) -> bool:
     if domain in DOMAIN_CACHE:
         return DOMAIN_CACHE[domain]
 
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; MROScoutBot/1.7)"}
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; MROScoutBot/1.8)"}
     ok = False
     for scheme in ("https://", "http://"):
         url = f"{scheme}{domain}"
@@ -340,11 +342,24 @@ Return ONLY valid JSON matching this exact structure (no markdown fences):
             temperature=0.0,
         )
 
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=prompt,
-        config=config,
-    )
+    try:
+        response = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=prompt,
+            config=config,
+        )
+    except Exception as e:
+        if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
+            print("  [RATE LIMIT] Hit 15 RPM cap; sleeping 55s before retry...", flush=True)
+            time.sleep(55)
+            response = client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=prompt,
+                config=config,
+            )
+        else:
+            raise
+
     text = (response.text or "").strip()
     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE | re.DOTALL).strip()
     parsed = json.loads(text)
@@ -438,7 +453,7 @@ def sync_discoveries_to_sheet(conn: sqlite3.Connection):
                 pass
 
 
-def run_scout_cycle(max_brands: int = 20, sleep_sec: float = 2.0):
+def run_scout_cycle(max_brands: int = 20, sleep_sec: float = 4.5):
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY environment variable is missing.")
