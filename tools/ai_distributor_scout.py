@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-AI Unmapped-Lead Distributor Scout Bot (v1.2)
+AI Unmapped-Lead Distributor Scout Bot (v1.3)
 GitHub path: tools/ai_distributor_scout.py
 
-Updates in v1.2:
+Updates in v1.3:
+- Removed non-existent `is_ungated` column reference from `candidate_cache` query.
 - Checks both DB_PATH and MRO_DB_PATH env vars.
 - Queries unmapped high-velocity leads from `candidate_cache` (plus any unmapped rows in `verified_deals`).
 - Uses shared `/tmp/sheet_webhook.lock` (fcntl.flock) so it never collides with push_full_backlog_to_sheet.py.
@@ -197,7 +198,7 @@ def fetch_unmapped_brand_batches(conn: sqlite3.Connection, max_brands: int = 20,
                COALESCE(monthly_sold, 0) AS vel,
                COALESCE(current_bb, avg90_bb, 0) AS bb,
                ROUND(COALESCE(monthly_sold, 0) * COALESCE(current_bb, avg90_bb, 0) * 0.20, 2) AS est_profit_pool,
-               COALESCE(is_ungated, 'UNKNOWN') AS gating
+               'UNKNOWN' AS gating
         FROM candidate_cache
         WHERE COALESCE(current_bb, avg90_bb, 0) >= 12.00
           AND COALESCE(monthly_sold, 0) >= 20
