@@ -1,5 +1,5 @@
 {
-  "version": "2026.12.16",
+  "version": "2026.12.17",
   "matching_mode": "EXACT_NORMALIZED_BRAND_FIELD",
   "bci_restricted_vendor_numbers": ["100510", "100899", "100911", "11800", "11900", "11950", "12000", "12200", "12300", "12335", "12400", "1380", "1390", "1400", "1410", "1430", "14400", "1460", "1465", "14700", "14780", "15000", "15600", "15750", "15900", "16920", "1700", "17040", "17050", "17060", "1710", "1725", "17600", "17800", "17900", "18400", "18600", "19500", "22500", "22520", "22530", "22900", "23100", "23500", "23540", "23550", "23560", "23660", "25100", "25230", "25330", "26110", "26130", "27200", "27210", "27230", "27240", "27250", "27260", "27270", "27280", "27290", "27295", "27300", "27490", "27700", "28400", "28500", "29000", "29610", "30300", "30305", "30320", "30400", "30410", "31000", "31100", "31500", "32500", "32600", "32700", "33300", "33500", "3400", "35200", "35320", "35770", "35900", "36760", "37110", "3740", "37450", "3800", "38000", "38200", "39200", "400", "40200", "41210", "43600", "44300", "44500", "44660", "45200", "45210", "4600", "46500", "46700", "46900", "48000", "4900", "49790", "49800", "49850", "52200", "52800", "52810", "53500", "56500", "57170", "57180", "604", "61320", "61800", "62000", "63500", "65300", "65400", "66080", "66300", "66400", "66500", "66510", "66550", "66800", "66850", "66900", "67000", "67900", "68000", "68620", "68800", "6900", "69100", "69500", "69580", "70", "72100", "72110", "72120", "72200", "72320", "72500", "72600", "73000", "73600", "74300", "74600", "74900", "75100", "75105", "75600", "75710", "75820", "7630", "76800", "78000", "78200", "78480", "79000", "79400", "79480", "80400", "81205", "81700", "82010", "82011", "82110", "82400", "82600", "82730", "8300", "8310", "83200", "8350", "83500", "8400", "84100", "84120", "85100", "8550", "85900", "86000", "86600", "86720", "87000", "87005", "87380", "87400", "89100", "91500", "91600", "91900", "91950", "9200", "9210", "92300", "9300", "93000", "93300", "94100", "94200", "9500", "95700", "95800", "95810", "9700"],
   "brands": [
@@ -63,6 +63,7 @@
     {"brand": "AQUATIC LIFE", "reason": "BCI 3rd-Party Restricted: no 3rd party", "status": "PERMANENT_BLOCK"},
     {"brand": "AQUATOP", "reason": "BCI 3rd-Party Restricted: no 3rd party", "status": "PERMANENT_BLOCK"},
     {"brand": "AQUAVITRO", "reason": "BCI E-Com Restricted: Aquavitro line only no e-com", "status": "PERMANENT_BLOCK"},
+    {"brand": "AQUEON", "reason": "BCI 3rd-Party Restricted - PO feedback 2026-12-17", "status": "PERMANENT_BLOCK"},
     {"brand": "ARANA", "reason": "Amazon-Native Private Label", "status": "PERMANENT_BLOCK"},
     {"brand": "ARCCAPTAIN", "reason": "Direct D2C Welding Brand", "status": "PERMANENT_BLOCK"},
     {"brand": "ARDUINO", "reason": "Strict Trademark / Counterfeit Enforcement", "status": "PERMANENT_BLOCK"},
@@ -293,6 +294,7 @@
     {"brand": "DYNAMIC SOLUTIONS WOODSTREAM", "reason": "BCI 3rd-Party Restricted: no 3rd party", "status": "PERMANENT_BLOCK"},
     {"brand": "DYSON", "reason": "Hard Appliance Gate & Aggressive IP", "status": "PERMANENT_BLOCK"},
     {"brand": "E L F", "reason": "Cosmetics Gate / Distributor Approvable", "status": "REVIEW_IF_AUTHORIZED"},
+    {"brand": "EARTHBATH", "reason": "BCI 3rd-Party Restricted - PO feedback 2026-12-17", "status": "PERMANENT_BLOCK"},
     {"brand": "EARTHLY PET", "reason": "BCI 3rd-Party Restricted: no 3rd party", "status": "PERMANENT_BLOCK"},
     {"brand": "EARTHWHILE ENDE", "reason": "BCI 3rd-Party Restricted: NO 3rd Party", "status": "PERMANENT_BLOCK"},
     {"brand": "ECCPP", "reason": "Closed Amazon Automotive Brand", "status": "PERMANENT_BLOCK"},
@@ -364,8 +366,11 @@
     {"brand": "FORIOUS", "reason": "Amazon-Native Plumbing Private Label", "status": "PERMANENT_BLOCK"},
     {"brand": "FOSSIL", "reason": "Watches / Accessories Brand Gate", "status": "PERMANENT_BLOCK"},
     {"brand": "FOUR OAKS", "reason": "BCI 3rd-Party Restricted: no 3rd party", "status": "PERMANENT_BLOCK"},
+    {"brand": "FOUR PAWS", "reason": "BCI 3rd-Party Restricted (parent of WEE-WEE) - PO feedback 2026-12-17", "status": "PERMANENT_BLOCK"},
+    {"brand": "FOX FARM", "reason": "BCI 3rd-Party Restricted (alias of FOX FARMS) - PO feedback 2026-12-17", "status": "PERMANENT_BLOCK"},
     {"brand": "FOX FARMS", "reason": "BCI 3rd-Party Restricted: no 3rd party/retail store web site OK w/approval", "status": "PERMANENT_BLOCK"},
     {"brand": "FOX RACING", "reason": "Powersports Apparel Gate & IP", "status": "PERMANENT_BLOCK"},
+    {"brand": "FOXFARM", "reason": "BCI 3rd-Party Restricted (alias of FOX FARMS) - PO feedback 2026-12-17", "status": "PERMANENT_BLOCK"},
     {"brand": "FOXWELL", "reason": "Closed OBD2 Diagnostic Channel", "status": "PERMANENT_BLOCK"},
     {"brand": "FRAM", "reason": "First Brands Auto / Distributor Approvable", "status": "REVIEW_IF_AUTHORIZED"},
     {"brand": "FRESH EGGS DAILY", "reason": "BCI 3rd-Party Restricted: no 3rd party", "status": "PERMANENT_BLOCK"},
@@ -1083,6 +1088,8 @@
     {"brand": "WATERPIK", "reason": "Church & Dwight Oral Care / Distributor Approvable", "status": "REVIEW_IF_AUTHORIZED"},
     {"brand": "WAVYTALK", "reason": "Amazon-Native Hair Tool Private Label", "status": "PERMANENT_BLOCK"},
     {"brand": "WEATHERTECH", "reason": "Strict Auto Mat Authorized-Dealer / IP Lock", "status": "PERMANENT_BLOCK"},
+    {"brand": "WEE WEE", "reason": "BCI 3rd-Party Restricted (alias of WEE-WEE) - PO feedback 2026-12-17", "status": "PERMANENT_BLOCK"},
+    {"brand": "WEE-WEE", "reason": "BCI 3rd-Party Restricted (parent: Four Paws) - PO feedback 2026-12-17", "status": "PERMANENT_BLOCK"},
     {"brand": "WEBER", "reason": "Hard Grill Brand Gate & Aggressive IP", "status": "PERMANENT_BLOCK"},
     {"brand": "WEBER-STEPHEN", "reason": "Hard Grill Brand Gate & Aggressive IP", "status": "PERMANENT_BLOCK"},
     {"brand": "WEDDELL", "reason": "Closed D2C Shower Filter Brand", "status": "PERMANENT_BLOCK"},
@@ -1149,6 +1156,7 @@
     {"brand": "ZOO MED", "reason": "BCI 3rd-Party Restricted: need Zoo Med approval", "status": "PERMANENT_BLOCK"},
     {"brand": "ZUPREEM", "reason": "BCI 3rd-Party Restricted: no 3rd party/own web site OK with authorization", "status": "PERMANENT_BLOCK"},
     {"brand": "ZWILLING", "reason": "Strict Cutlery Authorized-Dealer Lock", "status": "PERMANENT_BLOCK"},
+    {"brand": "ZYMOX", "reason": "BCI 3rd-Party Restricted (parent: Pet King Brands) - PO feedback 2026-12-17", "status": "PERMANENT_BLOCK"},
     {"brand": "ZYRTEC", "reason": "Kenvue OTC Pharma Gate", "status": "REVIEW_IF_AUTHORIZED"}
   ]
 }
