@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """
-tools/scrape_petedge.py (v3.6 — Universal Distributor Credentials + Full Shopify/Chromium Crawl)
+tools/scrape_petedge.py (v3.7 — Optional RESIDENTIAL_PROXY + Keepa 20/min Pacing)
 -----------------------------------------------------------------------------------------------
 - Uses universal `DISTRIBUTOR_USER` and `DISTRIBUTOR_PASS` environment variables (with optional
   `PETEDGE_USER` / `PETEDGE_PASS` fallback) for authenticated B2B portal login.
+- Routes `requests.Session` and Playwright through `RESIDENTIAL_PROXY` if set (runs directly
+  from Railway when unset).
 - Pulls full PetEdge (`petedge.com`) inventory via:
   1) Authenticated B2B login (`DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS`),
   2) Direct paginated Shopify `/products.json` & `/collections/<handle>/products.json` endpoints
@@ -11,8 +13,8 @@ tools/scrape_petedge.py (v3.6 — Universal Distributor Credentials + Full Shopi
   3) Headless Chromium (`--disable-http2`) category & search pagination fallback with XHR interception.
 - Writes `PetEdge_Catalog.csv` + `petedge_normalized.csv/.parquet` to both `incoming/` and `indexed/`
   with canonical `mpn_clean`, `upc_gtin14`, `unit_cost`, and `pack_qty` columns.
-- Runs Keepa Reverse-Discovery across PetEdge's core grooming & pet supply brands using the updated
-  distributor-tab thresholds (`>= 30 u/mo`, `>= $2.50/u` net, `>= $100/mo` rotational pool).
+- Runs Keepa Reverse-Discovery tuned for a 20 tokens/min bucket (`perPage=100`, `tokensLeft <= 5`,
+  `time.sleep(15)`) using distributor-tab thresholds (`>= 30 u/mo`, `>= $2.50/u` net, `>= $100/mo` pool).
 """
 
 import argparse
@@ -28,7 +30,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
-from urllib.parse import quote_plus, urljoin
+from urllib.parse import quote_plus, urljoin, urlparse
 
 import pandas as pd
 import requests
@@ -156,6 +158,46 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+
+def get_playwright_proxy() -> Optional[Dict[str, str]]:
+    """Parses RESIDENTIAL_PROXY (or PLAYWRIGHT_PROXY) into Playwright's dict format."""
+    raw = (
+        os.getenv("RESIDENTIAL_PROXY")
+        or os.getenv("PLAYWRIGHT_PROXY")
+        or ""
+    ).strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = f"http://{raw}"
+
+    parsed = urlparse(raw)
+    if not parsed.hostname or not parsed.port:
+        logger.warning("Invalid RESIDENTIAL_PROXY format (expected http://[user:pass@]host:port): %s", raw)
+        return None
+
+    proxy_cfg: Dict[str, str] = {
+        "server": f"{parsed.scheme or 'http'}://{parsed.hostname}:{parsed.port}",
+    }
+    if parsed.username and parsed.password:
+        proxy_cfg["username"] = parsed.username
+        proxy_cfg["password"] = parsed.password
+    return proxy_cfg
+
+
+def get_requests_proxies() -> Optional[Dict[str, str]]:
+    """Returns a requests-compatible proxies dict from RESIDENTIAL_PROXY / PLAYWRIGHT_PROXY."""
+    raw = (
+        os.getenv("RESIDENTIAL_PROXY")
+        or os.getenv("PLAYWRIGHT_PROXY")
+        or ""
+    ).strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = f"http://{raw}"
+    return {"http": raw, "https": raw}
 
 
 def load_blocked_brands() -> Set[str]:
@@ -490,8 +532,9 @@ def keepa_request_with_retry(
 
         resp.raise_for_status()
         data = resp.json()
-        if isinstance(data.get("tokensLeft"), (int, float)) and data["tokensLeft"] <= 35:
-            time.sleep(35)
+        if isinstance(data.get("tokensLeft"), (int, float)) and data["tokensLeft"] <= 5:
+            logger.info("[KEEPA-PACE] tokensLeft=%s; sleeping 15s...", data["tokensLeft"])
+            time.sleep(15)
         return data
     raise RuntimeError("Keepa rate limit persisted.")
 
@@ -554,7 +597,7 @@ def run_petedge_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float]
             "buyBoxIsAmazon": False,
             "salesRankDrops30_gte": 12,
             "sort": [["salesRankDrops30", "desc"]],
-            "perPage": 400,
+            "perPage": 100,
             "page": page,
         }
         try:
@@ -567,7 +610,7 @@ def run_petedge_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float]
             batch = [str(a).strip().upper() for a in (data.get("asinList") or []) if a]
             logger.info("[PETEDGE-KEEPA-FINDER] Matched %s total ASINs (page %d: %d)", data.get("totalResults", len(batch)), page, len(batch))
             candidate_asins.extend(batch)
-            if len(batch) < 400:
+            if len(batch) < 100:
                 break
         except Exception as e:
             logger.warning("PetEdge Keepa Finder error: %s", e)
@@ -726,7 +769,7 @@ def run_petedge_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float]
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="PetEdge Full B2B Catalog Scraper + Keepa Pet Discovery (v3.6)")
+    parser = argparse.ArgumentParser(description="PetEdge Full B2B Catalog Scraper + Keepa Pet Discovery (v3.7)")
     parser.add_argument("--max-items", type=int, default=15000)
     parser.add_argument("--max-pages", type=int, default=20)
     parser.add_argument("--keepa-pages", type=int, default=3)
@@ -750,6 +793,9 @@ def main() -> None:
     # 1. Fast paginated Shopify JSON catalog crawl across all PetEdge collections
     sess = requests.Session()
     sess.headers.update({"User-Agent": USER_AGENT, "Accept": "application/json, text/html"})
+    req_proxies = get_requests_proxies()
+    if req_proxies:
+        sess.proxies.update(req_proxies)
     shopify_rows = fetch_shopify_catalog_endpoints(
         sess, blocked=blocked, max_items=args.max_items, max_pages_per_collection=args.max_pages
     )
@@ -760,15 +806,21 @@ def main() -> None:
         try:
             from playwright.sync_api import sync_playwright
             with sync_playwright() as p:
-                browser = p.chromium.launch(
-                    headless=True,
-                    args=[
+                launch_kwargs: Dict[str, Any] = {
+                    "headless": True,
+                    "args": [
                         "--no-sandbox",
                         "--disable-dev-shm-usage",
                         "--disable-http2",
                         "--disable-blink-features=AutomationControlled",
                     ],
-                )
+                }
+                proxy_cfg = get_playwright_proxy()
+                if proxy_cfg:
+                    launch_kwargs["proxy"] = proxy_cfg
+                    logger.info("Routing PetEdge Chromium through RESIDENTIAL_PROXY (%s)", proxy_cfg["server"])
+
+                browser = p.chromium.launch(**launch_kwargs)
                 ctx = browser.new_context(
                     user_agent=USER_AGENT,
                     viewport={"width": 1366, "height": 900},
@@ -848,7 +900,7 @@ def main() -> None:
     catalog_lookup.update({r["clean_mpn"]: float(r["unit_cost"]) for r in rows if r.get("clean_mpn")})
 
     keepa_leads = run_petedge_keepa_finder(blocked, catalog_lookup, pages=args.keepa_pages)
-    logger.info("PetEdge v3.6 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
+    logger.info("PetEdge v3.7 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
 
     if len(rows) > 0 or keepa_leads > 0:
         for cmd in (
