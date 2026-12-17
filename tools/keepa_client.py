@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """
-tools/keepa_client.py — Shared Keepa API Client & Token-Bucket Circuit Breaker
+tools/keepa_client.py (v2.0) — Shared Keepa API Client & Token-Bucket Circuit Breaker
 Permanent single-source-of-truth for all scrapers, CrossCatalogMatcher, and hunters.
+- Supports both GET (token/product/search) and POST (query).
+- Tuned for a 20 tokens/min bucket with optional min_tokens pacing.
 """
 
 import logging
@@ -26,24 +28,48 @@ class KeepaClient:
         api_key: Optional[str] = None,
         max_retries: int = 2,
         max_wait_sec: int = 15,
-        timeout_sec: int = 30,
+        timeout_sec: int = 35,
+        min_tokens_floor: int = 5,
+        pace_sleep_sec: int = 15,
     ):
         self.api_key = (api_key or os.getenv("KEEPA_API_KEY", "")).strip()
         self.max_retries = max_retries
         self.max_wait_sec = max_wait_sec
         self.timeout_sec = timeout_sec
+        self.min_tokens_floor = min_tokens_floor
+        self.pace_sleep_sec = pace_sleep_sec
         self.session = requests.Session()
 
-    def get_json(self, endpoint: str, params: Dict[str, Any]) -> Dict[str, Any]:
+    def _request_json(
+        self,
+        method: str,
+        endpoint: str,
+        params: Optional[Dict[str, Any]] = None,
+        json_body: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         if not self.api_key:
             raise RuntimeError("KEEPA_API_KEY is missing.")
 
-        full_params = dict(params)
+        full_params = dict(params or {})
         full_params["key"] = self.api_key
         url = f"{KEEPA_BASE_URL.rstrip('/')}/{endpoint.lstrip('/')}"
 
         for attempt in range(1, self.max_retries + 1):
-            resp = self.session.get(url, params=full_params, timeout=self.timeout_sec)
+            if method == "POST":
+                resp = self.session.post(
+                    url,
+                    params=full_params,
+                    json=json_body,
+                    headers={"Content-Type": "application/json"},
+                    timeout=self.timeout_sec,
+                )
+            else:
+                resp = self.session.get(
+                    url,
+                    params=full_params,
+                    timeout=self.timeout_sec,
+                )
+
             if resp.status_code == 429:
                 wait_sec = 10
                 try:
@@ -67,9 +93,36 @@ class KeepaClient:
                 continue
 
             resp.raise_for_status()
-            return resp.json()
+            data = resp.json()
+
+            tokens_left = data.get("tokensLeft")
+            if (
+                endpoint.lstrip("/") != "token"
+                and isinstance(tokens_left, (int, float))
+                and tokens_left <= self.min_tokens_floor
+            ):
+                logger.info(
+                    "[KEEPA-PACE] tokensLeft=%s on %s; sleeping %ds...",
+                    tokens_left,
+                    endpoint,
+                    self.pace_sleep_sec,
+                )
+                time.sleep(self.pace_sleep_sec)
+
+            return data
 
         raise KeepaRateLimitError(f"Keepa request exhausted retries on {endpoint}")
+
+    def get_json(self, endpoint: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        return self._request_json("GET", endpoint, params=params)
+
+    def post_json(
+        self,
+        endpoint: str,
+        params: Optional[Dict[str, Any]] = None,
+        json_body: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        return self._request_json("POST", endpoint, params=params, json_body=json_body)
 
     def tokens_left(self) -> int:
         try:
