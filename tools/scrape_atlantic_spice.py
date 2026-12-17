@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
-tools/scrape_atlantic_spice.py (v3.2 — Universal Credentials + Sitemap Harvest + Title/Keepa Discovery)
+tools/scrape_atlantic_spice.py (v3.3 — Optional RESIDENTIAL_PROXY + Keepa 20/min Pacing)
 -------------------------------------------------------------------------------------------------------
 - Authenticates to Atlantic Spice Co. (`atlanticspice.com`) using universal `DISTRIBUTOR_USER` and
   `DISTRIBUTOR_PASS` environment variables (with optional `ATLANTIC_USER` / `ATLANTIC_PASS` fallback).
 - Harvests product URLs from `atlanticspice.com/sitemap.xml` with 3rd-party marketplace restriction
   filtering, merges with existing indexed records, and writes canonical `Atlantic_Spice_Catalog.csv`,
   `indexed/Atlantic_Spice_Catalog.csv`, and `indexed/atlantic_spice_normalized.csv/.parquet`.
-- Matches scraped Atlantic Spice catalog rows against SQLite `candidate_cache` by normalized product
-  title/weight AND runs Keepa Reverse-Sourcing discovery across Atlantic Spice's culinary/spice/tea
-  brands using inclusive distributor-tab thresholds (`>= 30 u/mo`, `>= $2.50/u` net, `>= $100.00/mo` pool).
-- Automatically triggers `auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py`.
+- Routes `requests.Session` through `RESIDENTIAL_PROXY` if set (runs directly from Railway when unset,
+  since `atlanticspice.com` returns HTTP 200).
+- Runs Keepa Reverse-Discovery tuned for a 20 tokens/min bucket (`perPage=100`, `tokensLeft <= 5`,
+  `time.sleep(15)`) and triggers `auto_cross_catalog_matcher_daemon.py` + `push_full_backlog_to_sheet.py`.
 """
 
 import argparse
@@ -153,6 +153,20 @@ ATLANTIC_DISCOVERY_BRANDS = [
 ]
 
 
+def get_requests_proxies() -> Optional[Dict[str, str]]:
+    """Returns a requests-compatible proxies dict from RESIDENTIAL_PROXY / PLAYWRIGHT_PROXY."""
+    raw = (
+        os.getenv("RESIDENTIAL_PROXY")
+        or os.getenv("PLAYWRIGHT_PROXY")
+        or ""
+    ).strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = f"http://{raw}"
+    return {"http": raw, "https": raw}
+
+
 def norm_brand(b: Any) -> str:
     s = unicodedata.normalize("NFKD", str(b or ""))
     s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
@@ -208,6 +222,9 @@ def is_brand_blocked(brand: str, blocked: Set[str], multi_word: List[str]) -> bo
 def create_atlantic_session() -> requests.Session:
     session = requests.Session()
     session.headers.update(HEADERS)
+    req_proxies = get_requests_proxies()
+    if req_proxies:
+        session.proxies.update(req_proxies)
     if DISTRIBUTOR_USER and DISTRIBUTOR_PASS:
         try:
             login_url = f"{BASE_URL}/login.asp"
@@ -548,8 +565,9 @@ def keepa_request_with_retry(
 
         resp.raise_for_status()
         data = resp.json()
-        if isinstance(data.get("tokensLeft"), (int, float)) and data["tokensLeft"] <= 35:
-            time.sleep(35)
+        if isinstance(data.get("tokensLeft"), (int, float)) and data["tokensLeft"] <= 5:
+            logger.info("[KEEPA-PACE] tokensLeft=%s; sleeping 15s...", data["tokensLeft"])
+            time.sleep(15)
         return data
     raise RuntimeError("Keepa rate limit persisted.")
 
@@ -612,7 +630,7 @@ def run_atlantic_keepa_finder(blocked: Set[str], blocked_multi: List[str], pages
             "buyBoxIsAmazon": False,
             "salesRankDrops30_gte": 12,
             "sort": [["salesRankDrops30", "desc"]],
-            "perPage": 400,
+            "perPage": 100,
             "page": page,
         }
         try:
@@ -625,7 +643,7 @@ def run_atlantic_keepa_finder(blocked: Set[str], blocked_multi: List[str], pages
             batch = [str(a).strip().upper() for a in (data.get("asinList") or []) if a]
             logger.info("[ATLANTIC-KEEPA-FINDER] Matched %s total ASINs (page %d: %d)", data.get("totalResults", len(batch)), page, len(batch))
             candidate_asins.extend(batch)
-            if len(batch) < 400:
+            if len(batch) < 100:
                 break
         except Exception as e:
             logger.warning("Atlantic Spice Keepa Finder error: %s", e)
@@ -845,7 +863,7 @@ def run_atlantic_spice_ingestion(
         return 0
 
     try:
-        logger.info(f"Fetching Atlantic Spice sitemap (v3.2): {SITEMAP_URL}")
+        logger.info(f"Fetching Atlantic Spice sitemap (v3.3): {SITEMAP_URL}")
         session = create_atlantic_session()
         blocked_brands, blocked_multi = load_blocked_brands()
 
@@ -920,7 +938,7 @@ def trigger_downstream_match_and_sync():
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Atlantic Spice Live Product Scraper + Title/Keepa Matcher v3.2")
+    parser = argparse.ArgumentParser(description="Atlantic Spice Live Product Scraper + Title/Keepa Matcher v3.3")
     parser.add_argument("--max-items", type=int, default=0, help="Max product pages to crawl (0 = all)")
     parser.add_argument("--freight-per-unit", type=float, default=0.65, help="Estimated inbound freight per unit")
     parser.add_argument("--delay", type=float, default=0.4, help="Delay in seconds between requests")
