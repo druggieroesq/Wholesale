@@ -48,7 +48,22 @@ if [ -f /app/tools/weekly_catalog_refresh.py ]; then
   WEEKLY_PID=$!
 fi
 
-trap "kill $GATE_PID $WEEKLY_PID 2>/dev/null || true" EXIT INT TERM
+# 4. Launch AI Distributor Scout loop in background (60s startup delay, repeats every 6 hours)
+AI_SCOUT_PID=""
+if [ -f /app/tools/ai_distributor_scout.py ]; then
+  (
+    sleep 60
+    while true; do
+      echo "[$(date -u '+%Y-%m-%d %H:%M:%S UTC')] Starting ai_distributor_scout.py..." >> /app/data/reports/ai_discovery.log
+      python3 -u /app/tools/ai_distributor_scout.py >> /app/data/reports/ai_discovery.log 2>&1 || true
+      echo "[$(date -u '+%Y-%m-%d %H:%M:%S UTC')] Cycle finished. Sleeping 6h..." >> /app/data/reports/ai_discovery.log
+      sleep 21600
+    done
+  ) &
+  AI_SCOUT_PID=$!
+fi
 
-# 4. Launch primary foreground orchestrator
+trap "kill $GATE_PID $WEEKLY_PID $AI_SCOUT_PID 2>/dev/null || true" EXIT INT TERM
+
+# 5. Launch primary foreground orchestrator
 exec python3 -u /app/master_orchestrator.py
