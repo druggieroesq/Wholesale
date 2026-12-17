@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-AI Unmapped-Lead Distributor Scout Bot (v1.4)
+AI Unmapped-Lead Distributor Scout Bot (v1.5)
 GitHub path: tools/ai_distributor_scout.py
 
-Updates in v1.4:
+Updates in v1.5:
+- Enabled SQLite WAL mode (`PRAGMA journal_mode=WAL;`) and 60s `busy_timeout` to prevent `database is locked`.
 - Updated default model from `gemini-2.5-flash` (404 for new users) to `gemini-3.5-flash-lite`.
 - Removed non-existent `is_ungated` column reference from `candidate_cache` query.
 - Checks both DB_PATH and MRO_DB_PATH env vars.
@@ -356,7 +357,9 @@ def run_scout_cycle(max_brands: int = 20, sleep_sec: float = 2.0):
         raise RuntimeError("GEMINI_API_KEY environment variable is missing.")
 
     client = genai.Client(api_key=api_key)
-    conn = sqlite3.connect(DB_PATH, timeout=30.0)
+    conn = sqlite3.connect(DB_PATH, timeout=60.0)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA busy_timeout=60000;")
     init_db(conn)
 
     superseded = enforce_catalog_price_precedence(conn)
