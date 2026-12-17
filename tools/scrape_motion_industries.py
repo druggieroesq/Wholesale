@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
 """
-tools/scrape_motion_industries.py (v3.5 — Universal Credentials + Multi-Page tRPC Crawl + Keepa MRO Discovery)
+tools/scrape_motion_industries.py (v3.6 — Optional RESIDENTIAL_PROXY + Clean Skip + Keepa 20/min Pacing)
 -----------------------------------------------------------------------------------------------------------
 - Authenticates to Motion Industries (`motion.com`) using universal `DISTRIBUTOR_USER` and
   `DISTRIBUTOR_PASS` environment variables (with optional `MOTION_USER` / `MOTION_PASS` fallback).
-- Crawls 24 high-ROI industrial MRO search terms across `page=1..max_pages` via direct search URLs
-  and live SPA search input, intercepting `/api/trpc/products...` JSON payloads and rendered cards.
-- Merges newly scraped SKUs with any existing `motion_normalized.parquet` rows and saves to both
-  `incoming/` and `indexed/` (`Motion_Industries_Catalog.csv`, `motion_industries_normalized.parquet`, `motion_normalized.parquet`).
-- Runs Keepa Reverse-MRO discovery across Motion's core industrial brands using inclusive distributor-tab
-  thresholds (`>= 30 u/mo`, `>= $2.50/u` net, `>= $100/mo` rotational pool).
+- Routes Playwright through `RESIDENTIAL_PROXY` (if set) to bypass Cloudflare HTTP 403; if unset, skips
+  the blocked storefront crawl cleanly (unless `FORCE_NO_PROXY_SCRAPE=1`) and goes straight to Keepa MRO discovery.
+- Runs Keepa Reverse-MRO discovery tuned for a 20 tokens/min bucket (`perPage=100`, `tokensLeft <= 5` throttle)
+  and triggers `auto_cross_catalog_matcher_daemon.py` + `push_full_backlog_to_sheet.py`.
 """
 
 import argparse
@@ -25,7 +23,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
-from urllib.parse import quote_plus, urljoin
+from urllib.parse import quote_plus, urljoin, urlparse
 
 import pandas as pd
 import requests
@@ -129,6 +127,32 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+
+def get_playwright_proxy() -> Optional[Dict[str, str]]:
+    """Parses RESIDENTIAL_PROXY (or PLAYWRIGHT_PROXY) into Playwright's dict format."""
+    raw = (
+        os.getenv("RESIDENTIAL_PROXY")
+        or os.getenv("PLAYWRIGHT_PROXY")
+        or ""
+    ).strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = f"http://{raw}"
+
+    parsed = urlparse(raw)
+    if not parsed.hostname or not parsed.port:
+        logger.warning("Invalid RESIDENTIAL_PROXY format (expected http://[user:pass@]host:port): %s", raw)
+        return None
+
+    proxy_cfg: Dict[str, str] = {
+        "server": f"{parsed.scheme or 'http'}://{parsed.hostname}:{parsed.port}",
+    }
+    if parsed.username and parsed.password:
+        proxy_cfg["username"] = parsed.username
+        proxy_cfg["password"] = parsed.password
+    return proxy_cfg
 
 
 def load_blocked_brands() -> Set[str]:
@@ -420,8 +444,9 @@ def keepa_request_with_retry(
 
         resp.raise_for_status()
         data = resp.json()
-        if isinstance(data.get("tokensLeft"), (int, float)) and data["tokensLeft"] <= 35:
-            time.sleep(35)
+        if isinstance(data.get("tokensLeft"), (int, float)) and data["tokensLeft"] <= 5:
+            logger.info("[KEEPA-PACE] tokensLeft=%s; sleeping 15s...", data["tokensLeft"])
+            time.sleep(15)
         return data
     raise RuntimeError("Keepa rate limit persisted.")
 
@@ -484,7 +509,7 @@ def run_motion_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float],
             "buyBoxIsAmazon": False,
             "salesRankDrops30_gte": 12,
             "sort": [["salesRankDrops30", "desc"]],
-            "perPage": 400,
+            "perPage": 100,
             "page": page,
         }
         try:
@@ -497,7 +522,7 @@ def run_motion_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float],
             batch = [str(a).strip().upper() for a in (data.get("asinList") or []) if a]
             logger.info("[MOTION-KEEPA-FINDER] Matched %s total ASINs (page %d: %d)", data.get("totalResults", len(batch)), page, len(batch))
             candidate_asins.extend(batch)
-            if len(batch) < 400:
+            if len(batch) < 100:
                 break
         except Exception as e:
             logger.warning("Motion Industries Keepa Finder error: %s", e)
@@ -656,7 +681,7 @@ def run_motion_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float],
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Motion Industries Full B2B Scraper + Keepa MRO Discovery (v3.5)")
+    parser = argparse.ArgumentParser(description="Motion Industries Full B2B Scraper + Keepa MRO Discovery (v3.6)")
     parser.add_argument("--max-items", type=int, default=15000)
     parser.add_argument("--max-pages", type=int, default=6)
     parser.add_argument("--keepa-pages", type=int, default=3)
@@ -677,90 +702,103 @@ def main() -> None:
                 added += 1
         return added
 
-    try:
-        from playwright.sync_api import sync_playwright
-        with sync_playwright() as p:
-            browser = p.chromium.launch(
-                headless=True,
-                args=[
-                    "--no-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--disable-http2",
-                    "--disable-blink-features=AutomationControlled",
-                ],
-            )
-            ctx = browser.new_context(
-                user_agent=USER_AGENT,
-                viewport={"width": 1366, "height": 900},
-                locale="en-US",
-                ignore_https_errors=True,
-            )
-            ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
-            page = ctx.new_page()
+    proxy_cfg = get_playwright_proxy()
+    if not proxy_cfg and os.getenv("FORCE_NO_PROXY_SCRAPE", "0") != "1":
+        logger.info(
+            "Skipping Motion Industries Playwright portal crawl: RESIDENTIAL_PROXY is not set "
+            "(Cloudflare blocks Railway IP with HTTP 403). Proceeding straight to Keepa MRO discovery."
+        )
+    else:
+        try:
+            from playwright.sync_api import sync_playwright
+            with sync_playwright() as p:
+                launch_kwargs: Dict[str, Any] = {
+                    "headless": True,
+                    "args": [
+                        "--no-sandbox",
+                        "--disable-dev-shm-usage",
+                        "--disable-http2",
+                        "--disable-blink-features=AutomationControlled",
+                    ],
+                }
+                if proxy_cfg:
+                    launch_kwargs["proxy"] = proxy_cfg
+                    logger.info("Routing Motion Industries Chromium through RESIDENTIAL_PROXY (%s)", proxy_cfg["server"])
 
-            def _on_response(resp) -> None:
-                try:
-                    ct = (resp.headers.get("content-type") or "").lower()
-                    if "json" not in ct or resp.status >= 400:
-                        return
-                    if any(k in resp.url.lower() for k in ("trpc", "product", "search", "catalog", "sku", "price", "graphql", "query")):
-                        added = _add_records(extract_records_from_json_payload(resp.json(), blocked))
-                        if added > 0:
-                            logger.info("Intercepted +%d SKUs from Motion JSON | total=%d", added, len(records_by_key))
-                except Exception:
-                    pass
+                browser = p.chromium.launch(**launch_kwargs)
+                ctx = browser.new_context(
+                    user_agent=USER_AGENT,
+                    viewport={"width": 1366, "height": 900},
+                    locale="en-US",
+                    ignore_https_errors=True,
+                )
+                ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
+                page = ctx.new_page()
 
-            page.on("response", _on_response)
+                def _on_response(resp) -> None:
+                    try:
+                        ct = (resp.headers.get("content-type") or "").lower()
+                        if "json" not in ct or resp.status >= 400:
+                            return
+                        if any(k in resp.url.lower() for k in ("trpc", "product", "search", "catalog", "sku", "price", "graphql", "query")):
+                            added = _add_records(extract_records_from_json_payload(resp.json(), blocked))
+                            if added > 0:
+                                logger.info("Intercepted +%d SKUs from Motion JSON | total=%d", added, len(records_by_key))
+                    except Exception:
+                        pass
 
-            if DISTRIBUTOR_USER and DISTRIBUTOR_PASS:
-                try:
-                    logger.info("Authenticating to Motion Industries portal as %s...", DISTRIBUTOR_USER)
-                    page.goto(f"{BASE_URL}/login", timeout=30000, wait_until="domcontentloaded")
-                    page.wait_for_timeout(1500)
-                    user_el = page.locator("input[type='text'], input[type='email'], input[name*='user' i], input[name*='email' i]").first
-                    pass_el = page.locator("input[type='password']").first
-                    if user_el.count() > 0 and pass_el.count() > 0:
-                        user_el.fill(DISTRIBUTOR_USER)
-                        pass_el.fill(DISTRIBUTOR_PASS)
-                        pass_el.press("Enter")
-                        page.wait_for_timeout(3000)
-                        logger.info("Motion Industries login submitted; current URL: %s", page.url)
-                except Exception as login_err:
-                    logger.warning("Motion Industries login notice: %s", login_err)
+                page.on("response", _on_response)
 
-            for term in SEARCH_TERMS:
-                if len(records_by_key) >= args.max_items:
-                    break
-                for pg in range(1, args.max_pages + 1):
+                if DISTRIBUTOR_USER and DISTRIBUTOR_PASS:
+                    try:
+                        logger.info("Authenticating to Motion Industries portal as %s...", DISTRIBUTOR_USER)
+                        page.goto(f"{BASE_URL}/login", timeout=30000, wait_until="domcontentloaded")
+                        page.wait_for_timeout(1500)
+                        user_el = page.locator("input[type='text'], input[type='email'], input[name*='user' i], input[name*='email' i]").first
+                        pass_el = page.locator("input[type='password']").first
+                        if user_el.count() > 0 and pass_el.count() > 0:
+                            user_el.fill(DISTRIBUTOR_USER)
+                            pass_el.fill(DISTRIBUTOR_PASS)
+                            pass_el.press("Enter")
+                            page.wait_for_timeout(3000)
+                            logger.info("Motion Industries login submitted; current URL: %s", page.url)
+                    except Exception as login_err:
+                        logger.warning("Motion Industries login notice: %s", login_err)
+
+                for term in SEARCH_TERMS:
                     if len(records_by_key) >= args.max_items:
                         break
-                    search_url = f"{BASE_URL}/products/search;q={quote_plus(term)};page={pg}"
-                    try:
-                        resp = page.goto(search_url, timeout=25000, wait_until="domcontentloaded")
-                        page.wait_for_timeout(2200)
-                        cards, _ = harvest_rendered_cards(page.content(), blocked)
-                        added = _add_records(cards)
-
-                        if added == 0 and pg == 1:
-                            search_box = page.locator(
-                                "input[type='search']:visible, input[placeholder*='Search' i]:visible, input[aria-label*='Search' i]:visible"
-                            ).first
-                            if search_box.count() > 0:
-                                search_box.click(timeout=5000)
-                                search_box.fill(term, timeout=5000)
-                                page.keyboard.press("Enter")
-                                page.wait_for_timeout(2500)
-                                cards, _ = harvest_rendered_cards(page.content(), blocked)
-                                added = _add_records(cards)
-
-                        if (not resp or resp.status >= 400) or (added == 0 and pg > 1):
+                    for pg in range(1, args.max_pages + 1):
+                        if len(records_by_key) >= args.max_items:
                             break
-                    except Exception:
-                        break
+                        search_url = f"{BASE_URL}/products/search;q={quote_plus(term)};page={pg}"
+                        try:
+                            resp = page.goto(search_url, timeout=25000, wait_until="domcontentloaded")
+                            page.wait_for_timeout(2200)
+                            cards, _ = harvest_rendered_cards(page.content(), blocked)
+                            added = _add_records(cards)
 
-            browser.close()
-    except Exception as exc:
-        logger.warning("Playwright notice: %s", exc)
+                            if added == 0 and pg == 1:
+                                search_box = page.locator(
+                                    "input[type='search']:visible, input[placeholder*='Search' i]:visible, input[aria-label*='Search' i]:visible"
+                                ).first
+                                if search_box.count() > 0:
+                                    search_box.click(timeout=5000)
+                                    search_box.fill(term, timeout=5000)
+                                    page.keyboard.press("Enter")
+                                    page.wait_for_timeout(2500)
+                                    cards, _ = harvest_rendered_cards(page.content(), blocked)
+                                    added = _add_records(cards)
+
+                            if (not resp or resp.status >= 400) or (added == 0 and pg > 1):
+                                break
+                        except Exception as nav_err:
+                            logger.warning("Navigation error on %s page %d: %s", search_url, pg, nav_err)
+                            break
+
+                browser.close()
+        except Exception as exc:
+            logger.warning("Playwright notice: %s", exc)
 
     rows = list(records_by_key.values())[: args.max_items]
     save_catalog(rows)
@@ -786,7 +824,7 @@ def main() -> None:
             catalog_lookup[r["clean_mpn"]] = float(r["unit_cost"])
 
     keepa_leads = run_motion_keepa_finder(blocked, catalog_lookup, pages=args.keepa_pages)
-    logger.info("Motion Industries v3.5 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
+    logger.info("Motion Industries v3.6 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
 
     if len(rows) > 0 or keepa_leads > 0:
         for cmd in (
