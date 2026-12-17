@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """
-tools/ingest_bci_catalog.py (v3.4 — Unified ip_blocklist.json + BCI Vendor # Shield + Parquet Index + Auto-Sync)
+tools/ingest_bci_catalog.py (v3.5 — Unified ip_blocklist.json + distributor_restricted_brands + UPC-12 Normalization + BCI Vendor # Shield + Parquet Index + Auto-Sync)
 ---------------------------------------------------------------------------------------------------------------
 Dedicated BCI Full Inventory Parser & Normalizer ('Inven5Full' schema):
-- Reads ONLY `data/ip_blocklist.json` (`brands` with `status == "PERMANENT_BLOCK"` + `bci_restricted_vendor_numbers`).
-- Also auto-merges any uploaded `Full List - E-Com Restricted*.xlsx` in `data/catalogs/` directly into
-  `data/ip_blocklist.json` in place so there is never a separate BCI JSON file.
-- Purges any previously matched restricted deals in SQLite `verified_deals` (`BLOCKED_IP_BRAND`).
+- Reads `data/ip_blocklist.json` (`brands` with `status == "PERMANENT_BLOCK"` + `bci_restricted_vendor_numbers`).
+- Creates/seeds SQLite `distributor_restricted_brands` for BCI (ZYMOX, AQUEON, FOXFARM, FOX FARM, EARTHBATH,
+  WEE-WEE, WEE WEE, FOUR PAWS) and merges any uploaded `Full List - E-Com Restricted*.xlsx` directly into
+  `data/ip_blocklist.json` in place while preserving the full dict schema.
+- Purges any previously matched restricted deals (`BLOCKED_IP_BRAND` / `BCI_RESTRICTED`) and known OOS/discontinued
+  SKUs (`B000Z3ODTG`, `02720`, `1PB-470BL12` -> `BCI_OOS_DISCONTINUED`) in SQLite `verified_deals`.
+- Normalizes `0`-prefixed 13-digit GTINs to 12-digit UPC-A so BCI stops flagging valid US barcodes.
 - Maps exact BCI columns (`UPC12`/`UPC10`, `MFGNUMBER`/`ITEM`, `PRICE`/`DEALERPRICE`, `QTYONHAND`, `WEIGHT`),
   generates direct `https://www.bcidist.com/search?q=...` URLs, writes `BCI_Catalog.csv`,
   `bci_normalized_index.csv`, `bci_normalized.csv`, and `bci_normalized.parquet` to `indexed/`,
@@ -65,7 +68,29 @@ RESTRICTED_SUBBRAND_LINES: Set[str] = {
     "AQUAVITRO",
     "CONTOUR CRATES",
     "TROPICAL CARNIVAL",
+    "ZYMOX",
+    "AQUEON",
+    "FOXFARM",
+    "FOX FARM",
+    "EARTHBATH",
+    "WEE-WEE",
+    "WEE WEE",
+    "FOUR PAWS",
 }
+
+BCI_SEEDED_RESTRICTIONS: List[Tuple[str, str, str]] = [
+    ("BCI", "ZYMOX", "RESTRICTED VENDOR (PO feedback 2026-12-17)"),
+    ("BCI", "AQUEON", "RESTRICTED VENDOR (PO feedback 2026-12-17)"),
+    ("BCI", "FOXFARM", "RESTRICTED VENDOR (PO feedback 2026-12-17)"),
+    ("BCI", "FOX FARM", "RESTRICTED VENDOR (PO feedback 2026-12-17)"),
+    ("BCI", "EARTHBATH", "RESTRICTED VENDOR (PO feedback 2026-12-17)"),
+    ("BCI", "WEE-WEE", "RESTRICTED VENDOR (PO feedback 2026-12-17)"),
+    ("BCI", "WEE WEE", "RESTRICTED VENDOR (PO feedback 2026-12-17)"),
+    ("BCI", "FOUR PAWS", "RESTRICTED VENDOR parent of WEE-WEE (2026-12-17)"),
+]
+
+BCI_OOS_DISCONTINUED_ASINS: Set[str] = {"B000Z3ODTG"}
+BCI_OOS_DISCONTINUED_MPNS: Set[str] = {"02720", "1PB-470BL12"}
 
 
 def norm_brand(text: Any) -> str:
@@ -163,10 +188,47 @@ def merge_restriction_sheet_into_ip_blocklist(ip_path: Path) -> None:
         logger.info(f"Merged +{added_brands} restricted brands into {ip_path} (total={len(brand_map)}).")
 
 
+def ensure_and_load_distributor_restricted_brands() -> Set[str]:
+    """Ensures SQLite `distributor_restricted_brands` exists, seeds BCI blocks, and returns normalized brands."""
+    out: Set[str] = {norm_brand(b) for _, b, _ in BCI_SEEDED_RESTRICTIONS}
+    if not os.path.exists(DB_PATH):
+        return out
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=60.0)
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA busy_timeout = 60000")
+        cur = conn.cursor()
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS distributor_restricted_brands (
+                vendor TEXT NOT NULL,
+                brand TEXT NOT NULL,
+                reason TEXT,
+                added_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (vendor, brand)
+            )
+        """)
+        cur.executemany(
+            "INSERT OR IGNORE INTO distributor_restricted_brands (vendor, brand, reason) VALUES (?, ?, ?)",
+            BCI_SEEDED_RESTRICTIONS,
+        )
+        for (b,) in cur.execute(
+            "SELECT brand FROM distributor_restricted_brands WHERE UPPER(vendor) = 'BCI'"
+        ):
+            nb = norm_brand(b)
+            if nb:
+                out.add(nb)
+        conn.commit()
+        conn.close()
+    except Exception as exc:
+        logger.warning(f"distributor_restricted_brands sync notice: {exc}")
+    return out
+
+
 def load_unified_ip_blocklist() -> Tuple[Set[str], Set[str]]:
     merge_restriction_sheet_into_ip_blocklist(PRIMARY_IP_FILE)
 
     blocked_brands: Set[str] = set(RESTRICTED_SUBBRAND_LINES)
+    blocked_brands |= ensure_and_load_distributor_restricted_brands()
     blocked_vendor_nums: Set[str] = set()
 
     for p in (PRIMARY_IP_FILE, ROOT_DIR / "data" / "ip_blocklist.json"):
@@ -223,23 +285,37 @@ def is_bci_restricted(
 
 
 def purge_restricted_deals_in_db(blocked_brands: Set[str]) -> int:
-    """Marks any previously saved deals matching ip_blocklist.json brands as BLOCKED_IP_BRAND."""
+    """Marks any previously saved deals matching ip_blocklist.json or BCI OOS/discontinued SKUs."""
     if not blocked_brands or not os.path.exists(DB_PATH):
         return 0
     conn = sqlite3.connect(DB_PATH, timeout=60.0)
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA busy_timeout = 60000")
     cur = conn.cursor()
-    rows = cur.execute("""
-        SELECT asin, brand, title
+
+    cols = {r[1] for r in cur.execute("PRAGMA table_info(verified_deals)")}
+    mpn_expr = "COALESCE(mpn, '')" if "mpn" in cols else "''"
+    rows = cur.execute(f"""
+        SELECT asin, brand, title, COALESCE(vendor, ''), {mpn_expr}
         FROM verified_deals
-        WHERE status NOT IN ('REJECTED', 'BLOCKED_IP_BRAND')
+        WHERE status NOT IN ('REJECTED', 'BLOCKED_IP_BRAND', 'BCI_RESTRICTED', 'BCI_OOS_DISCONTINUED')
     """).fetchall()
 
     purged = 0
+    oos_purged = 0
     now_iso = datetime.now(timezone.utc).isoformat()
-    for asin, brand, title in rows:
-        if is_bci_restricted(brand, title, "", blocked_brands, set()):
+    for asin, brand, title, vendor, mpn in rows:
+        v_up = str(vendor or "").upper()
+        a_up = str(asin or "").upper()
+        m_up = str(mpn or "").upper()
+
+        if v_up == "BCI" and (a_up in BCI_OOS_DISCONTINUED_ASINS or m_up in BCI_OOS_DISCONTINUED_MPNS):
+            cur.execute(
+                "UPDATE verified_deals SET status = 'BCI_OOS_DISCONTINUED', updated_at = ? WHERE asin = ?",
+                (now_iso, asin),
+            )
+            oos_purged += 1
+        elif is_bci_restricted(brand, title, "", blocked_brands, set()):
             cur.execute(
                 "UPDATE verified_deals SET status = 'BLOCKED_IP_BRAND', updated_at = ? WHERE asin = ?",
                 (now_iso, asin),
@@ -248,12 +324,16 @@ def purge_restricted_deals_in_db(blocked_brands: Set[str]) -> int:
 
     conn.commit()
     conn.close()
-    if purged > 0:
-        logger.info(f"Purged {purged} existing restricted deals from verified_deals -> BLOCKED_IP_BRAND.")
-    return purged
+    if purged > 0 or oos_purged > 0:
+        logger.info(
+            f"Purged {purged} restricted deals (-> BLOCKED_IP_BRAND) and "
+            f"{oos_purged} dead BCI SKUs (-> BCI_OOS_DISCONTINUED)."
+        )
+    return purged + oos_purged
 
 
 def clean_upc12(val: Any) -> str:
+    """Normalizes barcodes to 12-digit UPC-A (strips leading '0' from 0-prefixed 13-digit GTINs)."""
     if val is None or (isinstance(val, float) and pd.isna(val)):
         return ""
     s = str(val).strip()
@@ -267,6 +347,8 @@ def clean_upc12(val: Any) -> str:
     digits = re.sub(r"\D", "", s)
     if len(digits) < 8 or len(set(digits)) <= 1:
         return ""
+    if len(digits) == 13 and digits.startswith("0"):
+        digits = digits[1:]
     return digits.zfill(12) if len(digits) <= 12 else digits
 
 
@@ -411,6 +493,10 @@ def ingest_bci_workbook(feed_path: str = "", min_qty_on_hand: int = 1, max_weigh
         if not upc12 and not mfg_num:
             continue
 
+        if mfg_num in BCI_OOS_DISCONTINUED_MPNS or bci_item in BCI_OOS_DISCONTINUED_MPNS:
+            skipped_oos += 1
+            continue
+
         valid_prices: List[float] = []
         for p_col in ("PRICE", "DEALERPRICE"):
             raw_p = str(row.get(p_col, "")).replace("$", "").replace(",", "").strip()
@@ -497,7 +583,7 @@ def ingest_bci_workbook(feed_path: str = "", min_qty_on_hand: int = 1, max_weigh
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="BCI Full Inventory ('Inven5Full') Normalizer v3.4")
+    parser = argparse.ArgumentParser(description="BCI Full Inventory ('Inven5Full') Normalizer v3.5")
     parser.add_argument("--feed", type=str, default="", help="Optional path to BCI .xlsx file")
     parser.add_argument("--min-qty", type=int, default=1, help="Minimum QTYONHAND required")
     parser.add_argument("--max-weight", type=float, default=10.0, help="Maximum unit weight in lbs")
