@@ -1,17 +1,14 @@
 #!/usr/bin/env python3
 """
-tools/scrape_jb_tools.py (v3.1 — Universal Credentials + SearchSpring/Sitemap Crawl + Keepa Discovery)
+tools/scrape_jb_tools.py (v3.2 — Optional RESIDENTIAL_PROXY + Clean Skip + Keepa 20/min Pacing)
 -----------------------------------------------------------------------------------------------------
 - Authenticates into JB Tools (`jbtools.com`) using universal `DISTRIBUTOR_USER` and `DISTRIBUTOR_PASS`
   environment variables (with optional `JB_USER` / `JB_PASS` fallback) so wholesale pricing unlocks.
-- Auto-discovers JB Tools' live SearchSpring `siteId` directly from `jbtools.com` HTML (with fallback to
-  known IDs and BigCommerce XML sitemap extraction) to harvest the full automotive/tool catalog.
-- Merges new SKUs with existing indexed records and writes canonical `Jb_Tools_Catalog.csv`,
-  `indexed/jb_tools_normalized.csv/.parquet`, and `indexed/jb_normalized.parquet` with `mpn_clean`,
-  `upc_gtin14`, `unit_cost`, and `pack_qty` columns.
-- Runs Keepa Reverse-Discovery across JB Tools' core automotive/tool brands using inclusive distributor-tab
-  thresholds (`>= 30 u/mo`, `>= $2.50/u` net, `>= $100.00/mo` pool) and triggers
-  `auto_cross_catalog_matcher_daemon.py` + `push_full_backlog_to_sheet.py`.
+- Routes `requests.Session` through `RESIDENTIAL_PROXY` (if set) to bypass Cloudflare HTTP 403; if unset,
+  skips the blocked storefront crawl cleanly (unless `FORCE_NO_PROXY_SCRAPE=1`) and goes straight to
+  Keepa Reverse-Discovery using the existing indexed catalog lookup.
+- Runs Keepa Reverse-Discovery tuned for a 20 tokens/min bucket (`perPage=100`, `tokensLeft <= 5` throttle)
+  and triggers `auto_cross_catalog_matcher_daemon.py` + `push_full_backlog_to_sheet.py`.
 """
 
 import argparse
@@ -144,6 +141,20 @@ HEADERS = {
 }
 
 
+def get_requests_proxies() -> Optional[Dict[str, str]]:
+    """Returns a requests-compatible proxies dict from RESIDENTIAL_PROXY / PLAYWRIGHT_PROXY."""
+    raw = (
+        os.getenv("RESIDENTIAL_PROXY")
+        or os.getenv("PLAYWRIGHT_PROXY")
+        or ""
+    ).strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = f"http://{raw}"
+    return {"http": raw, "https": raw}
+
+
 def norm_brand(b: Any) -> str:
     s = unicodedata.normalize("NFKD", str(b or ""))
     s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
@@ -199,13 +210,15 @@ def extract_pack_count(text: str) -> int:
     return 1
 
 
-def create_jb_session() -> Tuple[requests.Session, str]:
+def create_jb_session(proxies: Optional[Dict[str, str]] = None) -> Tuple[requests.Session, str]:
     """
     Authenticates into JB Tools (`DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS`) if configured
     and auto-discovers the live SearchSpring `siteId` from `jbtools.com` HTML.
     """
     session = requests.Session()
     session.headers.update(HEADERS)
+    if proxies:
+        session.proxies.update(proxies)
 
     if DISTRIBUTOR_USER and DISTRIBUTOR_PASS:
         login_url = f"{BASE_URL}/login.php"
@@ -505,7 +518,7 @@ def keepa_request_with_retry(
     url: str,
     params: Dict[str, Any],
     json_body: Optional[Dict[str, Any]] = None,
-    max_retries: int = 20,
+    max_retries: int = 15,
 ) -> Dict[str, Any]:
     for attempt in range(1, max_retries + 1):
         try:
@@ -533,11 +546,9 @@ def keepa_request_with_retry(
         resp.raise_for_status()
         data = resp.json()
         tokens_left = data.get("tokensLeft")
-        if isinstance(tokens_left, (int, float)) and tokens_left <= 35:
-            refill_ms = int(data.get("refillIn") or 45000)
-            wait_sec = max(30, min(90, int(refill_ms / 1000) + 8))
-            logger.info(f"[KEEPA-THROTTLE] tokensLeft={tokens_left}; pausing {wait_sec}s for refill...")
-            time.sleep(wait_sec)
+        if isinstance(tokens_left, (int, float)) and tokens_left <= 5:
+            logger.info(f"[KEEPA-PACE] tokensLeft={tokens_left}; sleeping 15s...")
+            time.sleep(15)
         return data
 
     raise RuntimeError("Keepa rate limit persisted.")
@@ -583,7 +594,7 @@ def post_leads_safe(leads: List[Dict[str, Any]]) -> None:
 def run_jb_keepa_finder(
     blocked: Set[str],
     catalog_lookup: Dict[str, float],
-    per_page: int = 500,
+    per_page: int = 100,
     pages: int = 3,
 ) -> int:
     if not KEEPA_API_KEY:
@@ -609,7 +620,7 @@ def run_jb_keepa_finder(
             "buyBoxIsAmazon": False,
             "salesRankDrops30_gte": 12,
             "sort": [["salesRankDrops30", "desc"]],
-            "perPage": max(50, min(per_page, 500)),
+            "perPage": max(50, min(per_page, 100)),
             "page": page,
         }
         try:
@@ -858,16 +869,24 @@ def run_jb_tools_ingestion(max_items: int = 0) -> int:
         return 0
 
     try:
-        logger.info("Starting full-catalog hybrid JB Tools & Keepa sourcing ingestion (v3.1)...")
+        logger.info("Starting full-catalog hybrid JB Tools & Keepa sourcing ingestion (v3.2)...")
         blocked = load_blocked_brands()
-        session, discovered_site_id = create_jb_session()
 
-        ss_records = fetch_jb_searchspring_catalog(
-            session=session,
-            discovered_site_id=discovered_site_id,
-            blocked=blocked,
-            max_items=max_items,
-        )
+        proxies = get_requests_proxies()
+        ss_records: List[Dict[str, Any]] = []
+        if not proxies and os.getenv("FORCE_NO_PROXY_SCRAPE", "0") != "1":
+            logger.info(
+                "Skipping JB Tools HTTP/SearchSpring storefront crawl: RESIDENTIAL_PROXY is not set "
+                "(Cloudflare blocks Railway IP with HTTP 403). Proceeding straight to Keepa discovery."
+            )
+        else:
+            session, discovered_site_id = create_jb_session(proxies=proxies)
+            ss_records = fetch_jb_searchspring_catalog(
+                session=session,
+                discovered_site_id=discovered_site_id,
+                blocked=blocked,
+                max_items=max_items,
+            )
 
         catalog_lookup: Dict[str, float] = {}
         for pq_path in (NORM_PQ, ALT_NORM_PQ):
@@ -913,7 +932,7 @@ def run_jb_tools_ingestion(max_items: int = 0) -> int:
             enq = enqueue_to_sqlite(df.to_dict(orient="records"))
             logger.info(f"Exported {len(df):,} JB Tools SKUs -> {OUT_CSV}, {INDEXED_CSV}, & {NORM_PQ} (enqueued {enq:,} into queue).")
 
-        keepa_leads = run_jb_keepa_finder(blocked, catalog_lookup=catalog_lookup, per_page=500, pages=3)
+        keepa_leads = run_jb_keepa_finder(blocked, catalog_lookup=catalog_lookup, per_page=100, pages=3)
         if len(ss_records) > 0 or keepa_leads > 0:
             for cmd in (
                 [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
@@ -932,7 +951,7 @@ def run_jb_tools_ingestion(max_items: int = 0) -> int:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="JB Tools Full-Catalog Storefront + Keepa Sourcing Engine v3.1")
+    parser = argparse.ArgumentParser(description="JB Tools Full-Catalog Storefront + Keepa Sourcing Engine v3.2")
     parser.add_argument("--max-items", "--max-urls", dest="max_items", type=int, default=0, help="Max catalog items to fetch (0 = all)")
     parser.add_argument("--workers", type=int, default=8, help="Compatibility flag")
     parser.add_argument("--run-upc-hunter", action="store_true", help="Chain multipack_reverse_upc_hunter.py --vendors 'JB Tools'")
