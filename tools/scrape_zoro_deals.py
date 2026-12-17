@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
-tools/scrape_zoro_deals.py (v3.2 — Universal Credentials + Multi-Page Category/Search Crawl + Keepa MRO Discovery)
+tools/scrape_zoro_deals.py (v3.3 — Optional RESIDENTIAL_PROXY + Clean Skip + Keepa 20/min Pacing)
 ----------------------------------------------------------------------------------------------------------------
 - Authenticates to Zoro (`zoro.com`) using universal `DISTRIBUTOR_USER` and `DISTRIBUTOR_PASS`
   environment variables (with optional `ZORO_USER` / `ZORO_PASS` fallback) in HTTP/1.1 Chromium.
-- Crawls 8 core MRO categories + 26 high-ROI MRO search terms across `page=1..max_pages`, intercepting
-  live XHR JSON payloads and rendered search cards, and exports canonical `Zoro_Catalog.csv` and
-  `indexed/zoro_normalized.csv/.parquet`.
-- Queries Keepa POST /query + GET /product (history=0) across Zoro's core MRO/industrial brands using
-  inclusive distributor-tab thresholds (`>= 30 u/mo`, `>= $2.50/u` net, `>= $100.00/mo` rotational pool),
-  promoting catalog-priced matches as `ACTIVE` and Keepa MRO discoveries as `MANUAL_REVIEW` under `ZORO`.
+- Routes Playwright through `RESIDENTIAL_PROXY` (if set) to bypass bot-wall HTTP 403; if unset, skips
+  the blocked storefront crawl cleanly (unless `FORCE_NO_PROXY_SCRAPE=1`) and goes straight to Keepa
+  Reverse-MRO discovery using the existing indexed catalog lookup.
+- Runs Keepa POST /query + GET /product (history=0) tuned for a 20 tokens/min bucket (`perPage=100`,
+  `tokensLeft <= 5` throttle), promoting catalog-priced matches as `ACTIVE` and Keepa MRO discoveries
+  as `MANUAL_REVIEW` under `ZORO`.
 - Automatically triggers `auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py`.
 """
 
@@ -29,6 +29,7 @@ import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import urlparse
 
 import pandas as pd
 import requests
@@ -157,6 +158,32 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+
+def get_playwright_proxy() -> Optional[Dict[str, str]]:
+    """Parses RESIDENTIAL_PROXY (or PLAYWRIGHT_PROXY) into Playwright's dict format."""
+    raw = (
+        os.getenv("RESIDENTIAL_PROXY")
+        or os.getenv("PLAYWRIGHT_PROXY")
+        or ""
+    ).strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = f"http://{raw}"
+
+    parsed = urlparse(raw)
+    if not parsed.hostname or not parsed.port:
+        logger.warning("Invalid RESIDENTIAL_PROXY format (expected http://[user:pass@]host:port): %s", raw)
+        return None
+
+    proxy_cfg: Dict[str, str] = {
+        "server": f"{parsed.scheme or 'http'}://{parsed.hostname}:{parsed.port}",
+    }
+    if parsed.username and parsed.password:
+        proxy_cfg["username"] = parsed.username
+        proxy_cfg["password"] = parsed.password
+    return proxy_cfg
 
 
 def norm_brand(text: Any) -> str:
@@ -370,6 +397,14 @@ def harvest_zoro_catalog_playwright(
     max_pages_per_term: int = 5,
     inbound_per_unit: float = 0.35,
 ) -> List[Dict[str, Any]]:
+    proxy_cfg = get_playwright_proxy()
+    if not proxy_cfg and os.getenv("FORCE_NO_PROXY_SCRAPE", "0") != "1":
+        logger.info(
+            "Skipping Zoro Playwright portal crawl: RESIDENTIAL_PROXY is not set "
+            "(bot-wall blocks Railway IP with HTTP 403). Proceeding straight to Keepa MRO discovery."
+        )
+        return []
+
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
@@ -380,15 +415,20 @@ def harvest_zoro_catalog_playwright(
     seen_skus: Set[str] = set()
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=True,
-            args=[
+        launch_kwargs: Dict[str, Any] = {
+            "headless": True,
+            "args": [
                 "--no-sandbox",
                 "--disable-dev-shm-usage",
                 "--disable-http2",
                 "--disable-blink-features=AutomationControlled",
             ],
-        )
+        }
+        if proxy_cfg:
+            launch_kwargs["proxy"] = proxy_cfg
+            logger.info("Routing Zoro Chromium through RESIDENTIAL_PROXY (%s)", proxy_cfg["server"])
+
+        browser = p.chromium.launch(**launch_kwargs)
         ctx = browser.new_context(
             user_agent=USER_AGENT,
             viewport={"width": 1366, "height": 900},
@@ -440,7 +480,8 @@ def harvest_zoro_catalog_playwright(
                     try:
                         page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
                         page.wait_for_timeout(2000)
-                    except Exception:
+                    except Exception as nav_err:
+                        logger.warning("Navigation error on %s page %d: %s", target_url, pg_num, nav_err)
                         break
                     cards = parse_zoro_cards(page.content(), cat_url.split("/")[4], blocked, seen_skus, inbound_per_unit)
                     records.extend(cards)
@@ -454,7 +495,8 @@ def harvest_zoro_catalog_playwright(
                     try:
                         page.goto(search_url, wait_until="domcontentloaded", timeout=30000)
                         page.wait_for_timeout(2000)
-                    except Exception:
+                    except Exception as nav_err:
+                        logger.warning("Navigation error on %s page %d: %s", search_url, pg_num, nav_err)
                         break
 
                     cards = parse_zoro_cards(page.content(), term.split()[0], blocked, seen_skus, inbound_per_unit)
@@ -523,7 +565,7 @@ def keepa_request_with_retry(
     url: str,
     params: Dict[str, Any],
     json_body: Optional[Dict[str, Any]] = None,
-    max_retries: int = 25,
+    max_retries: int = 15,
 ) -> Dict[str, Any]:
     for attempt in range(1, max_retries + 1):
         try:
@@ -559,18 +601,16 @@ def keepa_request_with_retry(
         data = resp.json()
 
         tokens_left = data.get("tokensLeft")
-        if isinstance(tokens_left, (int, float)) and tokens_left <= 35:
-            refill_ms = int(data.get("refillIn") or 45000)
-            wait_sec = max(30, min(90, int(refill_ms / 1000) + 8))
-            logger.info(f"[KEEPA-THROTTLE] tokensLeft={tokens_left}; pausing {wait_sec}s to let bucket refill...")
-            time.sleep(wait_sec)
+        if isinstance(tokens_left, (int, float)) and tokens_left <= 5:
+            logger.info(f"[KEEPA-PACE] tokensLeft={tokens_left}; sleeping 15s...")
+            time.sleep(15)
 
         return data
 
     raise RuntimeError("Keepa API rate limit (429) persisted after max retries.")
 
 
-def query_keepa_finder(brands: List[str], per_page: int = 500, page: int = 0) -> List[str]:
+def query_keepa_finder(brands: List[str], per_page: int = 100, page: int = 0) -> List[str]:
     if not KEEPA_API_KEY:
         logger.error("KEEPA_API_KEY is not set.")
         return []
@@ -584,7 +624,7 @@ def query_keepa_finder(brands: List[str], per_page: int = 500, page: int = 0) ->
         "buyBoxIsAmazon": False,
         "salesRankDrops30_gte": 12,
         "sort": [["salesRankDrops30", "desc"]],
-        "perPage": max(50, min(per_page, 500)),
+        "perPage": max(50, min(per_page, 100)),
         "page": page,
     }
 
@@ -911,10 +951,10 @@ def push_to_sheets(verified_leads: List[Dict[str, Any]]) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Zoro Full Storefront Scraper + Reverse-Sourcing Finder v3.2")
+    parser = argparse.ArgumentParser(description="Zoro Full Storefront Scraper + Reverse-Sourcing Finder v3.3")
     parser.add_argument("--brands", type=str, default=",".join(DEFAULT_ZORO_BRANDS))
     parser.add_argument("--max-pages", type=int, default=5)
-    parser.add_argument("--per-page", type=int, default=500)
+    parser.add_argument("--per-page", type=int, default=100)
     parser.add_argument("--pages", type=int, default=3)
     parser.add_argument("--target-roi", type=float, default=25.0)
     parser.add_argument("--inbound-per-unit", type=float, default=0.35)
