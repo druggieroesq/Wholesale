@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Master Orchestrator & Centralized Telegram Gateway (v7.9.14 Unblocked Scrapers + 30k Non-Contending Sheet Sync + AI Distributor Scout)
---------------------------------------------------------------------------------------------------------------------------------------
+Master Orchestrator & Centralized Telegram Gateway (v7.9.15 Unblocked Scrapers + Duplicate-Guard + 30k Non-Contending Sheet Sync + AI Distributor Scout)
+--------------------------------------------------------------------------------------------------------------------------------------------------------
 Supervises dedicated background workers, persistent volume state, and continuous sheet growth:
 1. ReverseAmazonHunter         (tools/reverse_amazon_finder.py — paused when Priority Gate or Scraper is active)
 2. CrossCatalogMatcher         (tools/auto_cross_catalog_matcher_daemon.py --interval 1800)
@@ -182,13 +182,15 @@ def is_keepa_priority_gate_active() -> tuple[bool, str]:
 
 
 def is_another_keepa_worker_running(exclude_script: str = "") -> tuple[bool, str]:
-    """Checks /proc for any active Keepa-consuming scraper or hydrator process."""
+    """Checks /proc for any active Keepa-consuming scraper, hydrator, or ReverseAmazonHunter process."""
     keepa_markers = (
         "scrape_",
         "zoro_target_scout.py",
         "ingest_eedistribution_catalog.py",
         "beauty_multipack_scout.py",
         "run_chained_distributors.sh",
+        "ReverseAmazonHunter",
+        "reverse_amazon_finder",
     )
     my_pid = str(os.getpid())
     for cmd_file in glob.glob("/proc/[0-9]*/cmdline"):
@@ -314,7 +316,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(b'{"status":"healthy","service":"wholesale_mro_engine","engine":"v7_9_14_unified"}')
+            self.wfile.write(b'{"status":"healthy","service":"wholesale_mro_engine","engine":"v7_9_15_unified"}')
         elif parsed.path == "/sheet-callback":
             qs = parse_qs(parsed.query)
             action = (qs.get("action") or [""])[0]
@@ -1001,14 +1003,22 @@ def trigger_candidate_rescore():
             logger.warning(f"Cross-catalog matcher trigger notice: {exc}")
 
     gate_active, _ = is_keepa_priority_gate_active()
-    if not gate_active and not is_script_running("reverse_amazon_finder.py"):
-        script = (
-            "import sys; sys.path.insert(0, '.'); "
-            "from tools.reverse_amazon_finder import ReverseAmazonHunter; "
-            "h = ReverseAmazonHunter(); h.run_sweep()"
-        )
+    other_keepa, _ = is_another_keepa_worker_running()
+    hunter_script = ROOT_DIR / "tools" / "reverse_amazon_finder.py"
+    if (
+        hunter_script.exists()
+        and not gate_active
+        and not other_keepa
+        and not is_script_running("reverse_amazon_finder.py")
+        and not is_script_running("ReverseAmazonHunter")
+    ):
         try:
-            subprocess.Popen([sys.executable, "-c", script])
+            log_fp = open(HUNTER_LOG_FILE, "a")
+            subprocess.Popen(
+                [sys.executable, "-u", str(hunter_script)],
+                stdout=log_fp,
+                stderr=log_fp,
+            )
         except Exception as e:
             logger.warning(f"Failed to trigger background re-score: {e}")
 
@@ -1454,7 +1464,7 @@ def spawn_worker(cmd_args: list, log_file: Path) -> subprocess.Popen:
 
 
 def main():
-    logger.info(f"Initializing Master Pipeline Orchestrator v7.9.14 (DATA_DIR={DATA_DIR} | Webhook={get_verified_webhook_url()})...")
+    logger.info(f"Initializing Master Pipeline Orchestrator v7.9.15 (DATA_DIR={DATA_DIR} | Webhook={get_verified_webhook_url()})...")
 
     load_ip_blocklist_cached()
 
