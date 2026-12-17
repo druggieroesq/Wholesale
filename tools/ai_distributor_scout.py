@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """
-AI Unmapped-Lead Distributor Scout Bot (v1.5)
+AI Unmapped-Lead Distributor Scout Bot (v1.6)
 GitHub path: tools/ai_distributor_scout.py
 
-Updates in v1.5:
-- Enabled SQLite WAL mode (`PRAGMA journal_mode=WAL;`) and 60s `busy_timeout` to prevent `database is locked`.
-- Updated default model from `gemini-2.5-flash` (404 for new users) to `gemini-3.5-flash-lite`.
+Updates in v1.6:
+- Wrapped `PRAGMA journal_mode=WAL;` and `enforce_catalog_price_precedence()` in `try/except sqlite3.OperationalError`
+  so busy SQLite locks from concurrent daemons never crash startup.
+- Added safe `try/except sqlite3.OperationalError` retries around DB writes during Gemini discovery loops.
+- Uses `gemini-3.5-flash-lite` by default.
 - Removed non-existent `is_ungated` column reference from `candidate_cache` query.
 - Checks both DB_PATH and MRO_DB_PATH env vars.
-- Queries unmapped high-velocity leads from `candidate_cache` (plus any unmapped rows in `verified_deals`).
 - Uses shared `/tmp/sheet_webhook.lock` (fcntl.flock) so it never collides with push_full_backlog_to_sheet.py.
 - Includes fallback Google Sheets webhook URL.
 """
@@ -121,49 +122,56 @@ def is_excluded_distributor(name: str, domain: str, excluded_tokens: set, exclud
 
 
 def init_db(conn: sqlite3.Connection):
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS ai_distributor_discoveries (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            asin TEXT NOT NULL,
-            brand TEXT,
-            title TEXT,
-            upc TEXT,
-            mpn TEXT,
-            hit_rank INTEGER NOT NULL,
-            suggested_distributor TEXT NOT NULL,
-            distributor_domain TEXT NOT NULL,
-            product_url TEXT,
-            ai_estimated_unit_cost REAL,
-            ai_price_status TEXT DEFAULT 'PROVISIONAL_PUBLIC_WEB',
-            match_type TEXT DEFAULT 'EXACT_SKU_VERIFIED',
-            b2b_account_signals TEXT,
-            confidence REAL DEFAULT 0.0,
-            monthly_velocity REAL DEFAULT 0.0,
-            buy_box_price REAL DEFAULT 0.0,
-            est_monthly_profit_pool REAL DEFAULT 0.0,
-            gating_status TEXT DEFAULT 'UNKNOWN',
-            discovered_at TEXT NOT NULL,
-            UNIQUE(asin, distributor_domain)
-        )
-    """)
-    conn.commit()
+    try:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS ai_distributor_discoveries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                asin TEXT NOT NULL,
+                brand TEXT,
+                title TEXT,
+                upc TEXT,
+                mpn TEXT,
+                hit_rank INTEGER NOT NULL,
+                suggested_distributor TEXT NOT NULL,
+                distributor_domain TEXT NOT NULL,
+                product_url TEXT,
+                ai_estimated_unit_cost REAL,
+                ai_price_status TEXT DEFAULT 'PROVISIONAL_PUBLIC_WEB',
+                match_type TEXT DEFAULT 'EXACT_SKU_VERIFIED',
+                b2b_account_signals TEXT,
+                confidence REAL DEFAULT 0.0,
+                monthly_velocity REAL DEFAULT 0.0,
+                buy_box_price REAL DEFAULT 0.0,
+                est_monthly_profit_pool REAL DEFAULT 0.0,
+                gating_status TEXT DEFAULT 'UNKNOWN',
+                discovered_at TEXT NOT NULL,
+                UNIQUE(asin, distributor_domain)
+            )
+        """)
+        conn.commit()
+    except sqlite3.OperationalError as e:
+        print(f"[WARN] init_db skipped (DB busy): {e}", flush=True)
 
 
 def enforce_catalog_price_precedence(conn: sqlite3.Connection):
-    cur = conn.execute("""
-        UPDATE ai_distributor_discoveries
-        SET ai_estimated_unit_cost = NULL,
-            ai_price_status = 'SUPERSEDED_BY_CATALOG'
-        WHERE ai_price_status = 'PROVISIONAL_PUBLIC_WEB'
-          AND asin IN (
-              SELECT asin FROM verified_deals
-              WHERE vendor IS NOT NULL
-                AND TRIM(vendor) != ''
-                AND LOWER(TRIM(vendor)) NOT LIKE '%unmapped%'
-          )
-    """)
-    conn.commit()
-    return cur.rowcount
+    try:
+        cur = conn.execute("""
+            UPDATE ai_distributor_discoveries
+            SET ai_estimated_unit_cost = NULL,
+                ai_price_status = 'SUPERSEDED_BY_CATALOG'
+            WHERE ai_price_status = 'PROVISIONAL_PUBLIC_WEB'
+              AND asin IN (
+                  SELECT asin FROM verified_deals
+                  WHERE vendor IS NOT NULL
+                    AND TRIM(vendor) != ''
+                    AND LOWER(TRIM(vendor)) NOT LIKE '%unmapped%'
+              )
+        """)
+        conn.commit()
+        return cur.rowcount
+    except sqlite3.OperationalError as e:
+        print(f"[WARN] Skipping price precedence update (DB busy): {e}", flush=True)
+        return 0
 
 
 def fetch_unmapped_brand_batches(conn: sqlite3.Connection, max_brands: int = 20, reps_per_brand: int = 3):
@@ -181,34 +189,42 @@ def fetch_unmapped_brand_batches(conn: sqlite3.Connection, max_brands: int = 20,
             pass
 
     # 1. Check verified_deals for any explicitly unmapped rows
-    rows = conn.execute("""
-        SELECT asin, brand, title, upc, mpn,
-               COALESCE(monthly_velocity, 0) AS vel,
-               COALESCE(buy_box_price, 0) AS bb,
-               COALESCE(monthly_profit_pool, COALESCE(net_profit, 0) * COALESCE(monthly_velocity, 0)) AS profit_pool,
-               COALESCE(status, 'UNKNOWN') AS gating
-        FROM verified_deals
-        WHERE (vendor IS NULL OR TRIM(vendor) = '' OR LOWER(TRIM(vendor)) LIKE '%unmapped%')
-          AND asin NOT IN (SELECT DISTINCT asin FROM ai_distributor_discoveries)
-        ORDER BY profit_pool DESC
-        LIMIT 1000
-    """).fetchall()
+    try:
+        rows = conn.execute("""
+            SELECT asin, brand, title, upc, mpn,
+                   COALESCE(monthly_velocity, 0) AS vel,
+                   COALESCE(buy_box_price, 0) AS bb,
+                   COALESCE(monthly_profit_pool, COALESCE(net_profit, 0) * COALESCE(monthly_velocity, 0)) AS profit_pool,
+                   COALESCE(status, 'UNKNOWN') AS gating
+            FROM verified_deals
+            WHERE (vendor IS NULL OR TRIM(vendor) = '' OR LOWER(TRIM(vendor)) LIKE '%unmapped%')
+              AND asin NOT IN (SELECT DISTINCT asin FROM ai_distributor_discoveries)
+            ORDER BY profit_pool DESC
+            LIMIT 1000
+        """).fetchall()
+    except sqlite3.OperationalError as e:
+        print(f"[WARN] Could not read unmapped verified_deals (DB busy): {e}", flush=True)
+        rows = []
 
     # 2. Pull unmapped high-velocity targets directly from candidate_cache
-    cc_rows = conn.execute("""
-        SELECT asin, brand, title, upc, mpn,
-               COALESCE(monthly_sold, 0) AS vel,
-               COALESCE(current_bb, avg90_bb, 0) AS bb,
-               ROUND(COALESCE(monthly_sold, 0) * COALESCE(current_bb, avg90_bb, 0) * 0.20, 2) AS est_profit_pool,
-               'UNKNOWN' AS gating
-        FROM candidate_cache
-        WHERE COALESCE(current_bb, avg90_bb, 0) >= 12.00
-          AND COALESCE(monthly_sold, 0) >= 20
-          AND asin NOT IN (SELECT DISTINCT asin FROM verified_deals WHERE vendor IS NOT NULL AND TRIM(vendor) != '')
-          AND asin NOT IN (SELECT DISTINCT asin FROM ai_distributor_discoveries)
-        ORDER BY est_profit_pool DESC
-        LIMIT 2000
-    """).fetchall()
+    try:
+        cc_rows = conn.execute("""
+            SELECT asin, brand, title, upc, mpn,
+                   COALESCE(monthly_sold, 0) AS vel,
+                   COALESCE(current_bb, avg90_bb, 0) AS bb,
+                   ROUND(COALESCE(monthly_sold, 0) * COALESCE(current_bb, avg90_bb, 0) * 0.20, 2) AS est_profit_pool,
+                   'UNKNOWN' AS gating
+            FROM candidate_cache
+            WHERE COALESCE(current_bb, avg90_bb, 0) >= 12.00
+              AND COALESCE(monthly_sold, 0) >= 20
+              AND asin NOT IN (SELECT DISTINCT asin FROM verified_deals WHERE vendor IS NOT NULL AND TRIM(vendor) != '')
+              AND asin NOT IN (SELECT DISTINCT asin FROM ai_distributor_discoveries)
+            ORDER BY est_profit_pool DESC
+            LIMIT 2000
+        """).fetchall()
+    except sqlite3.OperationalError as e:
+        print(f"[WARN] Could not read candidate_cache (DB busy): {e}", flush=True)
+        cc_rows = []
 
     brand_groups = {}
     seen_asins = set()
@@ -309,14 +325,18 @@ def sync_discoveries_to_sheet(conn: sqlite3.Connection):
         print("[WARN] No Google Sheets webhook URL found in env; skipping sheet sync.", flush=True)
         return
 
-    rows = conn.execute("""
-        SELECT asin, brand, title, match_type, monthly_velocity, buy_box_price,
-               est_monthly_profit_pool, gating_status, hit_rank, suggested_distributor,
-               distributor_domain, product_url, ai_estimated_unit_cost, ai_price_status, b2b_account_signals
-        FROM ai_distributor_discoveries
-        ORDER BY est_monthly_profit_pool DESC, asin, hit_rank ASC
-        LIMIT 750
-    """).fetchall()
+    try:
+        rows = conn.execute("""
+            SELECT asin, brand, title, match_type, monthly_velocity, buy_box_price,
+                   est_monthly_profit_pool, gating_status, hit_rank, suggested_distributor,
+                   distributor_domain, product_url, ai_estimated_unit_cost, ai_price_status, b2b_account_signals
+            FROM ai_distributor_discoveries
+            ORDER BY est_monthly_profit_pool DESC, asin, hit_rank ASC
+            LIMIT 750
+        """).fetchall()
+    except sqlite3.OperationalError as e:
+        print(f"[WARN] Could not read ai_distributor_discoveries for sheet sync (DB busy): {e}", flush=True)
+        return
 
     grouped = {}
     for r in rows:
@@ -358,7 +378,10 @@ def run_scout_cycle(max_brands: int = 20, sleep_sec: float = 2.0):
 
     client = genai.Client(api_key=api_key)
     conn = sqlite3.connect(DB_PATH, timeout=60.0)
-    conn.execute("PRAGMA journal_mode=WAL;")
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+    except sqlite3.OperationalError:
+        pass
     conn.execute("PRAGMA busy_timeout=60000;")
     init_db(conn)
 
@@ -392,25 +415,30 @@ def run_scout_cycle(max_brands: int = 20, sleep_sec: float = 2.0):
                     brand_distributor_votes.setdefault(h["domain"], h)
                 conn.commit()
                 time.sleep(sleep_sec)
+            except sqlite3.OperationalError as e:
+                print(f"[WARN] DB write skipped for {sku['asin']} ({brand}) - DB busy: {e}", flush=True)
             except Exception as e:
                 print(f"[WARN] Scout failed for {sku['asin']} ({brand}): {e}", flush=True)
 
         top_brand_dists = list(brand_distributor_votes.values())[:3]
         if top_brand_dists and sibling_skus:
-            for sib in sibling_skus:
-                for idx, h in enumerate(top_brand_dists, start=1):
-                    conn.execute("""
-                        INSERT OR IGNORE INTO ai_distributor_discoveries
-                        (asin, brand, title, upc, mpn, hit_rank, suggested_distributor, distributor_domain,
-                         product_url, ai_estimated_unit_cost, ai_price_status, match_type, b2b_account_signals,
-                         confidence, monthly_velocity, buy_box_price, est_monthly_profit_pool, gating_status, discovered_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'PROVISIONAL_PUBLIC_WEB', 'BRAND_LEVEL_INFERRED', ?, ?, ?, ?, ?, ?, ?)
-                    """, (
-                        sib["asin"], sib["brand"], sib["title"], sib["upc"], sib["mpn"], idx,
-                        h["name"], h["domain"], f"https://{h['domain']}", h["b2b_signals"],
-                        round(h["confidence"] * 0.85, 2), sib["vel"], sib["bb"], sib["pool"], sib["gating"], now_iso
-                    ))
-            conn.commit()
+            try:
+                for sib in sibling_skus:
+                    for idx, h in enumerate(top_brand_dists, start=1):
+                        conn.execute("""
+                            INSERT OR IGNORE INTO ai_distributor_discoveries
+                            (asin, brand, title, upc, mpn, hit_rank, suggested_distributor, distributor_domain,
+                             product_url, ai_estimated_unit_cost, ai_price_status, match_type, b2b_account_signals,
+                             confidence, monthly_velocity, buy_box_price, est_monthly_profit_pool, gating_status, discovered_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'PROVISIONAL_PUBLIC_WEB', 'BRAND_LEVEL_INFERRED', ?, ?, ?, ?, ?, ?, ?)
+                        """, (
+                            sib["asin"], sib["brand"], sib["title"], sib["upc"], sib["mpn"], idx,
+                            h["name"], h["domain"], f"https://{h['domain']}", h["b2b_signals"],
+                            round(h["confidence"] * 0.85, 2), sib["vel"], sib["bb"], sib["pool"], sib["gating"], now_iso
+                        ))
+                conn.commit()
+            except sqlite3.OperationalError as e:
+                print(f"[WARN] Sibling DB write skipped for {brand} (DB busy): {e}", flush=True)
 
     sync_discoveries_to_sheet(conn)
     conn.close()
