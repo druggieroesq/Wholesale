@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-AI Unmapped-Lead Distributor Scout Bot (v1.3)
+AI Unmapped-Lead Distributor Scout Bot (v1.4)
 GitHub path: tools/ai_distributor_scout.py
 
-Updates in v1.3:
+Updates in v1.4:
+- Updated default model from `gemini-2.5-flash` (404 for new users) to `gemini-3.5-flash-lite`.
 - Removed non-existent `is_ungated` column reference from `candidate_cache` query.
 - Checks both DB_PATH and MRO_DB_PATH env vars.
 - Queries unmapped high-velocity leads from `candidate_cache` (plus any unmapped rows in `verified_deals`).
@@ -35,7 +36,7 @@ SHEET_WEBHOOK_URL = (
     or "https://script.google.com/macros/s/AKfycbwwRsM3DWfYtE0D_Tr6cmayvo-twV8gXMLo0MzT8bvqbqsIRFbWIJpoQRW7TzDcxR9Y/exec"
 )
 WEBHOOK_LOCK = "/tmp/sheet_webhook.lock"
-GEMINI_MODEL = os.getenv("GEMINI_SCOUT_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = os.getenv("GEMINI_SCOUT_MODEL", "gemini-3.5-flash-lite")
 
 RETAIL_EXCLUDED_DOMAINS = {
     "amazon.com", "walmart.com", "ebay.com", "target.com", "homedepot.com",
