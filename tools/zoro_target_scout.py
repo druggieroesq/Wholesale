@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-tools/zoro_target_scout.py (v3.3 — SQLite Busy-Lock Retry + Immediate Commit + 13-Digit GTIN + Proxy)
------------------------------------------------------------------------------------------------------
+tools/zoro_target_scout.py (v3.4 — Status-Code & DataDome Logging + SQLite Busy-Lock Retry + GTIN-13 + Proxy)
+-------------------------------------------------------------------------------------------------------------
 Authenticated Zoro.com MRO Web Portal Scanner & Wholesale Matcher:
 1. Logs into Zoro.com using ZORO_USER / ZORO_PASS (or ZORO_EMAIL / ZORO_PASSWORD) with validated
    ZORO_PROXY support passed to both `requests.Session` and headless Playwright Chromium
@@ -10,12 +10,14 @@ Authenticated Zoro.com MRO Web Portal Scanner & Wholesale Matcher:
    weight/pack guards.
 3. Validates that the matched Zoro product's MPN/UPC/brand matches the queried candidate,
    normalizing 11-digit and leading-zero 13-digit GTINs to 12-digit UPCs.
-4. Enforces MIN_MONTHLY_VELOCITY (60 u/mo), MIN_UNIT_NET_PROFIT ($3.00/u), and
+4. Logs explicit HTTP status codes (`[ZORO-200]`, `[ZORO-429]`, `[ZORO-BLOCKED]` DataDome/CAPTCHA,
+   `[ZORO-HTTP-XXX]`) in `search_mro_item()` to immediately verify proxy health.
+5. Enforces MIN_MONTHLY_VELOCITY (60 u/mo), MIN_UNIT_NET_PROFIT ($3.00/u), and
    MIN_MONTHLY_PROFIT_POOL ($500.00/mo on our rotational share) before promoting deals to
    `verified_deals` or Google Sheets.
-5. Uses `safe_execute()` with SQLite busy-lock retries and immediate commits so it safely
+6. Uses `safe_execute()` with SQLite busy-lock retries and immediate commits so it safely
    coexists with `master_orchestrator.py` and its concurrent daemons.
-6. Exports verified Zoro hits to `incoming/Zoro_Catalog.csv`, `indexed/Zoro_Catalog.csv`, and
+7. Exports verified Zoro hits to `incoming/Zoro_Catalog.csv`, `indexed/Zoro_Catalog.csv`, and
    `indexed/zoro_normalized.csv/.parquet`, and registers them in `catalog_ingest_queue`.
 """
 
@@ -363,11 +365,27 @@ class ZoroWholesaleSession:
         try:
             resp = self.session.get(url, timeout=18)
             if resp.status_code == 429:
+                logger.warning(f"[ZORO-429] Rate limited on '{query}' — backing off 8s...")
                 time.sleep(8)
                 resp = self.session.get(url, timeout=18)
-            if resp.status_code != 200:
+
+            html_low = resp.text.lower()
+            is_blocked = any(
+                k in html_low
+                for k in ("datadome", "captcha", "access denied", "pardon our interruption")
+            )
+            if resp.status_code == 403 or is_blocked:
+                logger.warning(
+                    f"[ZORO-BLOCKED] HTTP {resp.status_code} | bytes={len(resp.text)} | "
+                    f"datadome={is_blocked} | query='{query}'"
+                )
                 return None
 
+            if resp.status_code != 200:
+                logger.warning(f"[ZORO-HTTP-{resp.status_code}] bytes={len(resp.text)} | query='{query}'")
+                return None
+
+            logger.info(f"[ZORO-200] bytes={len(resp.text)} | query='{query}'")
             html = resp.text
             upper_html = html.upper()
             if "OUT OF STOCK" in upper_html and "IN STOCK" not in upper_html:
@@ -475,8 +493,8 @@ class ZoroWholesaleSession:
                     "pack_qty": detect_pack_qty(title_val),
                     "url": item_url,
                 }
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(f"[ZORO-ERR] query='{query}' | {exc}")
         return None
 
 
@@ -860,7 +878,7 @@ def run_zoro_mro_scan(max_items: int = 0, min_roi_pct: float = 15.0, sync_sheet:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Authenticated Zoro.com MRO Web Portal Scanner v3.3")
+    parser = argparse.ArgumentParser(description="Authenticated Zoro.com MRO Web Portal Scanner v3.4")
     parser.add_argument("--max-items", type=int, default=0, help="Max candidate items to scan on Zoro.com")
     parser.add_argument("--min-roi", type=float, default=15.0, help="Minimum Net ROI % threshold")
     parser.add_argument("--sync-sheet", action="store_true", help="Push newly matched Zoro leads to Google Sheets in 40-row batches")
