@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-tools/scrape_clearbrand.py (v3.8 — Direct Authenticated /api/buyer-catalog JSON + Category Pagination)
+tools/scrape_clearbrand.py (v3.9 — Direct /api/buyer-catalog?asins=... + approved_wholesale_price)
 -------------------------------------------------------------------------------------------------------------
 - Authenticates at https://www.clearbranddistribution.com/account using DISTRIBUTOR_USER / DISTRIBUTOR_PASS.
-- Harvests exact ASINs from paginated /catalog?category=...&page=... pages and pulls clean wholesale
-  pricing directly from ClearBrand's authenticated JSON API:
+- Harvests exact ASINs from paginated /catalog?category=...&page=... pages.
+- Calls ClearBrand's authenticated JSON API directly in chunks of 48 ASINs:
     GET /api/buyer-catalog?asins=<comma-separated-ASINs>
-- Eliminates brittle DOM card scraping completely (zero "Wholesale" or "PRICE $18.80" garbage rows).
+- Maps exact API fields: approved_wholesale_price, case_pack, available_qty, product_status, upc, brand, title.
 - Enforces the 2026.12.17 dict schema of ip_blocklist.json and normalizes 0-prefixed 13-digit GTINs to UPC-12.
 """
 
@@ -16,19 +16,14 @@ import json
 import logging
 import os
 import re
-import sqlite3
 import subprocess
 import sys
 import time
-from collections import Counter
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 from urllib.parse import quote_plus, urlparse
 
 import pandas as pd
-import requests
-from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -47,7 +42,6 @@ DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data"))
 if not DATA_DIR.exists():
     DATA_DIR = ROOT_DIR / "data"
 
-DB_PATH = os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db"))
 INCOMING_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "incoming"
 INDEXED_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "indexed"
 INCOMING_DIR.mkdir(parents=True, exist_ok=True)
@@ -177,36 +171,32 @@ def extract_asins_from_html(html: str) -> List[str]:
     return list(dict.fromkeys(a.upper() for a in asins))
 
 
-def normalize_api_item(item: Dict[str, Any], asin_fallback: str, blocked: Set[str]) -> Optional[Dict[str, Any]]:
-    asin = str(item.get("asin") or asin_fallback or "").strip().upper()
+def normalize_api_item(item: Dict[str, Any], blocked: Set[str]) -> Optional[Dict[str, Any]]:
+    asin = str(item.get("asin") or "").strip().upper()
     if len(asin) != 10:
         return None
-    title = re.sub(r"\s+", " ", str(item.get("title") or item.get("name") or item.get("productTitle") or "")).strip()
-    brand = str(item.get("brand") or item.get("manufacturer") or (title.split()[0] if title else "")).strip()
+    title = re.sub(r"\s+", " ", str(item.get("title") or "")).strip()
+    brand = str(item.get("brand") or (title.split()[0] if title else "")).strip()
     if not title or is_blocked(brand, title, blocked):
         return None
 
-    raw_price = (
-        item.get("price")
-        or item.get("wholesalePrice")
-        or item.get("wholesale_price")
-        or item.get("unitPrice")
-        or item.get("unit_price")
-        or item.get("cost")
-        or 0
-    )
-    price = parse_price(raw_price)
+    status = str(item.get("product_status") or "active").strip().lower()
+    if status not in ("active", "available", "in_stock", ""):
+        return None
+
+    price = parse_price(item.get("approved_wholesale_price") or item.get("price") or 0)
     if not (0.25 <= price <= 1500.0):
         return None
 
-    avail = str(item.get("availability") or item.get("status") or item.get("inStock") or "Available").strip()
-    if avail.lower() in ("out of stock", "oos", "unavailable", "false", "0", "discontinued"):
-        return None
+    api_case_pack = item.get("case_pack")
+    try:
+        case_qty = int(api_case_pack) if api_case_pack and int(api_case_pack) >= 1 else parse_pack_qty(title)
+    except (ValueError, TypeError):
+        case_qty = parse_pack_qty(title)
 
-    sku = str(item.get("sku") or item.get("mpn") or asin).strip().upper()
-    upc_norm = normalize_upc(item.get("upc") or item.get("ean") or item.get("gtin") or item.get("barcode") or "")
-    case_qty = parse_pack_qty(title)
     unit_cost = round(price / case_qty, 4) if case_qty > 1 else round(price, 4)
+    upc_norm = normalize_upc(item.get("upc") or "")
+    sku = str(item.get("sku") or item.get("mpn") or asin).strip().upper()
     mpn_alnum = re.sub(r"[^A-Z0-9]", "", sku)
 
     return {
@@ -221,14 +211,16 @@ def normalize_api_item(item: Dict[str, Any], asin_fallback: str, blocked: Set[st
         "upc_gtin14": upc_norm.zfill(14) if upc_norm else "",
         "gtin14": upc_norm.zfill(14) if upc_norm else "",
         "title": title[:180],
+        "category": str(item.get("category") or "").strip(),
         "unit_cost": unit_cost,
         "wholesale_cost": unit_cost,
         "pack_price": round(price, 4),
         "pack_qty": case_qty,
         "case_qty": case_qty,
+        "available_qty": item.get("available_qty"),
         "in_stock": "YES",
-        "availability": avail,
-        "moq": item.get("moq") or item.get("minOrderQty") or 1,
+        "product_status": status,
+        "image_url": str(item.get("image") or "").strip(),
         "direct_url": f"{BASE_URL}/product?asin={asin}",
     }
 
@@ -260,38 +252,34 @@ def save_catalog(rows: List[Dict[str, Any]]) -> None:
         df.to_parquet(pq_path, index=False)
     except Exception:
         pass
-    logger.info("Saved %d clean Clearbrand SKUs (with ASIN & wholesale price) to incoming/ and indexed/.", len(df))
+    logger.info("Saved %d clean Clearbrand SKUs to incoming/ and indexed/.", len(df))
 
 
-def parse_buyer_catalog_payload(payload: Any, blocked: Set[str]) -> List[Dict[str, Any]]:
+def fetch_buyer_catalog_batch(page, asins: List[str], blocked: Set[str]) -> List[Dict[str, Any]]:
     records: List[Dict[str, Any]] = []
-    if isinstance(payload, dict):
-        # Handle {"items": [...]}, {"products": [...]}, {"data": [...]}, or {"B0...": {...}}
-        for key in ("items", "products", "data", "results", "catalog"):
-            if isinstance(payload.get(key), list):
-                for item in payload[key]:
-                    if isinstance(item, dict):
-                        rec = normalize_api_item(item, "", blocked)
-                        if rec:
-                            records.append(rec)
-                return records
-        # Check dict keyed by ASIN
-        for k, v in payload.items():
-            if isinstance(v, dict) and (len(k) == 10 or v.get("asin")):
-                rec = normalize_api_item(v, k, blocked)
-                if rec:
-                    records.append(rec)
-    elif isinstance(payload, list):
-        for item in payload:
-            if isinstance(item, dict):
-                rec = normalize_api_item(item, "", blocked)
-                if rec:
-                    records.append(rec)
+    for i in range(0, len(asins), 48):
+        chunk = asins[i : i + 48]
+        url = f"{BASE_URL}/api/buyer-catalog?asins={','.join(chunk)}"
+        try:
+            r = page.request.get(url, timeout=25000)
+            if r.status != 200:
+                logger.warning("API batch HTTP %d for %d ASINs", r.status, len(chunk))
+                continue
+            data = r.json()
+            products = data.get("products") or []
+            for item in products:
+                if isinstance(item, dict):
+                    rec = normalize_api_item(item, blocked)
+                    if rec:
+                        records.append(rec)
+        except Exception as exc:
+            logger.warning("API batch error: %s", exc)
+        time.sleep(0.25)
     return records
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Clearbrand Direct /api/buyer-catalog Scraper (v3.8)")
+    parser = argparse.ArgumentParser(description="Clearbrand Direct /api/buyer-catalog Scraper (v3.9)")
     parser.add_argument("--max-items", type=int, default=5000)
     parser.add_argument("--max-pages", type=int, default=5, help="Max pages per category")
     parser.add_argument("--skip-keepa", action="store_true", help="Kept for CLI compatibility")
@@ -309,7 +297,6 @@ def main() -> None:
         blocked = load_blocked_brands()
         records_by_asin: Dict[str, Dict[str, Any]] = {}
         seen_asins: Set[str] = set()
-        raw_api_logged = False
 
         from playwright.sync_api import sync_playwright
         with sync_playwright() as p:
@@ -321,29 +308,12 @@ def main() -> None:
             if proxy_cfg:
                 launch_kwargs["proxy"] = proxy_cfg
             browser = p.chromium.launch(**launch_kwargs)
-            ctx = browser.new_context(user_agent=USER_AGENT, viewport={"width": 1366, "height": 900}, ignore_https_errors=True)
+            ctx = browser.new_context(
+                user_agent=USER_AGENT,
+                viewport={"width": 1366, "height": 900},
+                ignore_https_errors=True,
+            )
             page = ctx.new_page()
-
-            def _on_response(resp) -> None:
-                nonlocal raw_api_logged
-                if "/api/buyer-catalog" in resp.url and resp.status == 200:
-                    try:
-                        payload = resp.json()
-                        if not raw_api_logged:
-                            raw_api_logged = True
-                            sample = json.dumps(payload)[:500]
-                            logger.info("Sample /api/buyer-catalog JSON: %s", sample)
-                        recs = parse_buyer_catalog_payload(payload, blocked)
-                        added = 0
-                        for r in recs:
-                            if r["asin"] not in records_by_asin and len(records_by_asin) < args.max_items:
-                                records_by_asin[r["asin"]] = r
-                                added += 1
-                        logger.info("API /api/buyer-catalog -> +%d clean SKUs (total=%d)", added, len(records_by_asin))
-                    except Exception as exc:
-                        logger.warning("API parse notice: %s", exc)
-
-            page.on("response", _on_response)
 
             # 1. Authenticate at /account -> /buyer-login
             logger.info("Authenticating at %s/account as %s...", BASE_URL, DISTRIBUTOR_USER)
@@ -360,7 +330,7 @@ def main() -> None:
             else:
                 logger.error("Login inputs not found on %s", page.url)
 
-            # 2. Crawl paginated categories on /catalog (intercepting /api/buyer-catalog automatically)
+            # 2. Crawl paginated categories, extract ASINs, and fetch wholesale prices via direct API call
             for cat in PRIORITY_CATEGORIES:
                 if len(records_by_asin) >= args.max_items:
                     break
@@ -370,21 +340,31 @@ def main() -> None:
                     url = f"{BASE_URL}/catalog?category={quote_plus(cat)}&page={pg}"
                     try:
                         resp = page.goto(url, timeout=30000, wait_until="domcontentloaded")
-                        page.wait_for_timeout(2000)
+                        page.wait_for_timeout(800)
                         asins = extract_asins_from_html(page.content())
                         new_asins = [a for a in asins if a not in seen_asins]
                         seen_asins.update(new_asins)
+                        if not new_asins:
+                            logger.info("Category '%s' p%d: 0 new ASINs -> moving to next category", cat, pg)
+                            break
+
+                        batch_recs = fetch_buyer_catalog_batch(page, new_asins, blocked)
+                        added = 0
+                        for rec in batch_recs:
+                            if rec["asin"] not in records_by_asin and len(records_by_asin) < args.max_items:
+                                records_by_asin[rec["asin"]] = rec
+                                added += 1
+
                         logger.info(
-                            "Category '%s' p%d: HTTP %s | page_asins=%d | new_asins=%d | total_clean_skus=%d",
+                            "Category '%s' p%d: HTTP %s | page_asins=%d | new=%d | api_clean=+%d | total=%d",
                             cat,
                             pg,
                             resp.status if resp else "None",
                             len(asins),
                             len(new_asins),
+                            added,
                             len(records_by_asin),
                         )
-                        if not new_asins:
-                            break
                     except Exception as exc:
                         logger.warning("Category '%s' p%d error: %s", cat, pg, exc)
                         break
@@ -393,7 +373,7 @@ def main() -> None:
 
         rows = list(records_by_asin.values())[: args.max_items]
         save_catalog(rows)
-        logger.info("Clearbrand v3.8 complete: clean_portal_skus=%d", len(rows))
+        logger.info("Clearbrand v3.9 complete: clean_portal_skus=%d", len(rows))
 
         if rows:
             for cmd in (
