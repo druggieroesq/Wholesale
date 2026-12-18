@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
 """
-tools/scrape_imperial_dade.py (v3.4 — Optional RESIDENTIAL_PROXY + Keepa 20/min Pacing)
---------------------------------------------------------------------------------------------------------------------
-- Authenticates to Imperial Dade (`imperialdade.com`) using universal `DISTRIBUTOR_USER` and
-  `DISTRIBUTOR_PASS` environment variables (with optional `IMPERIAL_USER` / `IMPERIAL_PASS` fallback).
-- Routes Playwright through `RESIDENTIAL_PROXY` if set (runs directly from Railway when unset).
-- Crawls 8 core janitorial/foodservice categories + 22 high-ROI search terms across `page=1..max_pages`
-  in HTTP/1.1 Chromium, intercepting live XHR JSON payloads, SSR script objects, JSON-LD, and DOM cards.
-- Saves canonical `IMPERIAL DADE` catalog files (`Imperial_Dade_Catalog.csv`,
-  `imperial_dade_normalized.csv/.parquet`, and `imperial_normalized.csv/.parquet`) to `incoming/` and `indexed/`.
-- Runs Keepa Reverse-MRO discovery tuned for a 20 tokens/min bucket (`perPage=100`, `tokensLeft <= 5`,
-  `time.sleep(15)`) using inclusive distributor-tab thresholds (`>= 30 u/mo`, `>= $2.50/u` net, `>= $100/mo` pool)
-  and triggers `auto_cross_catalog_matcher_daemon.py` + `push_full_backlog_to_sheet.py`.
+tools/scrape_imperial_dade.py (v3.5 — Imperial Brady Modal-Auth + Direct API Harvester)
+----------------------------------------------------------------------------------------
+Direct JSON API scraper for Imperial Brady (https://www.imperialbrady.com, formerly
+imperialdade.com).
+
+Key Features:
+  - Uses the live L1/L2 navigation API (api.imperialbrady.com/product/api/v1/navigation)
+    to discover real category IDs and URLs dynamically.
+  - Authenticates through the homepage "Sign in" modal -> POST /authentication using
+    IMPERIAL_USER / IMPERIAL_PASS (with DISTRIBUTOR_USER / DISTRIBUTOR_PASS fallback).
+  - Fails safely on HTTP 401 (e.g., pending account approval) without overwriting any
+    existing catalog files.
+  - Enforces the PERMANENT_BLOCK brand blocklist (list and dict schemas) and normalizes
+    UPCs to 12-digit UPC-A / 14-digit GTIN-14.
+  - Optionally routes Playwright through RESIDENTIAL_PROXY / PLAYWRIGHT_PROXY when set.
+  - Triggers auto_cross_catalog_matcher_daemon.py and push_full_backlog_to_sheet.py
+    when new SKUs are saved.
 """
 
 import argparse
@@ -20,18 +25,14 @@ import json
 import logging
 import os
 import re
-import sqlite3
 import subprocess
 import sys
-import time
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
-from urllib.parse import quote_plus, urljoin, urlparse
+from urllib.parse import urljoin, urlparse
 
 import pandas as pd
 import requests
-from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -40,102 +41,31 @@ if str(ROOT_DIR) not in sys.path:
 
 load_dotenv(ROOT_DIR / ".env", override=True)
 
-MIN_VERIFIED_VELOCITY = 30
-MIN_VERIFIED_NET_PROFIT = 2.50
-MIN_VERIFIED_PROFIT_POOL = 100.00
-
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] ImperialDadeScraper: %(message)s",
+    format="%(asctime)s [%(levelname)s] ImperialBradyScraper: %(message)s",
 )
-logger = logging.getLogger("ImperialDadeScraper")
+logger = logging.getLogger("ImperialBradyScraper")
 
 DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data"))
 if not DATA_DIR.exists():
     DATA_DIR = ROOT_DIR / "data"
 
-DB_PATH = os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db"))
 INCOMING_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "incoming"
 INDEXED_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "indexed"
 INCOMING_DIR.mkdir(parents=True, exist_ok=True)
 INDEXED_DIR.mkdir(parents=True, exist_ok=True)
 
-BASE_URL = "https://www.imperialdade.com"
-DISTRIBUTOR_USER = (os.getenv("DISTRIBUTOR_USER") or os.getenv("IMPERIAL_USER") or "").strip()
-DISTRIBUTOR_PASS = (os.getenv("DISTRIBUTOR_PASS") or os.getenv("IMPERIAL_PASS") or "").strip()
-KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "").strip()
-SEEN_ASINS_FILE = DATA_DIR / "imperial_dade_keepa_seen_asins.json"
-WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
+BASE_URL = "https://www.imperialbrady.com"
+API_BASE = "https://api.imperialbrady.com"
+NAV_API_URL = (
+    f"{API_BASE}/product/api/v1/navigation"
+    "?action=L1L2CatNav&catalogIds=&accountId=__UNAUTH__&categoryId=&loggedIn=false"
+)
+SCRAPER_LOCK = Path("/tmp/scrape_imperial_dade.lock")
 
-WEBHOOK_URL = os.getenv(
-    "SHEET_WEBHOOK_URL",
-    os.getenv(
-        "BUY_LIST_WEBHOOK_URL",
-        os.getenv(
-            "WEBHOOK_URL",
-            "https://script.google.com/macros/s/AKfycbwwRsM3DWfYtE0D_Tr6cmayvo-twV8gXMLo0MzT8bvqbqsIRFbWIJpoQRW7TzDcxR9Y/exec",
-        ),
-    ),
-).strip()
-
-CATEGORY_URLS = [
-    f"{BASE_URL}/catalog/cleaning-chemicals",
-    f"{BASE_URL}/catalog/paper-dispensers",
-    f"{BASE_URL}/catalog/can-liners-trash-bags",
-    f"{BASE_URL}/catalog/skin-care-hand-hygiene",
-    f"{BASE_URL}/catalog/foodservice-disposables",
-    f"{BASE_URL}/catalog/janitorial-equipment",
-    f"{BASE_URL}/catalog/gloves-safety",
-    f"{BASE_URL}/catalog/floor-care",
-]
-
-SEARCH_TERMS = [
-    "trash bags",
-    "can liners",
-    "paper towels",
-    "bathroom tissue",
-    "disinfectant cleaner",
-    "nitrile gloves",
-    "vinyl gloves",
-    "hand soap",
-    "hand sanitizer",
-    "food containers",
-    "foam cups",
-    "paper plates",
-    "mop heads",
-    "floor cleaner",
-    "degreaser",
-    "glass cleaner",
-    "tork dispenser",
-    "gojo refill",
-    "purell",
-    "rubbermaid mop",
-    "clorox wipes",
-    "simple green",
-]
-
-IMPERIAL_MRO_BRANDS = [
-    "Rubbermaid Commercial",
-    "Kimberly-Clark",
-    "Georgia-Pacific",
-    "Tork",
-    "GOJO",
-    "PURELL",
-    "Diversey",
-    "Ecolab",
-    "Clorox Commercial",
-    "Lysol",
-    "3M",
-    "Dart",
-    "Solo",
-    "Winco",
-    "Cambro",
-    "Carlisle",
-    "Berry Global",
-    "Unger",
-    "O-Cedar",
-    "Simple Green",
-]
+IMPERIAL_USER = (os.getenv("IMPERIAL_USER") or os.getenv("DISTRIBUTOR_USER") or "").strip()
+IMPERIAL_PASS = (os.getenv("IMPERIAL_PASS") or os.getenv("DISTRIBUTOR_PASS") or "").strip()
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -144,32 +74,25 @@ USER_AGENT = (
 
 
 def get_playwright_proxy() -> Optional[Dict[str, str]]:
-    """Parses RESIDENTIAL_PROXY (or PLAYWRIGHT_PROXY) into Playwright's dict format."""
-    raw = (
-        os.getenv("RESIDENTIAL_PROXY")
-        or os.getenv("PLAYWRIGHT_PROXY")
-        or ""
-    ).strip()
+    """Parse RESIDENTIAL_PROXY or PLAYWRIGHT_PROXY into Playwright's proxy dict."""
+    raw = (os.getenv("RESIDENTIAL_PROXY") or os.getenv("PLAYWRIGHT_PROXY") or "").strip()
     if not raw:
         return None
     if "://" not in raw:
         raw = f"http://{raw}"
-
     parsed = urlparse(raw)
     if not parsed.hostname or not parsed.port:
-        logger.warning("Invalid RESIDENTIAL_PROXY format (expected http://[user:pass@]host:port): %s", raw)
+        logger.warning("Invalid proxy format (expected http://[user:pass@]host:port): %s", raw)
         return None
-
-    proxy_cfg: Dict[str, str] = {
-        "server": f"{parsed.scheme or 'http'}://{parsed.hostname}:{parsed.port}",
-    }
+    cfg: Dict[str, str] = {"server": f"{parsed.scheme or 'http'}://{parsed.hostname}:{parsed.port}"}
     if parsed.username and parsed.password:
-        proxy_cfg["username"] = parsed.username
-        proxy_cfg["password"] = parsed.password
-    return proxy_cfg
+        cfg["username"] = parsed.username
+        cfg["password"] = parsed.password
+    return cfg
 
 
 def load_blocked_brands() -> Set[str]:
+    """Load PERMANENT_BLOCK brands supporting both list and dict JSON schemas."""
     blocked: Set[str] = set()
     for base in (DATA_DIR, ROOT_DIR / "data"):
         for fname in ("ip_blocklist.json", "ip_blacklist.json"):
@@ -179,44 +102,65 @@ def load_blocked_brands() -> Set[str]:
             try:
                 raw = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
                 if isinstance(raw, list):
-                    blocked.update(str(b).strip().upper() for b in raw if isinstance(b, str) and b.strip())
+                    for item in raw:
+                        if isinstance(item, str) and item.strip():
+                            blocked.add(item.strip().upper())
+                        elif isinstance(item, dict) and item.get("brand"):
+                            if str(item.get("status", "PERMANENT_BLOCK")).upper() == "PERMANENT_BLOCK":
+                                blocked.add(str(item["brand"]).strip().upper())
                 elif isinstance(raw, dict):
-                    for k in ("permanent_blocks", "brands"):
-                        blocked.update(
-                            str(b).strip().upper()
-                            for b in raw.get(k, [])
-                            if isinstance(b, str) and b.strip()
-                        )
-            except Exception:
-                continue
+                    for b in raw.get("permanent_blocks", []):
+                        if isinstance(b, str) and b.strip():
+                            blocked.add(b.strip().upper())
+                    for entry in raw.get("brands", []):
+                        if isinstance(entry, str) and entry.strip():
+                            blocked.add(entry.strip().upper())
+                        elif isinstance(entry, dict) and entry.get("brand"):
+                            if str(entry.get("status", "PERMANENT_BLOCK")).upper() == "PERMANENT_BLOCK":
+                                blocked.add(str(entry["brand"]).strip().upper())
+            except Exception as exc:
+                logger.warning("Blocklist load error (%s): %s", p, exc)
+    logger.info("Loaded %d PERMANENT_BLOCK brands.", len(blocked))
     return blocked
 
 
 def is_blocked(brand: str, title: str, blocked: Set[str]) -> bool:
     b_up = (brand or "").strip().upper()
     t_up = (title or "").strip().upper()
-    if not b_up or b_up in ("IMPERIAL DADE", "UNKNOWN", "GENERIC") or b_up in blocked:
+    if not b_up or b_up in ("IMPERIAL DADE", "IMPERIAL BRADY", "UNKNOWN", "GENERIC") or b_up in blocked:
         return True
     return any(b and len(b) >= 4 and (b == b_up or b in t_up) for b in blocked)
 
 
 def normalize_upc(val: Any) -> str:
+    """Normalize barcode digits to 12-digit UPC-A (stripping leading 0 on 13-digit GTIN)."""
     d = re.sub(r"\D", "", str(val or ""))
     if len(d) == 11:
         d = "0" + d
+    elif len(d) == 13 and d.startswith("0"):
+        d = d[1:]
     return d if len(d) in (12, 13, 14) and len(set(d)) > 1 else ""
 
 
-def parse_price(text: Any) -> float:
-    if isinstance(text, (int, float)):
-        return float(text) if float(text) > 0 else 0.0
-    if isinstance(text, dict):
-        for k in ("customerPrice", "contractPrice", "yourPrice", "unitPrice", "listPrice", "price", "value", "amount"):
-            if text.get(k) is not None:
-                v = parse_price(text[k])
-                if v > 0:
-                    return v
-    m = re.search(r"\$?\s*([\d,]+(?:\.\d{1,2})?)", str(text or ""))
+def parse_price(val: Any) -> float:
+    if isinstance(val, (int, float)):
+        return float(val) if float(val) > 0 else 0.0
+    if isinstance(val, dict):
+        for k in (
+            "customerPrice",
+            "contractPrice",
+            "yourPrice",
+            "unitPrice",
+            "listPrice",
+            "price",
+            "value",
+            "amount",
+        ):
+            if val.get(k) is not None:
+                parsed = parse_price(val[k])
+                if parsed > 0:
+                    return parsed
+    m = re.search(r"\$?\s*([\d,]+(?:\.\d{1,2})?)", str(val or ""))
     try:
         return float(m.group(1).replace(",", "")) if m else 0.0
     except ValueError:
@@ -225,7 +169,8 @@ def parse_price(text: Any) -> float:
 
 def parse_pack_qty(text: str) -> int:
     m = re.search(
-        r"(?:case\s*of|pack\s*of|pk\s*of|box\s*of|cs\s*of|qty)\s*:?\s*(\d+)|\b(\d+)[-\s]?(?:cs|case|pk|pack|bx|ct)\b",
+        r"(?:case\s*of|pack\s*of|pk\s*of|box\s*of|cs\s*of|qty)\s*:?\s*(\d+)"
+        r"|\b(\d+)[-\s]?(?:cs|case|pk|pack|bx|ct)\b",
         str(text or ""),
         re.I,
     )
@@ -236,48 +181,32 @@ def parse_pack_qty(text: str) -> int:
     return 1
 
 
-def build_sku_record(
-    brand: str,
-    sku: str,
-    mpn: str,
-    title: str,
-    price: float,
-    upc: str = "",
-    case_qty: int = 0,
-    direct_url: str = "",
-) -> Optional[Dict[str, Any]]:
-    sku_clean = str(sku or "").strip().upper()
-    mpn_clean_raw = str(mpn or sku_clean).strip().upper()
-    title_clean = re.sub(r"\s+", " ", str(title or "")).strip()
-    brand_clean = str(brand or (title_clean.split()[0] if title_clean else "")).strip()
-    if len(sku_clean) < 3 or len(title_clean) < 4 or not (0.50 <= price <= 1500.0):
-        return None
-    qty = case_qty if case_qty >= 1 else parse_pack_qty(title_clean)
-    unit_cost = round(price / qty, 4) if qty > 1 else round(price, 4)
-    mpn_alnum = re.sub(r"[^A-Z0-9]", "", mpn_clean_raw)
-    upc_norm = normalize_upc(upc)
-    return {
-        "vendor": "IMPERIAL DADE",
-        "brand": brand_clean,
-        "sku": sku_clean,
-        "mpn": mpn_clean_raw,
-        "mpn_clean": mpn_alnum,
-        "clean_mpn": mpn_alnum,
-        "upc": upc_norm,
-        "upc_gtin14": upc_norm.zfill(14) if upc_norm else "",
-        "gtin14": upc_norm.zfill(14) if upc_norm else "",
-        "title": title_clean[:180],
-        "unit_cost": unit_cost,
-        "wholesale_cost": unit_cost,
-        "pack_price": round(price, 4),
-        "pack_qty": qty,
-        "case_qty": qty,
-        "in_stock": "YES",
-        "direct_url": direct_url or f"{BASE_URL}/product/{sku_clean}",
-    }
+def fetch_categories() -> List[Dict[str, str]]:
+    """Fetch live L1 categories from api.imperialbrady.com with static fallback."""
+    try:
+        r = requests.get(NAV_API_URL, headers={"User-Agent": USER_AGENT}, timeout=15)
+        r.raise_for_status()
+        cats = [
+            {"id": str(item["id"]), "name": str(item.get("name") or ""), "path": str(item["path"])}
+            for item in r.json()
+            if isinstance(item, dict) and item.get("id") and item.get("path")
+        ]
+        if cats:
+            logger.info("Loaded %d live L1 categories from api.imperialbrady.com.", len(cats))
+            return cats
+    except Exception as exc:
+        logger.warning("Category API fallback (%s)", exc)
+
+    return [
+        {"id": "WCL1001", "name": "Foodservice", "path": "/catalog/foodservice?cid=WCL1001"},
+        {"id": "WCL1002", "name": "Janitorial & Sanitation", "path": "/catalog/janitorial-sanitation?cid=WCL1002"},
+        {"id": "WCL1005", "name": "Personal Protection & Safety", "path": "/catalog/personal-protection-safety?cid=WCL1005"},
+        {"id": "WCL1008", "name": "Packaging", "path": "/catalog/packaging?cid=WCL1008"},
+    ]
 
 
-def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[Dict[str, Any]]:
+def extract_records_from_json(payload: Any, blocked: Set[str]) -> List[Dict[str, Any]]:
+    """Recursively extract priced product records from Imperial Brady JSON responses."""
     found: List[Dict[str, Any]] = []
 
     def _walk(node: Any, depth: int = 0) -> None:
@@ -290,25 +219,13 @@ def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[D
         if not isinstance(node, dict):
             return
 
-        sku_raw = (
-            node.get("itemNumber")
-            or node.get("sku")
-            or node.get("productCode")
-            or node.get("productId")
-        )
-        mpn_raw = (
-            node.get("manufacturerPartNumber")
-            or node.get("mfrPartNumber")
-            or node.get("mpn")
-            or node.get("vendorPartNumber")
-            or sku_raw
-        )
+        sku_raw = node.get("sku") or node.get("itemNumber") or node.get("productCode") or node.get("id")
+        mpn_raw = node.get("mfr") or node.get("manufacturerPartNumber") or node.get("mpn") or sku_raw
         title_raw = (
-            node.get("description")
+            node.get("name")
+            or node.get("description")
             or node.get("shortDescription")
-            or node.get("productDescription")
             or node.get("title")
-            or node.get("name")
         )
         price_raw = (
             node.get("customerPrice")
@@ -321,41 +238,42 @@ def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[D
         )
 
         if sku_raw and title_raw and price_raw is not None:
-            sku = str(sku_raw).strip().upper()
-            mpn = str(mpn_raw or sku).strip().upper()
-            title = re.sub(r"\s+", " ", str(title_raw)).strip()
-            brand = str(
-                node.get("manufacturer")
-                or node.get("manufacturerName")
-                or node.get("brand")
-                or node.get("brandName")
-                or (title.split()[0] if title else "")
-            ).strip()
             price = parse_price(price_raw)
-
-            if not is_blocked(brand, title, blocked):
-                upc = normalize_upc(node.get("upc") or node.get("gtin") or "")
+            title = re.sub(r"\s+", " ", str(title_raw)).strip()
+            brand = str(node.get("brand") or node.get("brandName") or node.get("manufacturer") or "").strip()
+            if 0.25 <= price <= 1500.0 and not is_blocked(brand, title, blocked):
+                sku = str(sku_raw).strip().upper()
+                mpn = str(mpn_raw or sku).strip().upper()
+                mpn_alnum = re.sub(r"[^A-Z0-9]", "", mpn)
+                upc_norm = normalize_upc(node.get("upc") or node.get("gtin") or node.get("gtin14") or "")
                 try:
                     case_qty = max(
                         1,
                         int(float(node.get("packageQuantity") or node.get("caseQty") or node.get("packQty") or 0)),
                     )
                 except Exception:
-                    case_qty = 0
-                pdp_slug = str(node.get("url") or node.get("pdpUrl") or f"/product/{sku}").strip()
-                direct_url = pdp_slug if pdp_slug.startswith("http") else urljoin(BASE_URL, pdp_slug)
-                rec = build_sku_record(
-                    brand=brand,
-                    sku=sku,
-                    mpn=mpn,
-                    title=title,
-                    price=price,
-                    upc=upc,
-                    case_qty=case_qty,
-                    direct_url=direct_url,
-                )
-                if rec:
-                    found.append(rec)
+                    case_qty = parse_pack_qty(title)
+                unit_cost = round(price / case_qty, 4) if case_qty > 1 else round(price, 4)
+                pdp = str(node.get("url") or f"/catalog/product-detail/{sku}").strip()
+                found.append({
+                    "vendor": "IMPERIAL DADE",
+                    "brand": brand,
+                    "sku": sku,
+                    "mpn": mpn,
+                    "mpn_clean": mpn_alnum,
+                    "clean_mpn": mpn_alnum,
+                    "upc": upc_norm,
+                    "upc_gtin14": upc_norm.zfill(14) if upc_norm else "",
+                    "gtin14": upc_norm.zfill(14) if upc_norm else "",
+                    "title": title[:180],
+                    "unit_cost": unit_cost,
+                    "wholesale_cost": unit_cost,
+                    "pack_price": round(price, 4),
+                    "pack_qty": case_qty,
+                    "case_qty": case_qty,
+                    "in_stock": "YES",
+                    "direct_url": pdp if pdp.startswith("http") else urljoin(BASE_URL, pdp),
+                })
 
         for v in node.values():
             if isinstance(v, (dict, list)):
@@ -365,109 +283,20 @@ def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[D
     return found
 
 
-def harvest_rendered_cards(html: str, blocked: Set[str]) -> tuple[List[Dict[str, Any]], List[str]]:
-    soup = BeautifulSoup(html, "html.parser")
-    cards_found: List[Dict[str, Any]] = []
-    pdp_urls: List[str] = []
-
-    for sc in soup.find_all("script"):
-        stxt = sc.string or ""
-        if "itemNumber" in stxt or "manufacturerPartNumber" in stxt:
-            for m_obj in re.finditer(r"\{[^{}]{40,1400}\}", stxt):
-                try:
-                    cards_found.extend(extract_records_from_json_payload(json.loads(m_obj.group(0)), blocked))
-                except Exception:
-                    pass
-
-    for script in soup.find_all("script", type="application/ld+json"):
-        try:
-            ld = json.loads(script.string or "")
-            nodes = ld if isinstance(ld, list) else ld.get("@graph", [ld])
-            for n in nodes:
-                if isinstance(n, dict) and "product" in str(n.get("@type", "")).lower():
-                    offers = n.get("offers") or {}
-                    if isinstance(offers, list) and offers:
-                        offers = offers[0]
-                    price = parse_price(offers.get("price") if isinstance(offers, dict) else 0)
-                    title = str(n.get("name") or "").strip()
-                    b_obj = n.get("brand")
-                    brand = b_obj.get("name", "") if isinstance(b_obj, dict) else str(b_obj or (title.split()[0] if title else ""))
-                    sku = str(n.get("sku") or n.get("mpn") or "").strip().upper()
-                    mpn = str(n.get("mpn") or sku).strip().upper()
-                    if title and sku and price > 0 and not is_blocked(brand, title, blocked):
-                        upc = normalize_upc(n.get("gtin14") or n.get("gtin13") or n.get("gtin12") or n.get("gtin") or "")
-                        rec = build_sku_record(
-                            brand=brand,
-                            sku=sku,
-                            mpn=mpn,
-                            title=title,
-                            price=price,
-                            upc=upc,
-                            direct_url=urljoin(BASE_URL, str(n.get("url") or f"/product/{sku}")),
-                        )
-                        if rec:
-                            cards_found.append(rec)
-        except Exception:
-            continue
-
-    for a in soup.find_all("a", href=True):
-        href = urljoin(BASE_URL, a["href"].split("?")[0].split("#")[0])
-        if BASE_URL in href and any(seg in href.lower() for seg in ("/product/", "/p/", "/item/")) and href not in pdp_urls:
-            pdp_urls.append(href)
-
-    for card in soup.select("[class*='product'], [class*='search'], [data-testid*='product'], article, li"):
-        link = card.find("a", href=True)
-        if not link:
-            continue
-        href = urljoin(BASE_URL, link["href"].split("?")[0].split("#")[0])
-        if not any(seg in href.lower() for seg in ("/product/", "/p/", "/item/")):
-            continue
-        card_text = re.sub(r"\s+", " ", card.get_text(" ", strip=True))
-        price = parse_price(card_text)
-        if price <= 0 or len(card_text) < 12 or len(card_text) > 700:
-            continue
-
-        title_el = card.find(["h2", "h3", "h4"]) or link
-        title = re.sub(r"\s+", " ", title_el.get_text(" ", strip=True))
-        if len(title) < 5:
-            continue
-
-        brand_m = re.search(r"(?:Brand|Manufacturer)\s*:?\s*([A-Za-z0-9&\-\s]{2,30})", card_text, re.I)
-        brand = brand_m.group(1).strip() if brand_m else title.split()[0]
-        if is_blocked(brand, title, blocked):
-            continue
-
-        item_code = href.rstrip("/").split("/")[-1].upper()
-        mpn_m = re.search(r"(?:Mfr\s*#|Part\s*#|SKU|MPN)\s*:?\s*([A-Z0-9\-]{3,28})", card_text, re.I)
-        mpn = (mpn_m.group(1) if mpn_m else item_code).strip().upper()
-        rec = build_sku_record(
-            brand=brand,
-            sku=item_code,
-            mpn=mpn,
-            title=title,
-            price=price,
-            direct_url=href,
-        )
-        if rec:
-            cards_found.append(rec)
-
-    return cards_found, pdp_urls
-
-
 def save_catalog(rows: List[Dict[str, Any]]) -> None:
+    """Merge and save normalized Imperial Brady SKUs to incoming/ and indexed/."""
     if not rows:
-        logger.warning("No Imperial Dade portal rows scraped; skipping file overwrite.")
+        logger.warning("No Imperial Brady rows extracted; keeping existing catalog files intact.")
         return
 
     df_new = pd.DataFrame(rows)
     dfs = [df_new]
-    for pq_name in ("imperial_dade_normalized.parquet", "imperial_normalized.parquet"):
-        pq_path = INDEXED_DIR / pq_name
-        if pq_path.exists():
-            try:
-                dfs.append(pd.read_parquet(pq_path))
-            except Exception:
-                pass
+    pq_path = INDEXED_DIR / "imperial_dade_normalized.parquet"
+    if pq_path.exists():
+        try:
+            dfs.append(pd.read_parquet(pq_path))
+        except Exception:
+            pass
 
     df = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["sku", "title"], keep="first")
     for p in (
@@ -477,436 +306,181 @@ def save_catalog(rows: List[Dict[str, Any]]) -> None:
         INDEXED_DIR / "imperial_normalized.csv",
     ):
         df.to_csv(p, index=False)
-    for pq in (
-        INDEXED_DIR / "imperial_dade_normalized.parquet",
-        INDEXED_DIR / "imperial_normalized.parquet",
-    ):
+    for pq in (pq_path, INDEXED_DIR / "imperial_normalized.parquet"):
         try:
             df.to_parquet(pq, index=False)
         except Exception:
             pass
-    logger.info("Saved %d normalized Imperial Dade SKUs to incoming/ and indexed/.", len(df))
+    logger.info("Saved %d clean Imperial Brady SKUs to incoming/ and indexed/.", len(df))
 
 
-def keepa_request_with_retry(
-    method: str, url: str, params: Dict[str, Any], json_body: Optional[Dict[str, Any]] = None
-) -> Dict[str, Any]:
-    for attempt in range(1, 16):
-        try:
-            if method == "POST":
-                resp = requests.post(url, params=params, json=json_body, headers={"Content-Type": "application/json"}, timeout=45)
-            else:
-                resp = requests.get(url, params=params, timeout=35)
-        except Exception:
-            time.sleep(6)
-            continue
+def authenticate_modal(page) -> bool:
+    """Open the homepage Sign in modal and submit credentials to POST /authentication."""
+    if not IMPERIAL_USER or not IMPERIAL_PASS:
+        logger.error("IMPERIAL_USER / IMPERIAL_PASS not set in .env.")
+        return False
 
-        if resp.status_code == 429:
-            wait_sec = 65
-            try:
-                rm = int(resp.json().get("refillIn") or 0)
-                if rm > 0:
-                    wait_sec = max(20, int(rm / 1000) + 6)
-            except Exception:
-                pass
-            logger.info("[KEEPA-429] Token bucket empty (%d/15). Waiting %ds...", attempt, wait_sec)
-            time.sleep(wait_sec)
-            continue
+    auth_status: List[int] = []
 
-        resp.raise_for_status()
-        data = resp.json()
-        if isinstance(data.get("tokensLeft"), (int, float)) and data["tokensLeft"] <= 5:
-            logger.info("[KEEPA-PACE] tokensLeft=%s; sleeping 15s...", data["tokensLeft"])
-            time.sleep(15)
-        return data
-    raise RuntimeError("Keepa rate limit persisted.")
+    def _on_auth(resp) -> None:
+        if "/authentication" in resp.url and resp.request.method == "POST":
+            auth_status.append(resp.status)
 
+    page.on("response", _on_auth)
+    logger.info("Opening %s and triggering Sign in modal for %s...", BASE_URL, IMPERIAL_USER)
+    page.goto(BASE_URL, timeout=30000, wait_until="domcontentloaded")
+    page.wait_for_timeout(2000)
 
-def post_leads_safe(leads: List[Dict[str, Any]]) -> None:
-    if not WEBHOOK_URL or not leads:
-        return
-    s_lock = open(WEBHOOK_LOCK, "w")
-    try:
-        fcntl.flock(s_lock, fcntl.LOCK_EX)
-        for i in range(0, len(leads), 40):
-            chunk, is_last = leads[i : i + 40], (i + 40) >= len(leads)
-            for attempt in range(1, 5):
-                try:
-                    resp = requests.post(
-                        WEBHOOK_URL,
-                        json={
-                            "action": "APPEND_LEADS",
-                            "preserve_formulas": True,
-                            "preserve_tab_order": True,
-                            "sort_ungated_roi": is_last,
-                            "leads": chunk,
-                            "skip_sync": not is_last,
-                        },
-                        timeout=180,
-                    )
-                    if resp.status_code == 200 and resp.text.strip().startswith("{"):
-                        break
-                except Exception:
-                    pass
-                time.sleep(5 * attempt)
-            time.sleep(1.5)
-    finally:
-        try:
-            fcntl.flock(s_lock, fcntl.LOCK_UN)
-            s_lock.close()
-        except Exception:
-            pass
+    page.get_by_role("button", name="Sign in").first.click()
+    page.wait_for_timeout(1500)
 
+    user_el = page.locator("input[name='username']").first
+    pass_el = page.locator("input[name='password']").first
+    if user_el.count() == 0 or pass_el.count() == 0:
+        logger.error("Sign in modal inputs (username/password) not found.")
+        page.remove_listener("response", _on_auth)
+        return False
 
-def run_imperial_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float], pages: int = 3) -> int:
-    if not KEEPA_API_KEY:
-        return 0
-    clean_brands = [b for b in IMPERIAL_MRO_BRANDS if not is_blocked(b, b, blocked)]
-    seen: Set[str] = set()
-    if SEEN_ASINS_FILE.exists():
-        try:
-            seen = {str(x).upper() for x in json.loads(SEEN_ASINS_FILE.read_text(encoding="utf-8"))}
-        except Exception:
-            pass
+    user_el.fill(IMPERIAL_USER)
+    pass_el.fill(IMPERIAL_PASS)
+    pass_el.press("Enter")
+    page.wait_for_timeout(4500)
+    page.remove_listener("response", _on_auth)
 
-    candidate_asins: List[str] = []
-    for page in range(pages):
-        selection = {
-            "productType": [0],
-            "brand": clean_brands[:50],
-            "current_BUY_BOX_SHIPPING_gte": 1350,
-            "offerCountFBA_lte": 7,
-            "current_COUNT_NEW_gte": 2,
-            "buyBoxIsAmazon": False,
-            "salesRankDrops30_gte": 12,
-            "sort": [["salesRankDrops30", "desc"]],
-            "perPage": 100,
-            "page": page,
-        }
-        try:
-            data = keepa_request_with_retry(
-                "POST",
-                "https://api.keepa.com/query",
-                params={"key": KEEPA_API_KEY, "domain": 1},
-                json_body=selection,
-            )
-            batch = [str(a).strip().upper() for a in (data.get("asinList") or []) if a]
-            logger.info("[IMPERIAL-KEEPA-FINDER] Matched %s total ASINs (page %d: %d)", data.get("totalResults", len(batch)), page, len(batch))
-            candidate_asins.extend(batch)
-            if len(batch) < 100:
-                break
-        except Exception as e:
-            logger.warning("Imperial Dade Keepa Finder error: %s", e)
-            break
+    if auth_status and auth_status[-1] == 200:
+        logger.info("Imperial Brady authentication succeeded (HTTP 200).")
+        return True
 
-    new_asins = [a for a in dict.fromkeys(candidate_asins) if a not in seen]
-    if not new_asins:
-        return 0
-
-    qualified: List[Dict[str, Any]] = []
-    for i in range(0, len(new_asins), 25):
-        chunk = new_asins[i : i + 25]
-        try:
-            payload = keepa_request_with_retry(
-                "GET",
-                "https://api.keepa.com/product",
-                params={"key": KEEPA_API_KEY, "domain": 1, "asin": ",".join(chunk), "stats": 90, "history": 0},
-            )
-        except Exception:
-            continue
-
-        for prod in (payload.get("products") or []):
-            asin = str(prod.get("asin") or "").strip().upper()
-            brand = str(prod.get("brand") or "").strip()
-            title = str(prod.get("title") or "").strip()
-            if len(asin) != 10 or not title or is_blocked(brand, title, blocked):
-                continue
-            seen.add(asin)
-            mpn = str(prod.get("partNumber") or prod.get("model") or "").strip()
-            upc = next((normalize_upc(c) for fld in ("upcList", "eanList") for c in (prod.get(fld) or []) if normalize_upc(c)), "")
-            if round((prod.get("packageWeight") or prod.get("itemWeight") or 0) / 453.592, 2) > 10.0:
-                continue
-
-            stats = prod.get("stats") or {}
-            current, avg90 = stats.get("current") or [], stats.get("avg90") or []
-            bb_c = next((current[idx] for idx in (18, 10, 1, 0) if len(current) > idx and current[idx] and current[idx] > 0), 0)
-            a90_c = next((avg90[idx] for idx in (18, 10, 1, 0) if len(avg90) > idx and avg90[idx] and avg90[idx] > 0), bb_c)
-            bb = min(round(bb_c / 100.0, 2), round(a90_c / 100.0, 2)) if a90_c > 0 else round(bb_c / 100.0, 2)
-            if bb < 13.50:
-                continue
-
-            real_cost = catalog_lookup.get(upc) or catalog_lookup.get(re.sub(r"[^A-Z0-9]", "", mpn.upper())) or 0.0
-            has_verified_cost = real_cost > 0.25
-            fba, fbm = max(0, int(stats.get("offerCountFBA") or 0)), max(0, int(stats.get("offerCountFBM") or 0))
-            total_sellers = max(fba + fbm, int(current[11] if len(current) > 11 and current[11] and current[11] > 0 else 0))
-            if total_sellers < 2 or not ((fba == 0 and fbm >= 2) or (1 <= fba <= 7)):
-                continue
-
-            drops_90 = int(stats.get("salesRankDrops90") or 0)
-            vel = int(prod.get("monthlySold") or 0) or max(1, round((drops_90 / 3.0) * 1.15))
-            if vel < int(MIN_VERIFIED_VELOCITY):
-                continue
-
-            our_share = round(vel / (fba + 1), 1)
-            if our_share < 8.0:
-                continue
-
-            pack_count = parse_pack_qty(title)
-            landed_cogs = round(real_cost * pack_count, 2) if has_verified_cost else round(bb * 0.48, 2)
-            ref_fee = round(bb * 0.12, 2)
-            fba_c = (prod.get("fbaFees") or {}).get("pickAndPackFee") or 0
-            base_fba = round(fba_c / 100.0, 2) if fba_c > 0 else round(min(6.75, max(3.68, bb * 0.15)), 2)
-            fba_fee = round(base_fba * 1.035 + (0.38 if bb < 15.0 else 0.0), 2)
-
-            net_profit = round(bb - ref_fee - fba_fee - landed_cogs, 2)
-            roi_pct = round((net_profit / max(0.01, landed_cogs)) * 100.0, 1)
-            if net_profit < float(MIN_VERIFIED_NET_PROFIT) or roi_pct < 25.0:
-                continue
-
-            monthly_pool = round(vel * net_profit, 2)
-            if (our_share * net_profit) < float(MIN_VERIFIED_PROFIT_POOL):
-                continue
-
-            lookup = mpn or upc or title[:45]
-            id_url = f"{BASE_URL}/search?q={quote_plus(lookup)}"
-            lead_status = "ACTIVE" if (has_verified_cost and roi_pct <= 150.0) else "MANUAL_REVIEW"
-            conf_tier = "[VERIFIED WHOLESALE]" if has_verified_cost else "[KEEPA MRO DISCOVERY]"
-            cost_label = (
-                f"Verified Imperial Dade Catalog COGS ${landed_cogs:.2f}"
-                if has_verified_cost
-                else f"Est. Wholesale COGS ${landed_cogs:.2f} (Verify Imperial Dade Quote)"
-            )
-            qualified.append({
-                "asin": asin,
-                "title": title,
-                "brand": brand.upper(),
-                "pack_count": pack_count,
-                "monthly_velocity": vel,
-                "drops_90": drops_90,
-                "competitive_fba": fba,
-                "total_sellers": total_sellers,
-                "sales_rank": int(current[3]) if len(current) > 3 and current[3] and current[3] > 0 else 0,
-                "buy_box_price": bb,
-                "avg90_bb": round(a90_c / 100.0, 2),
-                "wholesale_cost": landed_cogs,
-                "net_profit": net_profit,
-                "roi_pct": roi_pct,
-                "monthly_profit_pool": monthly_pool,
-                "vendor": "IMPERIAL DADE",
-                "confidence_tier": conf_tier,
-                "status": lead_status,
-                "mpn": mpn,
-                "upc": upc,
-                "direct_url": id_url,
-                "notes": f"{cost_label} ({roi_pct:.1f}% ROI) | UPC: {upc or 'N/A'} | MPN: {mpn or 'N/A'} | {id_url}",
-            })
-        time.sleep(1.5)
-
-    SEEN_ASINS_FILE.write_text(json.dumps(sorted(seen), indent=2), encoding="utf-8")
-    if not qualified:
-        return 0
-
-    if os.path.exists(DB_PATH):
-        conn = sqlite3.connect(DB_PATH, timeout=60.0)
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute("PRAGMA busy_timeout = 60000")
-        cur = conn.cursor()
-        cols = {r[1] for r in cur.execute("PRAGMA table_info(verified_deals)").fetchall()}
-        now_iso = datetime.now(timezone.utc).isoformat()
-        for item in qualified:
-            row_map = {
-                "asin": item["asin"],
-                "title": item["title"],
-                "brand": item["brand"],
-                "vendor": "IMPERIAL DADE",
-                "confidence_tier": item["confidence_tier"],
-                "mpn": item["mpn"],
-                "upc": item["upc"],
-                "wholesale_cost": item["wholesale_cost"],
-                "buy_box_price": item["buy_box_price"],
-                "net_profit": item["net_profit"],
-                "roi_pct": item["roi_pct"],
-                "roi_percent": item["roi_pct"],
-                "monthly_velocity": item["monthly_velocity"],
-                "monthly_profit_pool": item["monthly_profit_pool"],
-                "sales_rank": item["sales_rank"],
-                "notes": item["notes"],
-                "direct_url": item["direct_url"],
-                "status": item["status"],
-                "created_at": now_iso,
-                "updated_at": now_iso,
-            }
-            use_cols = [c for c in cols if c in row_map]
-            col_sql = ", ".join(use_cols)
-            q_sql = ", ".join("?" for _ in use_cols)
-            cur.execute(
-                f"INSERT OR REPLACE INTO verified_deals ({col_sql}) VALUES ({q_sql})",
-                [row_map[c] for c in use_cols],
-            )
-        conn.commit()
-        conn.close()
-
-    post_leads_safe(qualified)
-    logger.info("Saved & synced %d Imperial Dade MRO leads.", len(qualified))
-    return len(qualified)
+    logger.warning(
+        "Imperial Brady auth failed (status=%s). Account may still be pending approval.",
+        auth_status,
+    )
+    return False
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Imperial Dade Full B2B Scraper + Keepa MRO Discovery (v3.4)")
+    parser = argparse.ArgumentParser(description="Imperial Brady Modal-Auth API Scraper (v3.5)")
     parser.add_argument("--max-items", type=int, default=15000)
     parser.add_argument("--max-pages", type=int, default=5)
-    parser.add_argument("--keepa-pages", type=int, default=3)
-    parser.add_argument("--run-pipeline", action="store_true")
     args = parser.parse_args()
 
-    blocked = load_blocked_brands()
-    records_by_key: Dict[str, Dict[str, Any]] = {}
-
-    def _add_records(items: List[Dict[str, Any]]) -> int:
-        added = 0
-        for rec in items:
-            if len(records_by_key) >= args.max_items:
-                break
-            k = f"{rec['sku']}::{rec['title'][:60]}"
-            if k not in records_by_key:
-                records_by_key[k] = rec
-                added += 1
-        return added
+    lock_fp = open(SCRAPER_LOCK, "w")
+    try:
+        fcntl.flock(lock_fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        logger.info("Another ImperialBradyScraper instance is active; skipping.")
+        lock_fp.close()
+        return
 
     try:
+        blocked = load_blocked_brands()
+        categories = fetch_categories()
+        records_by_key: Dict[str, Dict[str, Any]] = {}
+
+        def _add(items: List[Dict[str, Any]]) -> int:
+            added = 0
+            for rec in items:
+                if len(records_by_key) >= args.max_items:
+                    break
+                k = f"{rec['sku']}::{rec['title'][:60]}"
+                if k not in records_by_key:
+                    records_by_key[k] = rec
+                    added += 1
+            return added
+
         from playwright.sync_api import sync_playwright
+
         with sync_playwright() as p:
             launch_kwargs: Dict[str, Any] = {
                 "headless": True,
-                "args": [
-                    "--no-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--disable-http2",
-                    "--disable-blink-features=AutomationControlled",
-                ],
+                "args": ["--no-sandbox", "--disable-dev-shm-usage", "--disable-http2"],
             }
             proxy_cfg = get_playwright_proxy()
             if proxy_cfg:
                 launch_kwargs["proxy"] = proxy_cfg
-                logger.info("Routing Imperial Dade Chromium through RESIDENTIAL_PROXY (%s)", proxy_cfg["server"])
-
             browser = p.chromium.launch(**launch_kwargs)
             ctx = browser.new_context(
                 user_agent=USER_AGENT,
                 viewport={"width": 1366, "height": 900},
-                locale="en-US",
                 ignore_https_errors=True,
             )
-            ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
             page = ctx.new_page()
+
+            if not authenticate_modal(page):
+                logger.info("Holding scraper until Imperial Brady credentials are approved. Exiting cleanly.")
+                browser.close()
+                return
 
             def _on_response(resp) -> None:
                 try:
-                    ct = (resp.headers.get("content-type") or "").lower()
-                    if "json" not in ct or resp.status >= 400:
+                    if "api.imperialbrady.com" not in resp.url or resp.status != 200:
                         return
-                    if any(k in resp.url.lower() for k in ("product", "search", "catalog", "plp", "sku", "price", "graphql", "query")):
-                        added = _add_records(extract_records_from_json_payload(resp.json(), blocked))
-                        if added > 0:
-                            logger.info("Intercepted +%d Imperial Dade SKUs from JSON | total=%d", added, len(records_by_key))
+                    ct = (resp.headers.get("content-type") or "").lower()
+                    if "json" not in ct:
+                        return
+                    added = _add(extract_records_from_json(resp.json(), blocked))
+                    if added > 0:
+                        logger.info(
+                            "Intercepted +%d Imperial Brady SKUs from %s | total=%d",
+                            added,
+                            resp.url.split("?")[0],
+                            len(records_by_key),
+                        )
                 except Exception:
                     pass
 
             page.on("response", _on_response)
-            try:
-                page.goto(BASE_URL, timeout=30000, wait_until="domcontentloaded")
-                page.wait_for_timeout(2000)
-            except Exception:
-                pass
 
-            if DISTRIBUTOR_USER and DISTRIBUTOR_PASS:
-                try:
-                    logger.info("Authenticating to Imperial Dade portal as %s...", DISTRIBUTOR_USER)
-                    page.goto(f"{BASE_URL}/login", timeout=25000, wait_until="domcontentloaded")
-                    page.wait_for_timeout(1500)
-                    user_el = page.locator("input[type='email'], input[name*='email' i], input[name*='user' i]").first
-                    pass_el = page.locator("input[type='password']").first
-                    if user_el.count() > 0 and pass_el.count() > 0:
-                        user_el.fill(DISTRIBUTOR_USER)
-                        pass_el.fill(DISTRIBUTOR_PASS)
-                        pass_el.press("Enter")
-                        page.wait_for_timeout(3000)
-                        logger.info("Imperial Dade login submitted; current URL: %s", page.url)
-                except Exception as login_err:
-                    logger.warning("Imperial Dade login notice: %s", login_err)
-
-            for cat_url in CATEGORY_URLS:
-                if len(records_by_key) >= args.max_items:
-                    break
-                for pg in range(1, min(args.max_pages, 4) + 1):
-                    if len(records_by_key) >= args.max_items:
-                        break
-                    target_url = f"{cat_url}?page={pg}" if pg > 1 else cat_url
-                    try:
-                        resp = page.goto(target_url, timeout=25000, wait_until="domcontentloaded")
-                        if not resp or resp.status >= 400:
-                            break
-                        page.wait_for_timeout(1800)
-                        cards, _ = harvest_rendered_cards(page.content(), blocked)
-                        added = _add_records(cards)
-                        if added == 0 and pg > 1:
-                            break
-                    except Exception:
-                        break
-
-            for term in SEARCH_TERMS:
+            for cat in categories:
                 if len(records_by_key) >= args.max_items:
                     break
                 for pg in range(1, args.max_pages + 1):
                     if len(records_by_key) >= args.max_items:
                         break
+                    url = urljoin(BASE_URL, cat["path"])
+                    if pg > 1:
+                        sep = "&" if "?" in url else "?"
+                        url = f"{url}{sep}page={pg}"
                     try:
-                        resp = page.goto(
-                            f"{BASE_URL}/search?q={quote_plus(term)}&page={pg}",
-                            timeout=25000,
-                            wait_until="domcontentloaded",
+                        page.goto(url, timeout=30000, wait_until="domcontentloaded")
+                        page.wait_for_timeout(2500)
+                        logger.info(
+                            "Visited '%s' (%s) p%d | total=%d",
+                            cat["name"],
+                            cat["id"],
+                            pg,
+                            len(records_by_key),
                         )
-                        if not resp or resp.status >= 400:
-                            break
-                        page.wait_for_timeout(1800)
-                        cards, _ = harvest_rendered_cards(page.content(), blocked)
-                        if not cards and pg == 1:
-                            search_box = page.locator(
-                                "input[type='search']:visible, input[placeholder*='Search' i]:visible, input[aria-label*='Search' i]:visible"
-                            ).first
-                            if search_box.count() > 0:
-                                search_box.click(timeout=5000)
-                                search_box.fill(term, timeout=5000)
-                                page.keyboard.press("Enter")
-                                page.wait_for_timeout(2200)
-                                cards, _ = harvest_rendered_cards(page.content(), blocked)
-                        added = _add_records(cards)
-                        if added == 0 and pg > 1:
-                            break
-                    except Exception:
+                    except Exception as exc:
+                        logger.warning("Category '%s' p%d error: %s", cat["name"], pg, exc)
                         break
 
             browser.close()
-    except Exception as exc:
-        logger.warning("Playwright notice: %s", exc)
 
-    rows = list(records_by_key.values())[: args.max_items]
-    save_catalog(rows)
-    catalog_lookup = {r["upc"]: float(r["unit_cost"]) for r in rows if r.get("upc")}
-    catalog_lookup.update({r["clean_mpn"]: float(r["unit_cost"]) for r in rows if r.get("clean_mpn")})
+        rows = list(records_by_key.values())[: args.max_items]
+        save_catalog(rows)
+        logger.info("Imperial Brady v3.5 complete: clean_portal_skus=%d", len(rows))
 
-    if not rows:
-        logger.info("Imperial Dade portal returned 0 SKUs — running Imperial Dade Keepa-Finder MRO discovery...")
-    keepa_leads = run_imperial_keepa_finder(blocked, catalog_lookup, pages=args.keepa_pages)
-    logger.info("Imperial Dade v3.4 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
-
-    if len(rows) > 0 or keepa_leads > 0:
-        for cmd in (
-            [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
-            [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
-        ):
-            if Path(cmd[1]).exists():
-                subprocess.run(cmd, check=False)
+        if rows:
+            for cmd in (
+                [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
+                [
+                    sys.executable,
+                    str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"),
+                    "--batch-size",
+                    "75",
+                    "--max-modeled",
+                    "10500",
+                ],
+            ):
+                if Path(cmd[1]).exists():
+                    subprocess.run(cmd, check=False)
+    finally:
+        try:
+            fcntl.flock(lock_fp, fcntl.LOCK_UN)
+            lock_fp.close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
