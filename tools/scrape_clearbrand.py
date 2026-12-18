@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """
-tools/scrape_clearbrand.py (v3.9 — Direct /api/buyer-catalog?asins=... + approved_wholesale_price)
+tools/scrape_clearbrand.py (v4.0 — Reliable Login Wait + 401 Auto-Reauth + Direct /api/buyer-catalog)
 -------------------------------------------------------------------------------------------------------------
 - Authenticates at https://www.clearbranddistribution.com/account using DISTRIBUTOR_USER / DISTRIBUTOR_PASS.
-- Harvests exact ASINs from paginated /catalog?category=...&page=... pages.
-- Calls ClearBrand's authenticated JSON API directly in chunks of 48 ASINs:
-    GET /api/buyer-catalog?asins=<comma-separated-ASINs>
-- Maps exact API fields: approved_wholesale_price, case_pack, available_qty, product_status, upc, brand, title.
+- Explicitly waits for redirect off /buyer-login (with up to 3 login attempts) and verifies auth before crawling.
+- Auto-reauthenticates and retries if any /api/buyer-catalog batch returns HTTP 401.
 - Enforces the 2026.12.17 dict schema of ip_blocklist.json and normalizes 0-prefixed 13-digit GTINs to UPC-12.
 """
 
@@ -255,31 +253,82 @@ def save_catalog(rows: List[Dict[str, Any]]) -> None:
     logger.info("Saved %d clean Clearbrand SKUs to incoming/ and indexed/.", len(df))
 
 
+def ensure_logged_in(page, max_attempts: int = 3) -> bool:
+    for attempt in range(1, max_attempts + 1):
+        try:
+            logger.info("Authenticating at %s/account (attempt %d/%d) as %s...", BASE_URL, attempt, max_attempts, DISTRIBUTOR_USER)
+            page.goto(f"{BASE_URL}/account", timeout=25000, wait_until="domcontentloaded")
+            page.wait_for_timeout(1500)
+
+            # Already authenticated
+            if "/buyer-login" not in page.url and "/account" in page.url:
+                test_r = page.request.get(f"{BASE_URL}/api/buyer-auth", timeout=15000)
+                if test_r.status == 200:
+                    logger.info("Session verified | url=%s | title=%s", page.url, page.title())
+                    return True
+
+            email_el = page.locator("input[type='email'], input[name*='email' i]").first
+            pass_el = page.locator("input[type='password']").first
+            if email_el.count() == 0 or pass_el.count() == 0:
+                logger.warning("Login inputs not found on %s (attempt %d)", page.url, attempt)
+                time.sleep(2)
+                continue
+
+            email_el.fill(DISTRIBUTOR_USER)
+            pass_el.fill(DISTRIBUTOR_PASS)
+            pass_el.press("Enter")
+
+            # Wait up to 15s for redirect off /buyer-login
+            try:
+                page.wait_for_url(lambda u: "/buyer-login" not in u, timeout=15000)
+            except Exception:
+                pass
+            page.wait_for_timeout(1500)
+
+            test_r = page.request.get(f"{BASE_URL}/api/buyer-auth", timeout=15000)
+            if "/buyer-login" not in page.url and test_r.status == 200:
+                logger.info("Login verified | url=%s | title=%s", page.url, page.title())
+                return True
+
+            logger.warning("Login attempt %d did not complete (url=%s, buyer-auth=%d).", attempt, page.url, test_r.status)
+        except Exception as exc:
+            logger.warning("Login attempt %d error: %s", attempt, exc)
+        time.sleep(3)
+    return False
+
+
 def fetch_buyer_catalog_batch(page, asins: List[str], blocked: Set[str]) -> List[Dict[str, Any]]:
     records: List[Dict[str, Any]] = []
     for i in range(0, len(asins), 48):
         chunk = asins[i : i + 48]
         url = f"{BASE_URL}/api/buyer-catalog?asins={','.join(chunk)}"
-        try:
-            r = page.request.get(url, timeout=25000)
-            if r.status != 200:
-                logger.warning("API batch HTTP %d for %d ASINs", r.status, len(chunk))
-                continue
-            data = r.json()
-            products = data.get("products") or []
-            for item in products:
-                if isinstance(item, dict):
-                    rec = normalize_api_item(item, blocked)
-                    if rec:
-                        records.append(rec)
-        except Exception as exc:
-            logger.warning("API batch error: %s", exc)
+        for retry in range(2):
+            try:
+                r = page.request.get(url, timeout=25000)
+                if r.status == 401 and retry == 0:
+                    logger.warning("API batch HTTP 401 — re-authenticating and retrying...")
+                    if ensure_logged_in(page, max_attempts=2):
+                        continue
+                if r.status != 200:
+                    logger.warning("API batch HTTP %d for %d ASINs", r.status, len(chunk))
+                    break
+                data = r.json()
+                products = data.get("products") or []
+                for item in products:
+                    if isinstance(item, dict):
+                        rec = normalize_api_item(item, blocked)
+                        if rec:
+                            records.append(rec)
+                break
+            except Exception as exc:
+                logger.warning("API batch error: %s", exc)
+                break
         time.sleep(0.25)
     return records
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Clearbrand Direct /api/buyer-catalog Scraper (v3.9)")
+    parser = argparse.ArgumentParser(description="Clearbrand Direct /api/buyer-catalog Scraper (v4.0)")
     parser.add_argument("--max-items", type=int, default=5000)
     parser.add_argument("--max-pages", type=int, default=5, help="Max pages per category")
     parser.add_argument("--skip-keepa", action="store_true", help="Kept for CLI compatibility")
@@ -315,22 +364,11 @@ def main() -> None:
             )
             page = ctx.new_page()
 
-            # 1. Authenticate at /account -> /buyer-login
-            logger.info("Authenticating at %s/account as %s...", BASE_URL, DISTRIBUTOR_USER)
-            page.goto(f"{BASE_URL}/account", timeout=25000, wait_until="domcontentloaded")
-            page.wait_for_timeout(1200)
-            email_el = page.locator("input[type='email'], input[name*='email' i]").first
-            pass_el = page.locator("input[type='password']").first
-            if email_el.count() > 0 and pass_el.count() > 0:
-                email_el.fill(DISTRIBUTOR_USER)
-                pass_el.fill(DISTRIBUTOR_PASS)
-                pass_el.press("Enter")
-                page.wait_for_timeout(3500)
-                logger.info("Login complete | url=%s | title=%s", page.url, page.title())
-            else:
-                logger.error("Login inputs not found on %s", page.url)
+            if not ensure_logged_in(page, max_attempts=3):
+                logger.error("Could not authenticate to ClearBrand after 3 attempts; aborting.")
+                browser.close()
+                return
 
-            # 2. Crawl paginated categories, extract ASINs, and fetch wholesale prices via direct API call
             for cat in PRIORITY_CATEGORIES:
                 if len(records_by_asin) >= args.max_items:
                     break
@@ -373,7 +411,7 @@ def main() -> None:
 
         rows = list(records_by_asin.values())[: args.max_items]
         save_catalog(rows)
-        logger.info("Clearbrand v3.9 complete: clean_portal_skus=%d", len(rows))
+        logger.info("Clearbrand v4.0 complete: clean_portal_skus=%d", len(rows))
 
         if rows:
             for cmd in (
