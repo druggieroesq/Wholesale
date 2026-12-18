@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
 """
-tools/scrape_clearbrand.py (v3.6 — 2026.12.17 Dict Blocklist + UPC-12 Normalization + Full Diagnostic Logging)
+tools/scrape_clearbrand.py (v3.7 — Next.js /catalog + /brand/<slug> + /account + /sitemap.xml)
 -------------------------------------------------------------------------------------------------------------
-- Authenticates to ClearBrand Distribution (`clearbranddistribution.com`) using universal
-  `DISTRIBUTOR_USER` and `DISTRIBUTOR_PASS` environment variables (with optional `CLEARBRAND_USER` /
-  `CLEARBRAND_PASS` fallback).
-- Properly reads the `2026.12.17` dict schema of `ip_blocklist.json` (`[{"brand": ..., "status": "PERMANENT_BLOCK"}]`)
-  and normalizes `0`-prefixed 13-digit GTINs to 12-digit UPC-A.
-- Logs HTTP status, content-type, final URL, and page title on Shopify JSON, Playwright login, and search
-  pages so silent failures are impossible to miss.
-- Logs exact `drop_stats` inside `run_clearbrand_keepa_finder()` so you can see why any Keepa ASIN was filtered.
+- Targets the real ClearBrand Distribution Next.js routes:
+    Login:   https://www.clearbranddistribution.com/account
+    Catalog: https://www.clearbranddistribution.com/catalog
+    Brands:  https://www.clearbranddistribution.com/brand/<slug>
+    Sitemap: https://www.clearbranddistribution.com/sitemap.xml
+- Intercepts Next.js /api/* JSON & __NEXT_DATA__ payloads and falls back to DOM card parsing.
+- Reads the 2026.12.17 dict schema of ip_blocklist.json and normalizes 0-prefixed 13-digit GTINs to UPC-12.
 """
 
 import argparse
@@ -82,59 +81,11 @@ WEBHOOK_URL = os.getenv(
     ),
 ).strip()
 
-COLLECTION_HANDLES = [
-    "all",
-    "cleaning",
-    "household",
-    "personal-care",
-    "health-beauty",
-    "kitchen",
-    "office",
-    "pet",
-    "automotive",
-    "tools",
-    "outdoor",
-    "janitorial",
-]
-
-SEARCH_TERMS = [
-    "cleaning",
-    "clorox",
-    "lysol",
-    "personal care",
-    "health beauty",
-    "household",
-    "kitchen",
-    "office",
-    "pet",
-    "automotive",
-    "tools",
-    "outdoor",
-    "batteries",
-    "trash bags",
-]
-
 CLEARBRAND_CPG_BRANDS = [
-    "Clorox",
-    "Lysol",
-    "Seventh Generation",
-    "Mrs. Meyer's Clean Day",
-    "Method",
-    "Arm & Hammer",
-    "OxiClean",
-    "Dawn",
-    "Cascade",
-    "Glad",
-    "Ziploc",
-    "Scotch-Brite",
-    "3M",
-    "Duracell",
-    "Energizer",
-    "Dove",
-    "Nivea",
-    "Vaseline",
-    "Cetaphil",
-    "CeraVe",
+    "Clorox", "Lysol", "Seventh Generation", "Mrs. Meyer's Clean Day", "Method",
+    "Arm & Hammer", "OxiClean", "Dawn", "Cascade", "Glad", "Ziploc",
+    "Scotch-Brite", "3M", "Duracell", "Energizer", "Dove", "Nivea",
+    "Vaseline", "Cetaphil", "CeraVe",
 ]
 
 USER_AGENT = (
@@ -144,38 +95,24 @@ USER_AGENT = (
 
 
 def get_playwright_proxy() -> Optional[Dict[str, str]]:
-    """Parses RESIDENTIAL_PROXY (or PLAYWRIGHT_PROXY) into Playwright's dict format."""
-    raw = (
-        os.getenv("RESIDENTIAL_PROXY")
-        or os.getenv("PLAYWRIGHT_PROXY")
-        or ""
-    ).strip()
+    raw = (os.getenv("RESIDENTIAL_PROXY") or os.getenv("PLAYWRIGHT_PROXY") or "").strip()
     if not raw:
         return None
     if "://" not in raw:
         raw = f"http://{raw}"
-
     parsed = urlparse(raw)
     if not parsed.hostname or not parsed.port:
-        logger.warning("Invalid RESIDENTIAL_PROXY format (expected http://[user:pass@]host:port): %s", raw)
+        logger.warning("Invalid RESIDENTIAL_PROXY format: %s", raw)
         return None
-
-    proxy_cfg: Dict[str, str] = {
-        "server": f"{parsed.scheme or 'http'}://{parsed.hostname}:{parsed.port}",
-    }
+    cfg: Dict[str, str] = {"server": f"{parsed.scheme or 'http'}://{parsed.hostname}:{parsed.port}"}
     if parsed.username and parsed.password:
-        proxy_cfg["username"] = parsed.username
-        proxy_cfg["password"] = parsed.password
-    return proxy_cfg
+        cfg["username"] = parsed.username
+        cfg["password"] = parsed.password
+    return cfg
 
 
 def get_requests_proxies() -> Optional[Dict[str, str]]:
-    """Returns a requests-compatible proxies dict from RESIDENTIAL_PROXY / PLAYWRIGHT_PROXY."""
-    raw = (
-        os.getenv("RESIDENTIAL_PROXY")
-        or os.getenv("PLAYWRIGHT_PROXY")
-        or ""
-    ).strip()
+    raw = (os.getenv("RESIDENTIAL_PROXY") or os.getenv("PLAYWRIGHT_PROXY") or "").strip()
     if not raw:
         return None
     if "://" not in raw:
@@ -184,7 +121,6 @@ def get_requests_proxies() -> Optional[Dict[str, str]]:
 
 
 def load_blocked_brands() -> Set[str]:
-    """Reads both flat list and 2026.12.17 structured dict schema from ip_blocklist.json."""
     blocked: Set[str] = set()
     for base in (DATA_DIR, ROOT_DIR / "data"):
         for fname in ("ip_blocklist.json", "ip_blacklist.json"):
@@ -225,7 +161,6 @@ def is_blocked(brand: str, title: str, blocked: Set[str]) -> bool:
 
 
 def normalize_upc(val: Any) -> str:
-    """Normalizes barcodes to 12-digit UPC-A (strips leading '0' from 0-prefixed 13-digit GTINs)."""
     d = re.sub(r"\D", "", str(val or ""))
     if len(d) == 11:
         d = "0" + d
@@ -239,7 +174,7 @@ def parse_price(text: Any) -> float:
         val = float(text)
         return val / 100.0 if val >= 5000 and float(int(val)) == val else val
     if isinstance(text, dict):
-        for k in ("wholesale_price", "b2b_price", "price", "unit_price", "minPrice", "amount", "value"):
+        for k in ("wholesale_price", "wholesalePrice", "b2b_price", "price", "unit_price", "unitPrice", "minPrice", "amount", "value"):
             if text.get(k) is not None:
                 v = parse_price(text[k])
                 if v > 0:
@@ -298,7 +233,7 @@ def build_sku_record(
         "pack_qty": case_qty,
         "case_qty": case_qty,
         "in_stock": "YES",
-        "direct_url": direct_url or BASE_URL,
+        "direct_url": direct_url or f"{BASE_URL}/catalog",
     }
 
 
@@ -306,7 +241,7 @@ def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[D
     found: List[Dict[str, Any]] = []
 
     def _walk(node: Any, depth: int = 0) -> None:
-        if depth > 7:
+        if depth > 8:
             return
         if isinstance(node, list):
             for item in node:
@@ -315,57 +250,36 @@ def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[D
         if not isinstance(node, dict):
             return
 
-        if "title" in node and isinstance(node.get("variants"), list) and node["variants"]:
-            brand = str(node.get("vendor") or node.get("brand") or "").strip()
-            base_title = str(node.get("title") or "").strip()
-            handle = str(node.get("handle") or "").strip()
-            if base_title and not is_blocked(brand, base_title, blocked):
-                for var in node["variants"]:
-                    if not isinstance(var, dict):
-                        continue
-                    v_title = str(var.get("title") or "").strip()
-                    title = base_title if v_title in ("", "Default Title") else f"{base_title} - {v_title}"
-                    price = parse_price(var.get("price") or var.get("wholesale_price") or 0)
-                    sku = str(var.get("sku") or var.get("id") or handle).strip()
-                    rec = build_sku_record(
-                        brand=brand,
-                        sku=sku,
-                        title=title,
-                        price=price,
-                        upc=str(var.get("barcode") or var.get("upc") or ""),
-                        direct_url=f"{BASE_URL}/products/{handle}" if handle else BASE_URL,
-                    )
-                    if rec:
-                        found.append(rec)
-            return
-
         title_val = node.get("title") or node.get("name") or node.get("productTitle") or node.get("product_name")
         price_val = (
             node.get("wholesale_price")
+            or node.get("wholesalePrice")
             or node.get("b2b_price")
             or node.get("price")
             or node.get("unit_price")
+            or node.get("unitPrice")
             or node.get("minPrice")
         )
         if title_val and price_val is not None:
             title = str(title_val).strip()
-            brand = str(node.get("vendor") or node.get("brand") or node.get("manufacturer") or title.split()[0]).strip()
+            brand = str(node.get("brand") or node.get("vendor") or node.get("manufacturer") or (title.split()[0] if title else "")).strip()
             price = parse_price(price_val)
             if not is_blocked(brand, title, blocked):
                 raw_sku = str(
-                    node.get("sku") or node.get("mpn") or node.get("partNumber") or node.get("objectID") or node.get("id") or ""
+                    node.get("sku") or node.get("mpn") or node.get("partNumber")
+                    or node.get("itemNumber") or node.get("asin") or node.get("id") or ""
                 ).strip()
                 if raw_sku:
-                    raw_url = str(node.get("url") or node.get("handle") or "").strip()
+                    raw_url = str(node.get("url") or node.get("slug") or node.get("handle") or "").strip()
                     if raw_url and not raw_url.startswith("http"):
-                        raw_url = urljoin(BASE_URL, raw_url if raw_url.startswith("/") else f"/products/{raw_url}")
+                        raw_url = urljoin(BASE_URL, raw_url if raw_url.startswith("/") else f"/catalog/{raw_url}")
                     rec = build_sku_record(
                         brand=brand,
                         sku=raw_sku,
                         title=title,
                         price=price,
-                        upc=str(node.get("barcode") or node.get("upc") or node.get("gtin") or ""),
-                        direct_url=raw_url or BASE_URL,
+                        upc=str(node.get("upc") or node.get("barcode") or node.get("gtin") or node.get("ean") or ""),
+                        direct_url=raw_url or f"{BASE_URL}/catalog",
                     )
                     if rec:
                         found.append(rec)
@@ -378,97 +292,72 @@ def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[D
     return found
 
 
-def harvest_rendered_cards(html: str, blocked: Set[str]) -> tuple[List[Dict[str, Any]], List[str]]:
+def harvest_rendered_cards(html: str, blocked: Set[str], default_brand: str = "") -> tuple[List[Dict[str, Any]], List[str]]:
     soup = BeautifulSoup(html, "html.parser")
     cards_found: List[Dict[str, Any]] = []
-    pdp_urls: List[str] = []
+    brand_urls: List[str] = []
 
     for a in soup.find_all("a", href=True):
         href = urljoin(BASE_URL, a["href"].split("?")[0].split("#")[0])
-        if BASE_URL in href and any(seg in href.lower() for seg in ("/products/", "/product/", "/item/", "/p/", "/catalog/")):
-            if href not in pdp_urls:
-                pdp_urls.append(href)
+        if BASE_URL in href and "/brand/" in href.lower():
+            if href not in brand_urls:
+                brand_urls.append(href)
 
-    for card in soup.select("[class*='product'], [class*='grid-item'], [class*='card'], li, article"):
-        link = card.find("a", href=True)
-        if not link:
-            continue
-        href = urljoin(BASE_URL, link["href"].split("?")[0].split("#")[0])
-        if not any(seg in href.lower() for seg in ("/products/", "/product/", "/item/", "/p/", "/catalog/")):
-            continue
+    # Next.js __NEXT_DATA__ JSON extraction if embedded
+    next_script = soup.find("script", id="__NEXT_DATA__")
+    if next_script and next_script.string:
+        try:
+            nd = json.loads(next_script.string)
+            cards_found.extend(extract_records_from_json_payload(nd, blocked))
+        except Exception:
+            pass
+
+    for card in soup.select("[class*='product'], [class*='card'], [class*='item'], tr, li, article"):
         card_text = re.sub(r"\s+", " ", card.get_text(" ", strip=True))
+        if "$" not in card_text or len(card_text) < 12 or len(card_text) > 700:
+            continue
         price = parse_price(card_text)
-        if price <= 0 or len(card_text) < 12 or len(card_text) > 650:
+        if price <= 0:
             continue
+        link = card.find("a", href=True)
+        href = urljoin(BASE_URL, link["href"].split("#")[0]) if link else f"{BASE_URL}/catalog"
         title_el = card.find(["h2", "h3", "h4"]) or link
-        title = re.sub(r"\s+", " ", title_el.get_text(" ", strip=True))
-        if len(title) < 5:
+        title = re.sub(r"\s+", " ", title_el.get_text(" ", strip=True)) if title_el else card_text[:80]
+        if len(title) < 4:
             continue
-        brand = title.split()[0]
+        brand = default_brand or title.split()[0]
         if is_blocked(brand, title, blocked):
             continue
-        sku_m = re.search(r"(?:SKU|MPN|Item\s*#)\s*:?\s*([A-Z0-9\-]{3,28})", card_text, re.I)
-        sku = (sku_m.group(1) if sku_m else href.rstrip("/").split("/")[-1]).strip()
-        rec = build_sku_record(brand=brand, sku=sku, title=title, price=price, direct_url=href)
+        sku_m = re.search(r"(?:SKU|MPN|Item\s*#|UPC)\s*:?\s*([A-Z0-9\-]{4,28})", card_text, re.I)
+        upc_m = re.search(r"\b(\d{12,13})\b", card_text)
+        sku = (sku_m.group(1) if sku_m else (upc_m.group(1) if upc_m else href.rstrip("/").split("/")[-1])).strip()
+        rec = build_sku_record(
+            brand=brand,
+            sku=sku,
+            title=title,
+            price=price,
+            upc=upc_m.group(1) if upc_m else "",
+            direct_url=href,
+        )
         if rec:
             cards_found.append(rec)
-    return cards_found, pdp_urls
+
+    return cards_found, brand_urls
 
 
-def fetch_shopify_catalog_endpoints(
-    session: requests.Session,
-    blocked: Set[str],
-    max_items: int,
-    max_pages_per_collection: int = 30,
-) -> List[Dict[str, Any]]:
-    found: Dict[str, Dict[str, Any]] = {}
-    endpoints = [f"{BASE_URL}/products.json"] + [
-        f"{BASE_URL}/collections/{h}/products.json" for h in COLLECTION_HANDLES
-    ]
-
-    for ep in endpoints:
-        if len(found) >= max_items:
-            break
-        for page_num in range(1, max_pages_per_collection + 1):
-            if len(found) >= max_items:
-                break
-            try:
-                resp = session.get(ep, params={"limit": 250, "page": page_num}, timeout=25)
-                ct = (resp.headers.get("content-type") or "").lower()
-                if resp.status_code != 200 or "json" not in ct:
-                    logger.info(
-                        "Shopify endpoint %s (page %d) returned HTTP %d (content-type=%s) -> stopping endpoint",
-                        ep.replace(BASE_URL, ""),
-                        page_num,
-                        resp.status_code,
-                        ct or "none",
-                    )
-                    break
-                data = resp.json()
-                products = data.get("products") or []
-                if not products:
-                    logger.info("Shopify endpoint %s (page %d): 0 products", ep.replace(BASE_URL, ""), page_num)
-                    break
-                extracted = extract_records_from_json_payload(data, blocked)
-                for rec in extracted:
-                    key = f"{rec['sku']}::{rec['title'][:55]}"
-                    if key not in found:
-                        found[key] = rec
-                logger.info(
-                    "Clearbrand JSON %s (page %d): +%d variants | total_unique=%d",
-                    ep.replace(BASE_URL, ""),
-                    page_num,
-                    len(extracted),
-                    len(found),
-                )
-                if len(products) < 250:
-                    break
-                time.sleep(0.4)
-            except Exception as exc:
-                logger.warning("Shopify endpoint %s (page %d) error: %s", ep.replace(BASE_URL, ""), page_num, exc)
-                break
-
-    return list(found.values())[:max_items]
+def discover_brand_urls_from_sitemap(session: requests.Session) -> List[str]:
+    urls: List[str] = []
+    try:
+        resp = session.get(f"{BASE_URL}/sitemap.xml", timeout=20)
+        if resp.status_code == 200:
+            locs = re.findall(r"<loc>(.*?)</loc>", resp.text)
+            urls = [u.strip() for u in locs if "/brand/" in u.lower()]
+            logger.info("Sitemap /sitemap.xml returned %d total URLs (%d /brand/ pages).", len(locs), len(urls))
+        else:
+            logger.warning("Sitemap returned HTTP %d", resp.status_code)
+    except Exception as exc:
+        logger.warning("Sitemap fetch error: %s", exc)
+    return urls
 
 
 def save_catalog(rows: List[Dict[str, Any]]) -> None:
@@ -700,7 +589,7 @@ def run_clearbrand_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, flo
                 continue
 
             lookup = mpn or upc or title[:45]
-            cb_url = f"{BASE_URL}/search?q={quote_plus(lookup)}"
+            cb_url = f"{BASE_URL}/catalog?q={quote_plus(lookup)}"
             lead_status = "ACTIVE" if (has_verified_cost and roi_pct <= 150.0) else "MANUAL_REVIEW"
             conf_tier = "[VERIFIED WHOLESALE]" if has_verified_cost else "[KEEPA CPG DISCOVERY]"
             cost_label = (
@@ -785,9 +674,9 @@ def run_clearbrand_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, flo
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Clearbrand Full B2B Catalog Scraper + Keepa CPG Discovery (v3.6)")
+    parser = argparse.ArgumentParser(description="Clearbrand Next.js Catalog Scraper + Keepa CPG Discovery (v3.7)")
     parser.add_argument("--max-items", type=int, default=15000)
-    parser.add_argument("--max-pages", type=int, default=20)
+    parser.add_argument("--max-pages", type=int, default=20, help="Max /brand/<slug> pages to visit")
     parser.add_argument("--keepa-pages", type=int, default=3)
     parser.add_argument("--skip-keepa", action="store_true", help="Skip Keepa fallback for fast portal-only testing")
     parser.add_argument("--run-pipeline", action="store_true")
@@ -816,123 +705,134 @@ def main() -> None:
                     added += 1
             return added
 
-        # 1. Fast paginated Shopify JSON endpoints across all collections
+        # 1. Discover /brand/<slug> URLs from /sitemap.xml
         sess = requests.Session()
-        sess.headers.update({"User-Agent": USER_AGENT, "Accept": "application/json, text/html"})
+        sess.headers.update({"User-Agent": USER_AGENT, "Accept": "text/html,application/json"})
         req_proxies = get_requests_proxies()
         if req_proxies:
             sess.proxies.update(req_proxies)
             logger.info("Using proxy for requests session.")
-        shopify_rows = fetch_shopify_catalog_endpoints(
-            sess, blocked=blocked, max_items=args.max_items, max_pages_per_collection=args.max_pages
-        )
-        _add_records(shopify_rows)
+        brand_urls = discover_brand_urls_from_sitemap(sess)
 
-        # 2. Authenticated Chromium category & search fallback (captures B2B tier pricing + XHR JSON)
-        if len(records_by_key) < args.max_items:
-            try:
-                from playwright.sync_api import sync_playwright
-                with sync_playwright() as p:
-                    launch_kwargs: Dict[str, Any] = {
-                        "headless": True,
-                        "args": [
-                            "--no-sandbox",
-                            "--disable-dev-shm-usage",
-                            "--disable-http2",
-                            "--disable-blink-features=AutomationControlled",
-                        ],
-                    }
-                    proxy_cfg = get_playwright_proxy()
-                    if proxy_cfg:
-                        launch_kwargs["proxy"] = proxy_cfg
-                    browser = p.chromium.launch(**launch_kwargs)
-                    ctx = browser.new_context(
-                        user_agent=USER_AGENT,
-                        viewport={"width": 1366, "height": 900},
-                        locale="en-US",
-                        ignore_https_errors=True,
-                    )
-                    ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
-                    page = ctx.new_page()
+        # 2. Playwright: Authenticate at /account, load /catalog, and crawl /brand/<slug> pages
+        try:
+            from playwright.sync_api import sync_playwright
+            with sync_playwright() as p:
+                launch_kwargs: Dict[str, Any] = {
+                    "headless": True,
+                    "args": [
+                        "--no-sandbox",
+                        "--disable-dev-shm-usage",
+                        "--disable-http2",
+                        "--disable-blink-features=AutomationControlled",
+                    ],
+                }
+                proxy_cfg = get_playwright_proxy()
+                if proxy_cfg:
+                    launch_kwargs["proxy"] = proxy_cfg
+                browser = p.chromium.launch(**launch_kwargs)
+                ctx = browser.new_context(
+                    user_agent=USER_AGENT,
+                    viewport={"width": 1366, "height": 900},
+                    locale="en-US",
+                    ignore_https_errors=True,
+                )
+                ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
+                page = ctx.new_page()
 
-                    if DISTRIBUTOR_USER and DISTRIBUTOR_PASS:
-                        try:
-                            logger.info("Authenticating to Clearbrand portal (%s/account/login) as %s...", BASE_URL, DISTRIBUTOR_USER)
-                            login_resp = page.goto(f"{BASE_URL}/account/login", timeout=25000, wait_until="domcontentloaded")
-                            page.wait_for_timeout(1200)
-                            logger.info(
-                                "Login page HTTP %s | url=%s | title=%s",
-                                login_resp.status if login_resp else "None",
+                def _on_response(resp) -> None:
+                    try:
+                        ct = (resp.headers.get("content-type") or "").lower()
+                        if "json" not in ct or resp.status >= 400:
+                            return
+                        if any(k in resp.url.lower() for k in ("api", "product", "catalog", "brand", "search", "inventory", "sku")):
+                            added = _add_records(extract_records_from_json_payload(resp.json(), blocked))
+                            if added > 0:
+                                logger.info("Intercepted +%d SKUs from %s | total=%d", added, resp.url[:90], len(records_by_key))
+                    except Exception:
+                        pass
+
+                page.on("response", _on_response)
+
+                if DISTRIBUTOR_USER and DISTRIBUTOR_PASS:
+                    try:
+                        logger.info("Authenticating at %s/account as %s...", BASE_URL, DISTRIBUTOR_USER)
+                        login_resp = page.goto(f"{BASE_URL}/account", timeout=25000, wait_until="domcontentloaded")
+                        page.wait_for_timeout(1500)
+                        logger.info(
+                            "Account page HTTP %s | url=%s | title=%s",
+                            login_resp.status if login_resp else "None",
+                            page.url,
+                            page.title(),
+                        )
+                        email_el = page.locator("input[type='email'], input[name*='email' i]").first
+                        pass_el = page.locator("input[type='password']").first
+                        if email_el.count() > 0 and pass_el.count() > 0:
+                            email_el.fill(DISTRIBUTOR_USER)
+                            pass_el.fill(DISTRIBUTOR_PASS)
+                            pass_el.press("Enter")
+                            page.wait_for_timeout(3500)
+                            logger.info("Login submitted; current URL: %s | title=%s", page.url, page.title())
+                        else:
+                            logger.warning(
+                                "Login form inputs NOT found (email=%d, pass=%d) on %s",
+                                email_el.count(),
+                                pass_el.count(),
                                 page.url,
-                                page.title(),
                             )
-                            email_el = page.locator("input[type='email'], input[name='customer[email]']").first
-                            pass_el = page.locator("input[type='password'], input[name='customer[password]']").first
-                            if email_el.count() > 0 and pass_el.count() > 0:
-                                email_el.fill(DISTRIBUTOR_USER)
-                                pass_el.fill(DISTRIBUTOR_PASS)
-                                pass_el.press("Enter")
-                                page.wait_for_timeout(3000)
-                                logger.info("Clearbrand login submitted; current URL: %s | title=%s", page.url, page.title())
-                            else:
-                                logger.warning(
-                                    "Login form inputs NOT found (email=%d, pass=%d) on %s",
-                                    email_el.count(),
-                                    pass_el.count(),
-                                    page.url,
-                                )
-                        except Exception as login_err:
-                            logger.warning("Clearbrand login notice: %s", login_err)
+                    except Exception as login_err:
+                        logger.warning("Clearbrand login notice: %s", login_err)
 
-                    def _on_response(resp) -> None:
-                        try:
-                            ct = (resp.headers.get("content-type") or "").lower()
-                            if "json" not in ct or resp.status >= 400:
-                                return
-                            if any(k in resp.url.lower() for k in ("product", "search", "catalog", "collection", "graphql", "algolia", "suggest")):
-                                added = _add_records(extract_records_from_json_payload(resp.json(), blocked))
-                                if added > 0:
-                                    logger.info("Intercepted +%d SKUs from Clearbrand JSON | total=%d", added, len(records_by_key))
-                        except Exception:
-                            pass
+                # Load /catalog first
+                try:
+                    cat_resp = page.goto(f"{BASE_URL}/catalog", timeout=30000, wait_until="domcontentloaded")
+                    page.wait_for_timeout(2000)
+                    cards, discovered_brands = harvest_rendered_cards(page.content(), blocked)
+                    added = _add_records(cards)
+                    for u in discovered_brands:
+                        if u not in brand_urls:
+                            brand_urls.append(u)
+                    logger.info(
+                        "Catalog /catalog: HTTP %s | cards=%d | added=%d | total_brand_urls=%d",
+                        cat_resp.status if cat_resp else "None",
+                        len(cards),
+                        added,
+                        len(brand_urls),
+                    )
+                except Exception as cat_exc:
+                    logger.warning("Catalog /catalog error: %s", cat_exc)
 
-                    page.on("response", _on_response)
-                    for term in SEARCH_TERMS:
-                        if len(records_by_key) >= args.max_items:
-                            break
-                        for pg in range(1, min(args.max_pages, 5) + 1):
-                            if len(records_by_key) >= args.max_items:
-                                break
-                            try:
-                                search_url = f"{BASE_URL}/search?q={quote_plus(term)}&page={pg}"
-                                resp = page.goto(search_url, timeout=25000, wait_until="domcontentloaded")
-                                if not resp or resp.status >= 400:
-                                    logger.warning(
-                                        "Search %s returned HTTP %s -> skipping term",
-                                        search_url,
-                                        resp.status if resp else "None",
-                                    )
-                                    break
-                                page.wait_for_timeout(1200)
-                                cards, pdp_urls = harvest_rendered_cards(page.content(), blocked)
-                                added = _add_records(cards)
-                                logger.info(
-                                    "Search '%s' p%d: HTTP %d | cards=%d | added=%d | pdp_links=%d",
-                                    term,
-                                    pg,
-                                    resp.status,
-                                    len(cards),
-                                    added,
-                                    len(pdp_urls),
-                                )
-                                if added == 0 and pg > 1:
-                                    break
-                            except Exception as search_exc:
-                                logger.warning("Search '%s' p%d error: %s", term, pg, search_exc)
-                                break
-                    browser.close()
-            except Exception as exc:
-                logger.warning("Playwright notice: %s", exc)
+                # Visit up to --max-pages non-blocked /brand/<slug> pages
+                visited = 0
+                for b_url in brand_urls:
+                    if len(records_by_key) >= args.max_items or visited >= args.max_pages:
+                        break
+                    slug = b_url.rstrip("/").split("/")[-1]
+                    b_guess = slug.replace("-", " ").upper()
+                    if is_blocked(b_guess, b_guess, blocked):
+                        continue
+                    visited += 1
+                    try:
+                        b_resp = page.goto(b_url, timeout=25000, wait_until="domcontentloaded")
+                        page.wait_for_timeout(1200)
+                        cards, _ = harvest_rendered_cards(page.content(), blocked, default_brand=b_guess)
+                        added = _add_records(cards)
+                        logger.info(
+                            "Brand %s (%d/%d): HTTP %s | cards=%d | added=%d | total=%d",
+                            slug,
+                            visited,
+                            args.max_pages,
+                            b_resp.status if b_resp else "None",
+                            len(cards),
+                            added,
+                            len(records_by_key),
+                        )
+                    except Exception as b_exc:
+                        logger.warning("Brand %s error: %s", slug, b_exc)
+
+                browser.close()
+        except Exception as exc:
+            logger.warning("Playwright notice: %s", exc)
 
         rows = list(records_by_key.values())[: args.max_items]
         save_catalog(rows)
@@ -942,7 +842,7 @@ def main() -> None:
         keepa_leads = 0
         if not args.skip_keepa:
             keepa_leads = run_clearbrand_keepa_finder(blocked, catalog_lookup, pages=args.keepa_pages)
-        logger.info("Clearbrand v3.6 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
+        logger.info("Clearbrand v3.7 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
 
         if len(rows) > 0 or keepa_leads > 0:
             for cmd in (
