@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
-AI Catalog Matcher (v1.0 - Free Tier 15 RPM + SP-API Keyword Fallback)
+AI Catalog Matcher (v1.1 - CLI + Free Tier 15 RPM + SP-API Keyword Fallback)
 GitHub path: tools/ai_catalog_matcher.py
 
-Solves missing UPCs for JB Tools (prefixed MPNs + HTML entities) and
-Atlantic Spice (house SKUs + glued shipping warnings) by:
-  1. Batching 10 rows per Gemini call to extract clean {brand, real_mpn, keywords}
-  2. Querying SP-API Catalog Items v2022-04-01 by keywords
-  3. Verifying exact matches with Gemini before writing ASINs to catalog_ingest_queue
+Solves missing UPCs / unmapped rows for Frontier Co-op, JB Tools, Atlantic Spice, etc. by:
+1. Batching 10 rows per Gemini call to extract clean {brand, real_mpn, keywords}
+2. Querying SP-API Catalog Items v2022-04-01 by keywords
+3. Verifying exact matches with Gemini before writing ASINs to catalog_ingest_queue
 """
 
+import argparse
 import html
 import json
 import os
@@ -97,8 +97,9 @@ def normalize_batch_with_gemini(client: genai.Client, rows: list) -> list:
 Normalize these wholesale distributor products into clean Amazon search queries.
 Rules:
 1. For JB TOOLS, strip internal SKU prefixes if the real manufacturer model/MPN is in the title (e.g., AHATF17CVT -> ATF17CVT, ALC40025 -> 40025).
-2. Remove shipping warnings, HTML noise, and fluff.
-3. Return ONLY valid JSON (no markdown fences) matching:
+2. For FRONTIER CO-OP, preserve exact brand, flavor/scent/herb name, and unit size/weight (e.g., "11 oz", "16 oz", "1 lb") — ignore case counts.
+3. Remove shipping warnings, HTML noise, and fluff.
+4. Return ONLY valid JSON (no markdown fences) matching:
 {{"items": [{{"id": 123, "brand": "Brand", "real_mpn": "MPN or empty", "keywords": "concise amazon search query"}}]}}
 
 Input:
@@ -153,7 +154,8 @@ For each distributor product below, pick the EXACT matching Amazon ASIN from its
 Rules:
 1. Return `asin: null` unless brand, model/MPN, product type, and pack size clearly match.
 2. Never invent an ASIN not present in `candidates`.
-3. Return ONLY valid JSON (no markdown fences):
+3. For FRONTIER CO-OP, reject any multi-pack/case listing if the distributor title is a single unit.
+4. Return ONLY valid JSON (no markdown fences):
 {{"matches": [{{"id": 123, "asin": "B0XXXXXXXX" or null, "reason": "short reason"}}]}}
 
 Input:
@@ -181,12 +183,12 @@ def run_matcher(vendors=("JB TOOLS", "ATLANTIC SPICE"), max_rows: int = 200):
     rows = conn.execute(f"""
         SELECT id, vendor, COALESCE(mpn, ''), COALESCE(title, ''), COALESCE(wholesale_cost, 0)
         FROM catalog_ingest_queue
-        WHERE vendor IN ({placeholders})
+        WHERE UPPER(vendor) IN ({placeholders})
           AND (asin IS NULL OR TRIM(asin) = '')
           AND title IS NOT NULL AND TRIM(title) != ''
         ORDER BY id ASC
         LIMIT ?
-    """, (*vendors, max_rows)).fetchall()
+    """, (*[v.upper() for v in vendors], max_rows)).fetchall()
 
     print(f"[INFO] Loaded {len(rows)} unmapped rows for {vendors}", flush=True)
     matched_total = 0
@@ -253,4 +255,18 @@ def run_matcher(vendors=("JB TOOLS", "ATLANTIC SPICE"), max_rows: int = 200):
 
 
 if __name__ == "__main__":
-    run_matcher()
+    parser = argparse.ArgumentParser(description="AI Catalog Matcher (Gemini + SP-API)")
+    parser.add_argument(
+        "--vendors",
+        nargs="+",
+        default=["JB TOOLS", "ATLANTIC SPICE"],
+        help='Vendors to match, e.g. --vendors "FRONTIER CO-OP"',
+    )
+    parser.add_argument(
+        "--max-rows",
+        type=int,
+        default=200,
+        help="Max unmapped rows to process in this run (default: 200)",
+    )
+    args = parser.parse_args()
+    run_matcher(vendors=tuple(args.vendors), max_rows=args.max_rows)
