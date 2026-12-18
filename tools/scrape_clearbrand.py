@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """
-tools/scrape_clearbrand.py (v4.3 — Per-Category Browser + Safe Pipe-Delimited Resume)
--------------------------------------------------------------------------------------
-Scrapes https://www.clearbranddistribution.com catalog pages and intercepted
-JSON API responses.
+tools/scrape_clearbrand.py (v4.4 — /buyer-login + /api/buyer-catalog + UPCs)
+----------------------------------------------------------------------------
+Scrapes https://www.clearbranddistribution.com using the real /buyer-login
+route and intercepts GET /api/buyer-catalog?asins=... JSON responses.
 
-Key Features in v4.3:
+Key Features in v4.4:
+  - Uses the verified /buyer-login route (instead of 404 /login).
+  - Extracts real UPCs, ASINs, brands, categories, and wholesale prices from
+    GET /api/buyer-catalog responses.
   - Relaunches a fresh Chromium browser context per category to prevent
     memory-related "Target page, context or browser has been closed" crashes.
   - Saves progress incrementally after every category to incoming/ and indexed/.
-  - Uses pipe-delimited (|) --categories flag so names with commas
-    (e.g., "Patio, Lawn & Garden") parse cleanly.
+  - Pipe-delimited (|) --categories flag for safe resumption.
 """
 
 import argparse
@@ -133,6 +135,15 @@ def is_blocked(brand: str, title: str, blocked: Set[str]) -> bool:
     return any(b and len(b) >= 4 and (b == b_up or b in t_up) for b in blocked)
 
 
+def normalize_upc(val: Any) -> str:
+    d = re.sub(r"\D", "", str(val or ""))
+    if len(d) == 11:
+        d = "0" + d
+    elif len(d) == 13 and d.startswith("0"):
+        d = d[1:]
+    return d if len(d) in (12, 13, 14) and len(set(d)) > 1 else ""
+
+
 def parse_price(val: Any) -> float:
     if isinstance(val, (int, float)):
         return float(val) if float(val) > 0 else 0.0
@@ -157,62 +168,56 @@ def parse_pack_qty(text: str) -> int:
     return 1
 
 
-def extract_records_from_json(payload: Any, blocked: Set[str]) -> List[Dict[str, Any]]:
+def extract_buyer_catalog_products(payload: Any, blocked: Set[str]) -> List[Dict[str, Any]]:
+    """Extract products from GET /api/buyer-catalog JSON payloads."""
     found: List[Dict[str, Any]] = []
+    products = payload.get("products", []) if isinstance(payload, dict) else []
+    if not isinstance(products, list):
+        return found
 
-    def _walk(node: Any, depth: int = 0) -> None:
-        if depth > 8:
-            return
-        if isinstance(node, list):
-            for item in node:
-                _walk(item, depth + 1)
-            return
+    for node in products:
         if not isinstance(node, dict):
-            return
-
-        asin_raw = node.get("asin") or node.get("ASIN") or node.get("mpn") or node.get("sku")
-        title_raw = node.get("title") or node.get("name") or node.get("description")
+            continue
+        asin = str(node.get("asin") or node.get("ASIN") or "").strip().upper()
+        asin_clean = re.sub(r"[^A-Z0-9]", "", asin)
+        title = re.sub(r"\s+", " ", str(node.get("title") or node.get("name") or "")).strip()
+        brand = str(node.get("brand") or "").strip()
         price_raw = (
             node.get("unit_cost")
             or node.get("wholesale_cost")
             or node.get("wholesalePrice")
+            or node.get("unitPrice")
+            or node.get("casePrice")
             or node.get("cost")
             or node.get("price")
         )
+        price = parse_price(price_raw)
+        if not asin_clean or not title or not (0.05 <= price <= 2000.0):
+            continue
+        if is_blocked(brand, title, blocked):
+            continue
 
-        if asin_raw and title_raw and price_raw is not None:
-            mpn = str(asin_raw).strip().upper()
-            mpn_clean = re.sub(r"[^A-Z0-9]", "", mpn)
-            price = parse_price(price_raw)
-            title = re.sub(r"\s+", " ", str(title_raw)).strip()
-            brand = str(node.get("brand") or node.get("brandName") or "").strip()
+        upc_norm = normalize_upc(node.get("upc") or node.get("gtin") or "")
+        try:
+            pack_qty = max(1, int(float(node.get("pack_qty") or node.get("caseQty") or node.get("unitsPerCase") or 0)))
+        except Exception:
+            pack_qty = parse_pack_qty(title)
+        unit_cost = round(price / pack_qty, 4) if pack_qty > 1 else round(price, 4)
 
-            if 0.05 <= price <= 2000.0 and mpn_clean and not is_blocked(brand, title, blocked):
-                try:
-                    pack_qty = max(1, int(float(node.get("pack_qty") or node.get("caseQty") or 0)))
-                except Exception:
-                    pack_qty = parse_pack_qty(title)
-                unit_cost = round(price / pack_qty, 4) if pack_qty > 1 else round(price, 4)
-                found.append({
-                    "vendor": "CLEARBRAND",
-                    "brand": brand,
-                    "mpn": mpn,
-                    "mpn_clean": mpn_clean,
-                    "upc_gtin14": "",
-                    "title": title[:180],
-                    "unit_cost": unit_cost,
-                    "pack_qty": pack_qty,
-                    "uom": str(unit_cost),
-                    "in_stock": "YES",
-                    "direct_url": f"{BASE_URL}/product?asin={mpn_clean}",
-                    "source_tab": "API",
-                })
-
-        for v in node.values():
-            if isinstance(v, (dict, list)):
-                _walk(v, depth + 1)
-
-    _walk(payload)
+        found.append({
+            "vendor": "CLEARBRAND",
+            "brand": brand,
+            "mpn": asin_clean,
+            "mpn_clean": asin_clean,
+            "upc_gtin14": upc_norm.zfill(14) if upc_norm else "",
+            "title": title[:180],
+            "unit_cost": unit_cost,
+            "pack_qty": pack_qty,
+            "uom": str(unit_cost),
+            "in_stock": "YES",
+            "direct_url": f"{BASE_URL}/product?asin={asin_clean}",
+            "source_tab": "API",
+        })
     return found
 
 
@@ -244,10 +249,10 @@ def save_catalog(rows: List[Dict[str, Any]]) -> None:
 
 def login_clearbrand(page) -> bool:
     if not CLEARBRAND_USER or not CLEARBRAND_PASS:
-        logger.warning("CLEARBRAND_USER / CLEARBRAND_PASS not set; attempting unauthenticated browse.")
+        logger.error("CLEARBRAND_USER / CLEARBRAND_PASS not set in .env.")
         return False
     try:
-        page.goto(f"{BASE_URL}/login", timeout=30000, wait_until="domcontentloaded")
+        page.goto(f"{BASE_URL}/buyer-login", timeout=30000, wait_until="domcontentloaded")
         page.wait_for_timeout(1500)
         email_el = page.locator("input[type='email'], input[name*='email' i], input[name*='user' i]").first
         pass_el = page.locator("input[type='password']").first
@@ -256,8 +261,8 @@ def login_clearbrand(page) -> bool:
             pass_el.fill(CLEARBRAND_PASS)
             pass_el.press("Enter")
             page.wait_for_timeout(4000)
-            logger.info("Submitted Clearbrand login; landed on %s", page.url)
-            return True
+            logger.info("Submitted /buyer-login; landed on %s", page.url)
+            return "/account" in page.url or "/buyer-login" not in page.url
     except Exception as exc:
         logger.warning("Login attempt error: %s", exc)
     return False
@@ -289,19 +294,23 @@ def scrape_category(
             ignore_https_errors=True,
         )
         page = ctx.new_page()
-        login_clearbrand(page)
+
+        if not login_clearbrand(page):
+            logger.warning("Clearbrand /buyer-login failed for category '%s'; skipping.", cat)
+            browser.close()
+            return
 
         page_added = 0
+        raw_api_count = 0
 
         def _on_response(resp) -> None:
-            nonlocal page_added
+            nonlocal page_added, raw_api_count
             try:
-                if "clearbranddistribution.com" not in resp.url or resp.status != 200:
+                if "/api/buyer-catalog" not in resp.url or resp.status != 200:
                     return
-                ct = (resp.headers.get("content-type") or "").lower()
-                if "json" not in ct:
-                    return
-                for rec in extract_records_from_json(resp.json(), blocked):
+                payload = resp.json()
+                raw_api_count += len(payload.get("products", [])) if isinstance(payload, dict) else 0
+                for rec in extract_buyer_catalog_products(payload, blocked):
                     if len(records_by_asin) >= max_items:
                         break
                     k = rec["mpn_clean"]
@@ -318,20 +327,22 @@ def scrape_category(
                 if len(records_by_asin) >= max_items:
                     break
                 page_added = 0
+                raw_api_count = 0
                 url = f"{BASE_URL}/catalog?category={quote_plus(cat)}&page={pg}"
                 try:
                     resp = page.goto(url, timeout=30000, wait_until="domcontentloaded")
-                    page.wait_for_timeout(1800)
+                    page.wait_for_timeout(2200)
                     status = resp.status if resp else 0
                     logger.info(
-                        "Category '%s' p%d: HTTP %s | api_clean=+%d | total=%d",
+                        "Category '%s' p%d: HTTP %s | api_raw=%d | api_clean=+%d | total=%d",
                         cat,
                         pg,
                         status,
+                        raw_api_count,
                         page_added,
                         len(records_by_asin),
                     )
-                    if status == 404:
+                    if status == 404 or (raw_api_count == 0 and pg > 1):
                         break
                 except Exception as exc:
                     logger.warning("Category '%s' p%d error: %s", cat, pg, exc)
@@ -341,7 +352,7 @@ def scrape_category(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Clearbrand Scraper v4.3 (Per-Category Browser)")
+    parser = argparse.ArgumentParser(description="Clearbrand Scraper v4.4 (/buyer-login + /api/buyer-catalog)")
     parser.add_argument("--max-items", type=int, default=50000)
     parser.add_argument("--max-pages", type=int, default=200, help="Max pages per category")
     parser.add_argument(
@@ -373,12 +384,11 @@ def main() -> None:
             if len(records_by_asin) >= args.max_items:
                 break
             scrape_category(cat, args.max_pages, args.max_items, blocked, records_by_asin)
-            # Save incrementally after every category
             save_catalog(list(records_by_asin.values()))
 
         rows = list(records_by_asin.values())[: args.max_items]
         save_catalog(rows)
-        logger.info("Clearbrand v4.3 complete: clean_portal_skus=%d", len(rows))
+        logger.info("Clearbrand v4.4 complete: clean_portal_skus=%d", len(rows))
 
         if rows:
             for cmd in (
