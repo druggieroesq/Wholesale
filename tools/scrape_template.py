@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
 """
-tools/scrape_template.py (v3.4 — Ingest Hygiene + Direct SP-API UPC Hook + KeepaClient v2.0)
----------------------------------------------------------------------------------------------
+tools/scrape_template.py (v3.5 — Universal SP-API UPC Hook + Ingest Hygiene + KeepaClient v2.0)
+------------------------------------------------------------------------------------------------
 Standardized template for newly approved wholesale/B2B distributor scrapers:
 - Reads shared global `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS` first, with optional
   vendor-specific `<VENDOR>_USER` / `<VENDOR>_PASS` fallback.
 - Provides `get_playwright_proxy()` for optional `RESIDENTIAL_PROXY` / `PLAYWRIGHT_PROXY`
   support and a `REQUIRES_RESIDENTIAL_PROXY` flag to skip Akamai/Imperva-blocked portals.
-- Built-in ingest hygiene: `html.unescape()`, shipping-warning stripping, and UPC normalization.
+- Built-in ingest hygiene: `html.unescape()`, shipping-warning stripping, MPN prefix stripping,
+  and 12/13/14-digit UPC normalization.
 - Uses shared `tools/keepa_client.py` (`KeepaClient` v2.0, `min_tokens_floor=5`, `pace_sleep_sec=15`).
 - Enforces NFD-normalized IP blocklist (`permanent_blocks` + structured entries) and <= 10.0 lb ceiling.
 - Writes normalized CSV and Parquet files (`<Vendor>_Catalog.csv`, `<vendor_prefix>_normalized.csv/.parquet`)
   to `incoming/` and `indexed/` with canonical `mpn_clean`, `upc_gtin14`, `unit_cost`, and `pack_qty` columns.
 - Registers every SKU into SQLite `catalog_ingest_queue` (WAL + 60s busy_timeout + ISO-8601 UTC).
-- Automatically triggers zero-Gemini SP-API UPC batch matching before optional daemon/sheet sync.
+- Automatically triggers universal zero-Gemini `tools/spapi_upc_matcher.py --vendors <VENDOR_NAME>`
+  before optional cross-catalog daemon and 75-row sheet sync.
 """
 
 import argparse
@@ -146,7 +148,7 @@ def get_distributor_credentials(vendor_env_prefix: str = VENDOR_PREFIX) -> Tuple
 
 
 def clean_title(text: Any) -> str:
-    """v3.4 ingest hygiene: unescape HTML entities and strip glued shipping warnings."""
+    """Ingest hygiene: unescape HTML entities and strip glued shipping warnings."""
     t = html.unescape(str(text or ""))
     t = re.sub(r"May melt during shipment.*$", "", t, flags=re.IGNORECASE)
     t = re.sub(r"Ships? (?:in|from) (?:cool|cold|refrigerated).*$", "", t, flags=re.IGNORECASE)
@@ -405,8 +407,13 @@ def run_ingestion(
 
         if not skip_pipeline and (run_pipeline or len(records) > 0):
             pipeline_cmds = [
-                # 1. Zero-Gemini SP-API UPC batch matcher first
-                [sys.executable, str(ROOT_DIR / "tools" / "frontier_upc_matcher.py"), "--max-rows", "8500"],
+                # 1. Zero-Gemini universal SP-API UPC batch matcher scoped to this distributor
+                [
+                    sys.executable,
+                    str(ROOT_DIR / "tools" / "spapi_upc_matcher.py"),
+                    "--vendors", VENDOR_NAME,
+                    "--max-rows", "8500",
+                ],
                 # 2. Cross-catalog matcher daemon fallback
                 [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
                 # 3. Sheet sync
@@ -426,10 +433,10 @@ def run_ingestion(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=f"{VENDOR_DISPLAY} Catalog Scraper v3.4")
+    parser = argparse.ArgumentParser(description=f"{VENDOR_DISPLAY} Catalog Scraper v3.5")
     parser.add_argument("--max-items", type=int, default=0, help="Max items to harvest (0 = full catalog)")
     parser.add_argument("--inbound-per-unit", type=float, default=0.35, help="Estimated inbound shipping/prep per unit")
-    parser.add_argument("--run-pipeline", action="store_true", help="Run SP-API UPC matcher, daemon, and 75-row sheet sync")
+    parser.add_argument("--run-pipeline", action="store_true", help="Run universal SP-API UPC matcher, daemon, and 75-row sheet sync")
     parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape and enqueue to SQLite (skip matcher/sheet sync)")
     args = parser.parse_args()
 
