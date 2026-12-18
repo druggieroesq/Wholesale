@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """
-tools/grainger_lead_matcher.py (v2.5 — Universal Credentials + Storefront Crawl + Real Catalog COGS + Keepa Discovery)
-----------------------------------------------------------------------------------------------------------------------
+tools/grainger_lead_matcher.py (v2.6 — Proxy Support + 13-Digit GTIN Fix + --skip-sheet)
+----------------------------------------------------------------------------------------
 Unified Grainger Industrial & MRO Catalog Matcher & Scraper:
-- Authenticates to Grainger (`grainger.com`) using universal `DISTRIBUTOR_USER` and `DISTRIBUTOR_PASS`
-  environment variables (with optional `GRAINGER_USER` / `GRAINGER_PASS` fallback) in HTTP/1.1 Chromium,
-  harvests live MRO SKUs via XHR JSON interception + DOM cards, and persists them to
+- Authenticates to Grainger (`grainger.com`) using universal `DISTRIBUTOR_USER` and
+  `DISTRIBUTOR_PASS` environment variables (with optional `GRAINGER_USER` / `GRAINGER_PASS`
+  fallback) in HTTP/1.1 Chromium with optional `RESIDENTIAL_PROXY` / `PLAYWRIGHT_PROXY`.
+- Harvests live MRO SKUs via XHR JSON interception + DOM cards, and persists them to
   `grainger_parsed_cache.db`, `Grainger_Catalog.csv`, and `grainger_normalized.csv/.parquet`.
 - Consolidates fragmented `GRAINGER (<SKU>)` rows into unified `GRAINGER` and promotes legacy
   `VERIFY_GRAINGER_CART` rows to `MANUAL_REVIEW`.
 - Matches verified Grainger catalog SKUs against `candidate_cache` and runs Keepa Reverse-MRO
   discovery across core Grainger brands at inclusive distributor-tab thresholds (`>= 30 u/mo`,
-  `>= $2.50/u` net, `>= $100.00/mo` rotational pool), syncing leads to Google Sheets.
+  `>= $2.50/u` net, `>= $100.00/mo` rotational pool), optionally syncing leads to Google Sheets.
 """
 
 import argparse
@@ -28,7 +29,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
-from urllib.parse import quote_plus, urljoin
+from urllib.parse import quote_plus, urlparse
 
 import pandas as pd
 import requests
@@ -47,7 +48,7 @@ MIN_VERIFIED_PROFIT_POOL = 100.00
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] GraingerMatcher: %(message)s"
+    format="%(asctime)s [%(levelname)s] GraingerMatcher: %(message)s",
 )
 logger = logging.getLogger("GraingerMatcher")
 
@@ -86,10 +87,7 @@ WEBHOOK_URL = os.getenv(
     "SHEET_WEBHOOK_URL",
     os.getenv(
         "BUY_LIST_WEBHOOK_URL",
-        os.getenv(
-            "WEBHOOK_URL",
-            "https://script.google.com/macros/s/AKfycbwwRsM3DWfYtE0D_Tr6cmayvo-twV8gXMLo0MzT8bvqbqsIRFbWIJpoQRW7TzDcxR9Y/exec",
-        ),
+        os.getenv("WEBHOOK_URL", ""),
     ),
 ).strip()
 
@@ -150,8 +148,25 @@ NOISE_TOKENS: Set[str] = {
     "3POLE", "2POLE", "1POLE", "HEAVY", "DUTY", "STEEL", "BLACK", "WHITE",
     "UNIVERSAL", "STANDARD", "REPLACEMENT", "PREMIUM", "INDUSTRIAL",
     "SERIES", "PACK", "CASE", "SIZE", "TYPE", "GRADE", "CLASS",
-    "16OZ", "32OZ", "12OZ", "24OZ", "10PK", "12PK", "24PK", "100PK"
+    "16OZ", "32OZ", "12OZ", "24OZ", "10PK", "12PK", "24PK", "100PK",
 }
+
+
+def get_playwright_proxy() -> Optional[Dict[str, str]]:
+    """Build a Playwright proxy config dict from RESIDENTIAL_PROXY / PLAYWRIGHT_PROXY."""
+    raw = (os.getenv("RESIDENTIAL_PROXY") or os.getenv("PLAYWRIGHT_PROXY") or "").strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = f"http://{raw}"
+    parsed = urlparse(raw)
+    if not parsed.hostname or not parsed.port:
+        return None
+    cfg: Dict[str, str] = {"server": f"{parsed.scheme or 'http'}://{parsed.hostname}:{parsed.port}"}
+    if parsed.username and parsed.password:
+        cfg["username"] = parsed.username
+        cfg["password"] = parsed.password
+    return cfg
 
 
 def clean_alnum(val: Any) -> str:
@@ -161,9 +176,12 @@ def clean_alnum(val: Any) -> str:
 
 
 def normalize_upc(val: Any) -> str:
+    """Normalize 11-digit, 12-digit, 13-digit (leading zero GTIN/EAN), or 14-digit codes."""
     d = re.sub(r"\D", "", str(val or ""))
     if len(d) == 11:
         d = "0" + d
+    elif len(d) == 13 and d.startswith("0"):
+        d = d[1:]
     return d if len(d) in (12, 13, 14) and len(set(d)) > 1 else ""
 
 
@@ -250,9 +268,24 @@ def extract_grainger_json_items(payload: Any, blocked: Set[str]) -> List[Dict[st
         if not isinstance(node, dict):
             return
 
-        item_num_raw = node.get("itemNumber") or node.get("graingerItemNumber") or node.get("sku") or node.get("productId")
-        mpn_raw = node.get("manufacturerPartNumber") or node.get("mfrPartNumber") or node.get("mpn") or item_num_raw
-        title_raw = node.get("description") or node.get("shortDescription") or node.get("title") or node.get("name")
+        item_num_raw = (
+            node.get("itemNumber")
+            or node.get("graingerItemNumber")
+            or node.get("sku")
+            or node.get("productId")
+        )
+        mpn_raw = (
+            node.get("manufacturerPartNumber")
+            or node.get("mfrPartNumber")
+            or node.get("mpn")
+            or item_num_raw
+        )
+        title_raw = (
+            node.get("description")
+            or node.get("shortDescription")
+            or node.get("title")
+            or node.get("name")
+        )
         price_raw = (
             node.get("customerPrice")
             or node.get("contractPrice")
@@ -266,9 +299,19 @@ def extract_grainger_json_items(payload: Any, blocked: Set[str]) -> List[Dict[st
             mpn = str(mpn_raw or item_num).strip().upper()
             mpn_alnum = clean_alnum(mpn)
             title = re.sub(r"\s+", " ", str(title_raw)).strip()
-            brand = str(node.get("brand") or node.get("brandName") or node.get("manufacturer") or (title.split()[0] if title else "")).strip()
+            brand = str(
+                node.get("brand")
+                or node.get("brandName")
+                or node.get("manufacturer")
+                or (title.split()[0] if title else "")
+            ).strip()
             price = safe_float(price_raw)
-            if is_valid_mpn(mpn_alnum) and len(title) >= 5 and 0.50 <= price <= 1500.0 and not is_blocked(brand, title, blocked):
+            if (
+                is_valid_mpn(mpn_alnum)
+                and len(title) >= 5
+                and 0.50 <= price <= 1500.0
+                and not is_blocked(brand, title, blocked)
+            ):
                 qty = parse_pack_qty(title)
                 unit_cost = round(price / qty, 4) if qty > 1 else round(price, 4)
                 upc = normalize_upc(node.get("upc") or node.get("gtin") or "")
@@ -290,7 +333,11 @@ def extract_grainger_json_items(payload: Any, blocked: Set[str]) -> List[Dict[st
                     "pack_qty": qty,
                     "case_qty": qty,
                     "in_stock": "YES",
-                    "direct_url": f"{BASE_URL}/product/{item_num}" if item_num else f"{BASE_URL}/search?searchQuery={quote_plus(mpn)}",
+                    "direct_url": (
+                        f"{BASE_URL}/product/{item_num}"
+                        if item_num
+                        else f"{BASE_URL}/search?searchQuery={quote_plus(mpn)}"
+                    ),
                 })
 
         for v in node.values():
@@ -303,18 +350,27 @@ def extract_grainger_json_items(payload: Any, blocked: Set[str]) -> List[Dict[st
 
 def harvest_grainger_portal_and_persist(blocked: Set[str], max_pages: int = 4) -> List[Dict[str, Any]]:
     records_by_key: Dict[str, Dict[str, Any]] = {}
+    proxy_cfg = get_playwright_proxy()
+    if proxy_cfg:
+        logger.info("Using Playwright proxy: %s", proxy_cfg["server"])
+
     try:
         from playwright.sync_api import sync_playwright
+
+        launch_kwargs: Dict[str, Any] = {
+            "headless": True,
+            "args": [
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-http2",
+                "--disable-blink-features=AutomationControlled",
+            ],
+        }
+        if proxy_cfg:
+            launch_kwargs["proxy"] = proxy_cfg
+
         with sync_playwright() as p:
-            browser = p.chromium.launch(
-                headless=True,
-                args=[
-                    "--no-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--disable-http2",
-                    "--disable-blink-features=AutomationControlled",
-                ],
-            )
+            browser = p.chromium.launch(**launch_kwargs)
             ctx = browser.new_context(
                 user_agent=USER_AGENT,
                 viewport={"width": 1366, "height": 900},
@@ -329,7 +385,10 @@ def harvest_grainger_portal_and_persist(blocked: Set[str], max_pages: int = 4) -
                     ct = (resp.headers.get("content-type") or "").lower()
                     if "json" not in ct or resp.status >= 400:
                         return
-                    if any(k in resp.url.lower() for k in ("search", "product", "catalog", "plp", "sku", "price", "graphql")):
+                    if any(
+                        k in resp.url.lower()
+                        for k in ("search", "product", "catalog", "plp", "sku", "price", "graphql")
+                    ):
                         for rec in extract_grainger_json_items(resp.json(), blocked):
                             k = f"{rec['mpn_clean']}::{rec['title'][:55]}"
                             if k not in records_by_key:
@@ -349,7 +408,9 @@ def harvest_grainger_portal_and_persist(blocked: Set[str], max_pages: int = 4) -
                     logger.info("Authenticating to Grainger B2B portal as %s...", DISTRIBUTOR_USER)
                     page.goto(f"{BASE_URL}/login", timeout=30000, wait_until="domcontentloaded")
                     page.wait_for_timeout(1500)
-                    user_el = page.locator("input[type='text'], input[type='email'], input[name*='user' i], input[name*='email' i]").first
+                    user_el = page.locator(
+                        "input[type='text'], input[type='email'], input[name*='user' i], input[name*='email' i]"
+                    ).first
                     pass_el = page.locator("input[type='password']").first
                     if user_el.count() > 0 and pass_el.count() > 0:
                         user_el.fill(DISTRIBUTOR_USER)
@@ -373,11 +434,19 @@ def harvest_grainger_portal_and_persist(blocked: Set[str], max_pages: int = 4) -
                         page.wait_for_timeout(1800)
                         soup = BeautifulSoup(page.content(), "html.parser")
                         before = len(records_by_key)
-                        for card in soup.select("[data-item-number], [data-sku], .product-card, .search-result-item, article"):
+                        for card in soup.select(
+                            "[data-item-number], [data-sku], .product-card, .search-result-item, article"
+                        ):
                             txt = card.get_text(" ", strip=True)
                             m_item = re.search(r"(?:Item\s*#)\s*:?\s*([A-Z0-9]{4,8})", txt, re.I)
-                            item_num = clean_alnum(card.get("data-item-number") or (m_item.group(1) if m_item else ""))
-                            m_mpn = re.search(r"(?:Mfr\.?\s*Model\s*#|Model\s*#|MPN)\s*:?\s*([A-Z0-9\-]{3,25})", txt, re.I)
+                            item_num = clean_alnum(
+                                card.get("data-item-number") or (m_item.group(1) if m_item else "")
+                            )
+                            m_mpn = re.search(
+                                r"(?:Mfr\.?\s*Model\s*#|Model\s*#|MPN)\s*:?\s*([A-Z0-9\-]{3,25})",
+                                txt,
+                                re.I,
+                            )
                             mpn = (m_mpn.group(1) if m_mpn else item_num).strip().upper()
                             mpn_alnum = clean_alnum(mpn)
                             m_price = re.search(r"\$(\d[\d,]*\.\d{2})", txt)
@@ -386,7 +455,11 @@ def harvest_grainger_portal_and_persist(blocked: Set[str], max_pages: int = 4) -
                                 title = t_el.get_text(" ", strip=True)
                                 brand = title.split()[0] if title else ""
                                 price = safe_float(m_price.group(1))
-                                if is_valid_mpn(mpn_alnum) and 0.50 <= price <= 1500.0 and not is_blocked(brand, title, blocked):
+                                if (
+                                    is_valid_mpn(mpn_alnum)
+                                    and 0.50 <= price <= 1500.0
+                                    and not is_blocked(brand, title, blocked)
+                                ):
                                     qty = parse_pack_qty(title)
                                     unit_cost = round(price / qty, 4) if qty > 1 else round(price, 4)
                                     k = f"{mpn_alnum}::{title[:55]}"
@@ -409,7 +482,11 @@ def harvest_grainger_portal_and_persist(blocked: Set[str], max_pages: int = 4) -
                                             "pack_qty": qty,
                                             "case_qty": qty,
                                             "in_stock": "YES",
-                                            "direct_url": f"{BASE_URL}/product/{item_num}" if item_num else f"{BASE_URL}/search?searchQuery={quote_plus(mpn)}",
+                                            "direct_url": (
+                                                f"{BASE_URL}/product/{item_num}"
+                                                if item_num
+                                                else f"{BASE_URL}/search?searchQuery={quote_plus(mpn)}"
+                                            ),
                                         }
                         if len(records_by_key) == before and pg > 1:
                             break
@@ -428,7 +505,9 @@ def harvest_grainger_portal_and_persist(blocked: Set[str], max_pages: int = 4) -
                 dfs.append(pd.read_parquet(GRAINGER_NORM_PQ))
             except Exception:
                 pass
-        df = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["mpn_clean", "title"], keep="first")
+        df = pd.concat(dfs, ignore_index=True).drop_duplicates(
+            subset=["mpn_clean", "title"], keep="first"
+        )
         for p in (GRAINGER_INCOMING_CSV, GRAINGER_CSV_PATH, GRAINGER_NORM_CSV):
             df.to_csv(p, index=False)
         try:
@@ -449,7 +528,8 @@ def harvest_grainger_portal_and_persist(blocked: Set[str], max_pages: int = 4) -
         """)
         for r in rows:
             gconn.execute(
-                "INSERT OR REPLACE INTO grainger_items (item_number, mpn, brand, description, wholesale_cost) VALUES (?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO grainger_items "
+                "(item_number, mpn, brand, description, wholesale_cost) VALUES (?, ?, ?, ?, ?)",
                 (r["item_number"], r["mpn_clean"], r["brand"], r["title"], float(r["unit_cost"])),
             )
         gconn.commit()
@@ -509,7 +589,7 @@ def normalize_existing_grainger_vendors(conn: sqlite3.Connection) -> int:
     """, (datetime.now(timezone.utc).isoformat(),))
     promoted_cart = cur.rowcount
     if promoted_cart > 0:
-        logger.info(f"Promoted {promoted_cart} Grainger VERIFY_GRAINGER_CART rows to MANUAL_REVIEW.")
+        logger.info("Promoted %d Grainger VERIFY_GRAINGER_CART rows to MANUAL_REVIEW.", promoted_cart)
 
     conn.commit()
     return updated + promoted_cart
@@ -522,11 +602,13 @@ def load_clean_grainger_index() -> Dict[str, List[dict]]:
         try:
             gconn = sqlite3.connect(str(GRAINGER_DB_PATH))
             gconn.row_factory = sqlite3.Row
-            for r in gconn.execute("SELECT item_number, mpn, brand, description, wholesale_cost FROM grainger_items"):
+            for r in gconn.execute(
+                "SELECT item_number, mpn, brand, description, wholesale_cost FROM grainger_items"
+            ):
                 raw_records.append(dict(r))
             gconn.close()
         except Exception as e:
-            logger.warning(f"Error reading grainger_parsed_cache.db: {e}")
+            logger.warning("Error reading grainger_parsed_cache.db: %s", e)
 
     if not raw_records and GRAINGER_CSV_PATH.exists():
         try:
@@ -534,7 +616,7 @@ def load_clean_grainger_index() -> Dict[str, List[dict]]:
                 for r in csv.DictReader(f):
                     raw_records.append(r)
         except Exception as e:
-            logger.warning(f"Error reading Grainger_Catalog.csv: {e}")
+            logger.warning("Error reading Grainger_Catalog.csv: %s", e)
 
     by_mpn: Dict[str, List[dict]] = {}
     seen_pairs: Set[tuple] = set()
@@ -564,7 +646,7 @@ def load_clean_grainger_index() -> Dict[str, List[dict]]:
             "wholesale_cost": round(cost, 2),
         })
 
-    logger.info(f"Loaded {len(seen_pairs):,} priced Grainger catalog SKUs across {len(by_mpn):,} unique MPNs.")
+    logger.info("Loaded %d priced Grainger catalog SKUs across %d unique MPNs.", len(seen_pairs), len(by_mpn))
     return by_mpn
 
 
@@ -586,7 +668,13 @@ def keepa_request_with_retry(
     for attempt in range(1, 16):
         try:
             if method == "POST":
-                resp = requests.post(url, params=params, json=json_body, headers={"Content-Type": "application/json"}, timeout=45)
+                resp = requests.post(
+                    url,
+                    params=params,
+                    json=json_body,
+                    headers={"Content-Type": "application/json"},
+                    timeout=45,
+                )
             else:
                 resp = requests.get(url, params=params, timeout=35)
         except Exception:
@@ -646,7 +734,12 @@ def run_grainger_keepa_finder(blocked: Set[str], pages: int = 2) -> int:
                 json_body=selection,
             )
             batch = [str(a).strip().upper() for a in (data.get("asinList") or []) if a]
-            logger.info("[GRAINGER-KEEPA-FINDER] Matched %s total ASINs (page %d: %d)", data.get("totalResults", len(batch)), page, len(batch))
+            logger.info(
+                "[GRAINGER-KEEPA-FINDER] Matched %s total ASINs (page %d: %d)",
+                data.get("totalResults", len(batch)),
+                page,
+                len(batch),
+            )
             candidate_asins.extend(batch)
             if len(batch) < 400:
                 break
@@ -665,7 +758,13 @@ def run_grainger_keepa_finder(blocked: Set[str], pages: int = 2) -> int:
             payload = keepa_request_with_retry(
                 "GET",
                 "https://api.keepa.com/product",
-                params={"key": KEEPA_API_KEY, "domain": 1, "asin": ",".join(chunk), "stats": 90, "history": 0},
+                params={
+                    "key": KEEPA_API_KEY,
+                    "domain": 1,
+                    "asin": ",".join(chunk),
+                    "stats": 90,
+                    "history": 0,
+                },
             )
         except Exception:
             continue
@@ -678,20 +777,37 @@ def run_grainger_keepa_finder(blocked: Set[str], pages: int = 2) -> int:
                 continue
             seen.add(asin)
             mpn = str(prod.get("partNumber") or prod.get("model") or "").strip()
-            upc = next((normalize_upc(c) for fld in ("upcList", "eanList") for c in (prod.get(fld) or []) if normalize_upc(c)), "")
+            upc = next(
+                (normalize_upc(c) for fld in ("upcList", "eanList") for c in (prod.get(fld) or []) if normalize_upc(c)),
+                "",
+            )
             if round((prod.get("packageWeight") or prod.get("itemWeight") or 0) / 453.592, 2) > 10.0:
                 continue
 
             stats = prod.get("stats") or {}
             current, avg90 = stats.get("current") or [], stats.get("avg90") or []
-            bb_c = next((current[idx] for idx in (18, 10, 1, 0) if len(current) > idx and current[idx] and current[idx] > 0), 0)
-            a90_c = next((avg90[idx] for idx in (18, 10, 1, 0) if len(avg90) > idx and avg90[idx] and avg90[idx] > 0), bb_c)
-            bb = min(round(bb_c / 100.0, 2), round(a90_c / 100.0, 2)) if a90_c > 0 else round(bb_c / 100.0, 2)
+            bb_c = next(
+                (current[idx] for idx in (18, 10, 1, 0) if len(current) > idx and current[idx] and current[idx] > 0),
+                0,
+            )
+            a90_c = next(
+                (avg90[idx] for idx in (18, 10, 1, 0) if len(avg90) > idx and avg90[idx] and avg90[idx] > 0),
+                bb_c,
+            )
+            bb = (
+                min(round(bb_c / 100.0, 2), round(a90_c / 100.0, 2))
+                if a90_c > 0
+                else round(bb_c / 100.0, 2)
+            )
             if bb < 13.50:
                 continue
 
-            fba, fbm = max(0, int(stats.get("offerCountFBA") or 0)), max(0, int(stats.get("offerCountFBM") or 0))
-            total_sellers = max(fba + fbm, int(current[11] if len(current) > 11 and current[11] and current[11] > 0 else 0))
+            fba = max(0, int(stats.get("offerCountFBA") or 0))
+            fbm = max(0, int(stats.get("offerCountFBM") or 0))
+            total_sellers = max(
+                fba + fbm,
+                int(current[11] if len(current) > 11 and current[11] and current[11] > 0 else 0),
+            )
             if total_sellers < 2 or not ((fba == 0 and fbm >= 2) or (1 <= fba <= 7)):
                 continue
 
@@ -738,7 +854,10 @@ def run_grainger_keepa_finder(blocked: Set[str], pages: int = 2) -> int:
                 "mpn": mpn,
                 "upc": upc,
                 "direct_url": gr_url,
-                "notes": f"Est. Wholesale COGS ${landed_cogs:.2f} (Verify Grainger Quote) ({roi_pct:.1f}% ROI) | UPC: {upc or 'N/A'} | MPN: {mpn or 'N/A'} | {gr_url}",
+                "notes": (
+                    f"Est. Wholesale COGS ${landed_cogs:.2f} (Verify Grainger Quote) "
+                    f"({roi_pct:.1f}% ROI) | UPC: {upc or 'N/A'} | MPN: {mpn or 'N/A'} | {gr_url}"
+                ),
             })
         time.sleep(1.5)
 
@@ -765,6 +884,8 @@ def run_grainger_keepa_finder(blocked: Set[str], pages: int = 2) -> int:
 
 def post_grainger_leads(leads: List[Dict[str, Any]]) -> None:
     if not WEBHOOK_URL or not leads:
+        if not WEBHOOK_URL:
+            logger.info("SHEET_WEBHOOK_URL not set; skipping Google Sheets webhook push.")
         return
     s_lock = open(WEBHOOK_LOCK, "w")
     try:
@@ -799,7 +920,7 @@ def post_grainger_leads(leads: List[Dict[str, Any]]) -> None:
             pass
 
 
-def run_grainger_matcher() -> int:
+def run_grainger_matcher(skip_sheet: bool = False) -> int:
     lock_fp = open(MATCHER_LOCK, "w")
     try:
         fcntl.flock(lock_fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -862,7 +983,10 @@ def run_grainger_matcher() -> int:
                     continue
 
                 prev_vendor = existing_deals.get(asin, "")
-                if prev_vendor in ("CONTARMARKET", "PRIME NATIONAL", "MSC DIRECT", "MIDLAND METAL", "BCI", "FRONTIER", "CONTOUR", "AFFIRMA", "MARLO BEAUTY SUPPLY", "ZORO"):
+                if prev_vendor in (
+                    "CONTARMARKET", "PRIME NATIONAL", "MSC DIRECT", "MIDLAND METAL",
+                    "BCI", "FRONTIER", "CONTOUR", "AFFIRMA", "MARLO BEAUTY SUPPLY", "ZORO",
+                ):
                     continue
 
                 brand = str(row["brand"] or "").strip()
@@ -913,7 +1037,10 @@ def run_grainger_matcher() -> int:
 
                 item_num = chosen["item_number"]
                 raw_cost = chosen["wholesale_cost"]
-                cogs = round(raw_cost * amz_pack if (amz_pack > 1 and raw_cost * amz_pack < bb * 0.72) else raw_cost, 2)
+                cogs = round(
+                    raw_cost * amz_pack if (amz_pack > 1 and raw_cost * amz_pack < bb * 0.72) else raw_cost,
+                    2,
+                )
                 if cogs <= 0.50 or cogs >= bb:
                     continue
 
@@ -938,8 +1065,15 @@ def run_grainger_matcher() -> int:
                 deal_status = "READY_TO_BUY" if g_stat in ("UNRESTRICTED", "AUTO_UNGATED") else "ACTIVE"
 
                 search_key = matched_mpn or raw_mpn or title[:35]
-                direct_url = f"https://www.grainger.com/product/{item_num}" if item_num else f"https://www.grainger.com/search?searchQuery={search_key}"
-                notes = f"[GRAINGER #{item_num}] MPN {search_key} | Catalog COGS ${cogs:.2f} | Your Pool ${your_pool:.2f}/mo | {gate_suffix}"
+                direct_url = (
+                    f"https://www.grainger.com/product/{item_num}"
+                    if item_num
+                    else f"https://www.grainger.com/search?searchQuery={search_key}"
+                )
+                notes = (
+                    f"[GRAINGER #{item_num}] MPN {search_key} | Catalog COGS ${cogs:.2f} | "
+                    f"Your Pool ${your_pool:.2f}/mo | {gate_suffix}"
+                )
 
                 cur.execute("""
                     INSERT INTO verified_deals (
@@ -966,7 +1100,7 @@ def run_grainger_matcher() -> int:
                 """, (
                     asin, title[:180], brand, "[VERIFIED 95%+]", rank,
                     vel, monthly_pool, bb, cogs, cogs,
-                    net_profit, roi_pct, roi_pct, notes, direct_url, deal_status, now_iso
+                    net_profit, roi_pct, roi_pct, notes, direct_url, deal_status, now_iso,
                 ))
                 exported_rows.append({
                     "asin": asin,
@@ -1007,15 +1141,36 @@ def run_grainger_matcher() -> int:
         conn2.close()
 
         leads_to_push = [dict(r) for r in gr_rows]
-        if leads_to_push:
+        if not skip_sheet and leads_to_push:
             post_grainger_leads(leads_to_push)
-            logger.info(f"Synced {len(leads_to_push)} unified GRAINGER leads directly to Google Sheets (portal_skus={len(portal_rows)}, keepa_leads={keepa_leads}).")
+            logger.info(
+                "Synced %d unified GRAINGER leads directly to Google Sheets (portal_skus=%d, keepa_leads=%d).",
+                len(leads_to_push),
+                len(portal_rows),
+                keepa_leads,
+            )
+        elif skip_sheet:
+            logger.info(
+                "--skip-sheet active: skipped Google Sheets push (gr_leads=%d, portal_skus=%d, keepa_leads=%d).",
+                len(leads_to_push),
+                len(portal_rows),
+                keepa_leads,
+            )
 
         if portal_rows or keepa_leads > 0:
-            for cmd in (
+            cmds = [
                 [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
-                [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
-            ):
+            ]
+            if not skip_sheet:
+                cmds.append([
+                    sys.executable,
+                    str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"),
+                    "--batch-size",
+                    "75",
+                    "--max-modeled",
+                    "10500",
+                ])
+            for cmd in cmds:
                 if Path(cmd[1]).exists():
                     subprocess.run(cmd, check=False)
 
@@ -1029,15 +1184,28 @@ def run_grainger_matcher() -> int:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Unified Grainger Industrial & MRO Catalog Matcher + Scraper v2.5")
-    parser.add_argument("--once", "--run-once", action="store_true", dest="once", help="Run single Grainger match pass and exit")
+    parser = argparse.ArgumentParser(
+        description="Unified Grainger Industrial & MRO Catalog Matcher + Scraper v2.6"
+    )
+    parser.add_argument(
+        "--once",
+        "--run-once",
+        action="store_true",
+        dest="once",
+        help="Run single Grainger match pass and exit",
+    )
+    parser.add_argument(
+        "--skip-sheet",
+        action="store_true",
+        help="Skip pushing leads to Google Sheets webhook and backlog sync",
+    )
     args = parser.parse_args()
 
-    run_grainger_matcher()
+    run_grainger_matcher(skip_sheet=args.skip_sheet)
     if not args.once:
         while True:
             time.sleep(86400)
-            run_grainger_matcher()
+            run_grainger_matcher(skip_sheet=args.skip_sheet)
 
 
 if __name__ == "__main__":
