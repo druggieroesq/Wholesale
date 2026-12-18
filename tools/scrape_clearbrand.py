@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-tools/scrape_clearbrand.py (v4.0 — Reliable Login Wait + 401 Auto-Reauth + Direct /api/buyer-catalog)
+tools/scrape_clearbrand.py (v4.1 — Reliable Login Wait + /api/buyer-catalog Auth Probe + 401 Auto-Reauth)
 -------------------------------------------------------------------------------------------------------------
 - Authenticates at https://www.clearbranddistribution.com/account using DISTRIBUTOR_USER / DISTRIBUTOR_PASS.
-- Explicitly waits for redirect off /buyer-login (with up to 3 login attempts) and verifies auth before crawling.
-- Auto-reauthenticates and retries if any /api/buyer-catalog batch returns HTTP 401.
+- Verifies session via GET /api/buyer-catalog?asins=B0000630Z3 (200 = authenticated, 401 = logged out)
+  instead of /api/buyer-auth (which returns 405 on GET).
+- Explicitly waits for redirect off /buyer-login (with up to 3 login attempts) and auto-reauthenticates on 401.
 - Enforces the 2026.12.17 dict schema of ip_blocklist.json and normalizes 0-prefixed 13-digit GTINs to UPC-12.
 """
 
@@ -53,6 +54,8 @@ BASE_URL = _raw_cb_url
 DISTRIBUTOR_USER = (os.getenv("DISTRIBUTOR_USER") or os.getenv("CLEARBRAND_USER") or "").strip()
 DISTRIBUTOR_PASS = (os.getenv("DISTRIBUTOR_PASS") or os.getenv("CLEARBRAND_PASS") or "").strip()
 SCRAPER_LOCK = Path("/tmp/scrape_clearbrand.lock")
+
+AUTH_PROBE_URL = f"{BASE_URL}/api/buyer-catalog?asins=B0000630Z3"
 
 PRIORITY_CATEGORIES = [
     "Health & Household",
@@ -256,13 +259,19 @@ def save_catalog(rows: List[Dict[str, Any]]) -> None:
 def ensure_logged_in(page, max_attempts: int = 3) -> bool:
     for attempt in range(1, max_attempts + 1):
         try:
-            logger.info("Authenticating at %s/account (attempt %d/%d) as %s...", BASE_URL, attempt, max_attempts, DISTRIBUTOR_USER)
+            logger.info(
+                "Authenticating at %s/account (attempt %d/%d) as %s...",
+                BASE_URL,
+                attempt,
+                max_attempts,
+                DISTRIBUTOR_USER,
+            )
             page.goto(f"{BASE_URL}/account", timeout=25000, wait_until="domcontentloaded")
             page.wait_for_timeout(1500)
 
-            # Already authenticated
+            # Check if already authenticated via GET /api/buyer-catalog probe
             if "/buyer-login" not in page.url and "/account" in page.url:
-                test_r = page.request.get(f"{BASE_URL}/api/buyer-auth", timeout=15000)
+                test_r = page.request.get(AUTH_PROBE_URL, timeout=15000)
                 if test_r.status == 200:
                     logger.info("Session verified | url=%s | title=%s", page.url, page.title())
                     return True
@@ -278,19 +287,23 @@ def ensure_logged_in(page, max_attempts: int = 3) -> bool:
             pass_el.fill(DISTRIBUTOR_PASS)
             pass_el.press("Enter")
 
-            # Wait up to 15s for redirect off /buyer-login
             try:
                 page.wait_for_url(lambda u: "/buyer-login" not in u, timeout=15000)
             except Exception:
                 pass
             page.wait_for_timeout(1500)
 
-            test_r = page.request.get(f"{BASE_URL}/api/buyer-auth", timeout=15000)
+            test_r = page.request.get(AUTH_PROBE_URL, timeout=15000)
             if "/buyer-login" not in page.url and test_r.status == 200:
                 logger.info("Login verified | url=%s | title=%s", page.url, page.title())
                 return True
 
-            logger.warning("Login attempt %d did not complete (url=%s, buyer-auth=%d).", attempt, page.url, test_r.status)
+            logger.warning(
+                "Login attempt %d did not complete (url=%s, auth_probe=%d).",
+                attempt,
+                page.url,
+                test_r.status,
+            )
         except Exception as exc:
             logger.warning("Login attempt %d error: %s", attempt, exc)
         time.sleep(3)
@@ -328,7 +341,7 @@ def fetch_buyer_catalog_batch(page, asins: List[str], blocked: Set[str]) -> List
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Clearbrand Direct /api/buyer-catalog Scraper (v4.0)")
+    parser = argparse.ArgumentParser(description="Clearbrand Direct /api/buyer-catalog Scraper (v4.1)")
     parser.add_argument("--max-items", type=int, default=5000)
     parser.add_argument("--max-pages", type=int, default=5, help="Max pages per category")
     parser.add_argument("--skip-keepa", action="store_true", help="Kept for CLI compatibility")
@@ -411,7 +424,7 @@ def main() -> None:
 
         rows = list(records_by_asin.values())[: args.max_items]
         save_catalog(rows)
-        logger.info("Clearbrand v4.0 complete: clean_portal_skus=%d", len(rows))
+        logger.info("Clearbrand v4.1 complete: clean_portal_skus=%d", len(rows))
 
         if rows:
             for cmd in (
