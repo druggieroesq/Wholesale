@@ -3,20 +3,23 @@
 tools/probe_distributor.py
 --------------------------
 Reusable Playwright & HTTP discovery probe for B2B distributor portals.
+
 Discovers:
   - Real homepage links & common route probes (/login, /account, /catalog, /sitemap.xml, etc.)
   - Login form detection & optional auto-auth (via DISTRIBUTOR_USER / DISTRIBUTOR_PASS)
   - All internal JSON / GraphQL XHR endpoints fired during login & catalog navigation
-  - First 350 chars of each unique JSON response so you can spot price/UPC/SKU keys instantly
+  - First 350 characters of each unique JSON response to spot price/UPC/SKU keys quickly
 
 Usage:
   python3 tools/probe_distributor.py --url https://www.example.com
   python3 tools/probe_distributor.py --url https://www.example.com --login-path /account --catalog-path /catalog
   python3 tools/probe_distributor.py --url https://www.example.com --user me@co.com --password secret
 """
+
 import argparse
 import os
 import re
+from typing import Dict, List, Optional, Set, Tuple
 from urllib.parse import urljoin, urlparse
 
 import requests
@@ -32,46 +35,71 @@ USER_AGENT = (
 )
 
 COMMON_PATHS = [
-    "/login", "/signin", "/sign-in", "/account", "/account/login",
-    "/buyer-login", "/portal", "/catalog", "/products", "/shop",
-    "/brands", "/categories", "/products.json", "/robots.txt", "/sitemap.xml",
+    "/login",
+    "/signin",
+    "/sign-in",
+    "/account",
+    "/account/login",
+    "/buyer-login",
+    "/portal",
+    "/catalog",
+    "/products",
+    "/shop",
+    "/brands",
+    "/categories",
+    "/products.json",
+    "/robots.txt",
+    "/sitemap.xml",
 ]
 
 IGNORE_URL_PARTS = (
-    "google-analytics", "googletagmanager", "doubleclick", "facebook",
-    "hotjar", "segment", "sentry", "datadog", "intercom", "klaviyo",
-    "stripe", "cloudflare", "favicon", "manifest.json",
+    "google-analytics",
+    "googletagmanager",
+    "doubleclick",
+    "facebook",
+    "hotjar",
+    "segment",
+    "sentry",
+    "datadog",
+    "intercom",
+    "klaviyo",
+    "stripe",
+    "cloudflare",
+    "favicon",
+    "manifest.json",
 )
 
 
-def parse_proxy() -> dict | None:
+def parse_proxy() -> Optional[Dict[str, str]]:
+    """Parse RESIDENTIAL_PROXY or PLAYWRIGHT_PROXY into Playwright's proxy dict."""
     raw = (os.getenv("RESIDENTIAL_PROXY") or os.getenv("PLAYWRIGHT_PROXY") or "").strip()
     if not raw:
         return None
     if "://" not in raw:
         raw = f"http://{raw}"
-    p = urlparse(raw)
-    if not p.hostname or not p.port:
+    parsed = urlparse(raw)
+    if not parsed.hostname or not parsed.port:
         return None
-    cfg = {"server": f"{p.scheme or 'http'}://{p.hostname}:{p.port}"}
-    if p.username and p.password:
-        cfg["username"] = p.username
-        cfg["password"] = p.password
+    cfg: Dict[str, str] = {"server": f"{parsed.scheme or 'http'}://{parsed.hostname}:{parsed.port}"}
+    if parsed.username and parsed.password:
+        cfg["username"] = parsed.username
+        cfg["password"] = parsed.password
     return cfg
 
 
-def http_route_probe(base_url: str, proxy_cfg: dict | None) -> None:
+def http_route_probe(base_url: str, proxy_cfg: Optional[Dict[str, str]]) -> None:
+    """Perform fast HTTP checks on the root URL and common B2B portal routes."""
     print(f"\n=== [1] HTTP ROUTE PROBE: {base_url} ===")
-    s = requests.Session()
-    s.headers.update({"User-Agent": USER_AGENT})
+    session = requests.Session()
+    session.headers.update({"User-Agent": USER_AGENT})
     if proxy_cfg:
         raw_proxy = os.getenv("RESIDENTIAL_PROXY") or os.getenv("PLAYWRIGHT_PROXY") or ""
         if "://" not in raw_proxy:
             raw_proxy = f"http://{raw_proxy}"
-        s.proxies.update({"http": raw_proxy, "https": raw_proxy})
+        session.proxies.update({"http": raw_proxy, "https": raw_proxy})
 
     try:
-        r = s.get(base_url, timeout=15, allow_redirects=True)
+        r = session.get(base_url, timeout=15, allow_redirects=True)
         print(f"ROOT: HTTP {r.status_code} | Final URL: {r.url} | CT: {r.headers.get('content-type')}")
         soup = BeautifulSoup(r.text, "html.parser")
         print(f"Title: {soup.title.string.strip() if soup.title and soup.title.string else 'NONE'}")
@@ -87,7 +115,7 @@ def http_route_probe(base_url: str, proxy_cfg: dict | None) -> None:
     print("\nCommon route status codes:")
     for path in COMMON_PATHS:
         try:
-            pr = s.get(base_url + path, timeout=8, allow_redirects=False)
+            pr = session.get(base_url + path, timeout=8, allow_redirects=False)
             loc = f" -> {pr.headers.get('location')}" if pr.headers.get("location") else ""
             if pr.status_code < 404:
                 print(f"  [HIT] {path:18s} HTTP {pr.status_code}{loc}")
@@ -103,11 +131,12 @@ def playwright_network_probe(
     catalog_path: str,
     user: str,
     password: str,
-    proxy_cfg: dict | None,
+    proxy_cfg: Optional[Dict[str, str]],
 ) -> None:
-    print(f"\n=== [2] PLAYWRIGHT NETWORK & API PROBE ===")
-    seen_endpoints: set[str] = set()
-    captured: list[tuple[int, str, str, str]] = []
+    """Launch headless Chromium to intercept JSON/API/GraphQL endpoints during navigation."""
+    print("\n=== [2] PLAYWRIGHT NETWORK & API PROBE ===")
+    seen_endpoints: Set[str] = set()
+    captured: List[Tuple[int, str, str, str]] = []
 
     def _on_response(resp) -> None:
         url = resp.url
@@ -129,18 +158,21 @@ def playwright_network_probe(
         captured.append((resp.status, resp.request.method, url, snippet))
 
     with sync_playwright() as p:
-        launch_kwargs = {
+        launch_kwargs: Dict[str, object] = {
             "headless": True,
             "args": ["--no-sandbox", "--disable-dev-shm-usage", "--disable-http2"],
         }
         if proxy_cfg:
             launch_kwargs["proxy"] = proxy_cfg
         browser = p.chromium.launch(**launch_kwargs)
-        ctx = browser.new_context(user_agent=USER_AGENT, viewport={"width": 1366, "height": 900}, ignore_https_errors=True)
+        ctx = browser.new_context(
+            user_agent=USER_AGENT,
+            viewport={"width": 1366, "height": 900},
+            ignore_https_errors=True,
+        )
         page = ctx.new_page()
         page.on("response", _on_response)
 
-        # Optional login
         if login_path:
             login_url = urljoin(base_url, login_path)
             print(f"\nOpening login route: {login_url}")
@@ -159,16 +191,13 @@ def playwright_network_probe(
                 else:
                     print(f"[WARN] Login inputs not found (email={email_el.count()}, pass={pass_el.count()})")
 
-        # Catalog route
         cat_url = urljoin(base_url, catalog_path)
         print(f"\nOpening catalog route: {cat_url}")
         resp = page.goto(cat_url, timeout=30000, wait_until="domcontentloaded")
         page.wait_for_timeout(3000)
         print(f"Catalog HTTP {resp.status if resp else 'None'} | Landed on: {page.url} | Title: {page.title()}")
 
-        # Check for Next.js __NEXT_DATA__
-        has_next = page.evaluate("() => !!document.getElementById('__NEXT_DATA__')")
-        if has_next:
+        if page.evaluate("() => !!document.getElementById('__NEXT_DATA__')"):
             print("[INFO] Detected Next.js __NEXT_DATA__ payload embedded in page HTML.")
 
         browser.close()
