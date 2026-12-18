@@ -1,22 +1,24 @@
 #!/usr/bin/env python3
 """
-tools/scrape_template.py (v3.3 — Optional RESIDENTIAL_PROXY + KeepaClient v2.0 + Shared Credentials)
-------------------------------------------------------------------------------------------------------------
+tools/scrape_template.py (v3.4 — Ingest Hygiene + Direct SP-API UPC Hook + KeepaClient v2.0)
+---------------------------------------------------------------------------------------------
 Standardized template for newly approved wholesale/B2B distributor scrapers:
-- Reads shared global `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS` (and `DISTRIBUTOR_EMAIL` /
-  `DISTRIBUTOR_PASSWORD`) first, with optional vendor-specific `<VENDOR>_USER` / `<VENDOR>_PASS` fallback.
-- Provides `get_playwright_proxy()` for optional `RESIDENTIAL_PROXY` / `PLAYWRIGHT_PROXY` support and
-  a `REQUIRES_RESIDENTIAL_PROXY` flag to skip Akamai/Imperva-blocked portals cleanly when unset.
+- Reads shared global `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS` first, with optional
+  vendor-specific `<VENDOR>_USER` / `<VENDOR>_PASS` fallback.
+- Provides `get_playwright_proxy()` for optional `RESIDENTIAL_PROXY` / `PLAYWRIGHT_PROXY`
+  support and a `REQUIRES_RESIDENTIAL_PROXY` flag to skip Akamai/Imperva-blocked portals.
+- Built-in ingest hygiene: `html.unescape()`, shipping-warning stripping, and UPC normalization.
 - Uses shared `tools/keepa_client.py` (`KeepaClient` v2.0, `min_tokens_floor=5`, `pace_sleep_sec=15`).
 - Enforces NFD-normalized IP blocklist (`permanent_blocks` + structured entries) and <= 10.0 lb ceiling.
 - Writes normalized CSV and Parquet files (`<Vendor>_Catalog.csv`, `<vendor_prefix>_normalized.csv/.parquet`)
   to `incoming/` and `indexed/` with canonical `mpn_clean`, `upc_gtin14`, `unit_cost`, and `pack_qty` columns.
-- Registers every SKU into SQLite `catalog_ingest_queue` and automatically triggers
-  `auto_cross_catalog_matcher_daemon.py --run-once` and `push_full_backlog_to_sheet.py --batch-size 75`.
+- Registers every SKU into SQLite `catalog_ingest_queue` (WAL + 60s busy_timeout + ISO-8601 UTC).
+- Automatically triggers zero-Gemini SP-API UPC batch matching before optional daemon/sheet sync.
 """
 
 import argparse
 import fcntl
+import html
 import json
 import logging
 import os
@@ -43,13 +45,14 @@ load_dotenv(ROOT_DIR / ".env", override=True)
 from tools.keepa_client import KeepaClient, KeepaRateLimitError
 
 # --- DISTRIBUTOR-SPECIFIC CONSTANTS (Customize per new distributor) ---
-VENDOR_NAME = "NEW DISTRIBUTOR"
+VENDOR_NAME = "NEW DISTRIBUTOR"      # Always UPPERCASE canonical name for DB consistency
 VENDOR_DISPLAY = "New Distributor"
 VENDOR_PREFIX = "NEWDIST"
 BASE_URL = "https://www.example-distributor.com"
 LOGIN_URL = f"{BASE_URL}/login"
 CATALOG_FILENAME = "New_Distributor_Catalog.csv"
-REQUIRES_RESIDENTIAL_PROXY = False  # Set True for Akamai/Imperva-blocked distributors
+REQUIRES_RESIDENTIAL_PROXY = False   # Set True for Akamai/Imperva-blocked distributors
+STRIP_MPN_PREFIXES: Tuple[str, ...] = ()  # e.g. ("AH", "ALC") for distributors like JB Tools
 
 logging.basicConfig(
     level=logging.INFO,
@@ -142,6 +145,24 @@ def get_distributor_credentials(vendor_env_prefix: str = VENDOR_PREFIX) -> Tuple
     return user, pwd
 
 
+def clean_title(text: Any) -> str:
+    """v3.4 ingest hygiene: unescape HTML entities and strip glued shipping warnings."""
+    t = html.unescape(str(text or ""))
+    t = re.sub(r"May melt during shipment.*$", "", t, flags=re.IGNORECASE)
+    t = re.sub(r"Ships? (?:in|from) (?:cool|cold|refrigerated).*$", "", t, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def clean_mpn(mpn: str) -> str:
+    """Optional prefix stripping for distributors that prepend internal codes to MPNs."""
+    m = str(mpn or "").strip().upper()
+    for pfx in STRIP_MPN_PREFIXES:
+        if m.startswith(pfx.upper()) and len(m) > len(pfx) + 3:
+            m = m[len(pfx):]
+            break
+    return m
+
+
 def norm_brand(text: Any) -> str:
     s = unicodedata.normalize("NFKD", str(text or ""))
     s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
@@ -185,6 +206,8 @@ def normalize_upc(val: Any) -> str:
     digits = re.sub(r"\D", "", str(val or ""))
     if len(digits) == 11:
         digits = "0" + digits
+    elif len(digits) == 13 and digits.startswith("0"):
+        digits = digits[1:]
     return digits if len(digits) in (12, 13, 14) and len(set(digits)) > 1 else ""
 
 
@@ -213,8 +236,8 @@ def build_sku_record(
     direct_url: str = "",
 ) -> Optional[Dict[str, Any]]:
     sku_clean = str(sku or "").strip().upper()
-    mpn_clean_raw = str(mpn or sku_clean).strip().upper()
-    title_clean = re.sub(r"\s+", " ", str(title or "")).strip()
+    mpn_clean_raw = clean_mpn(mpn or sku_clean)
+    title_clean = clean_title(title)
     brand_clean = norm_brand(brand)
     if len(sku_clean) < 2 or len(title_clean) < 4 or not (0.50 <= raw_price <= 1500.0):
         return None
@@ -289,7 +312,7 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
             gtin14,
             raw_upc,
             mpn,
-            str(r.get("title") or "").strip()[:180],
+            clean_title(r.get("title"))[:180],
             round(float(r["wholesale_cost"]), 4),
             max(1, int(r.get("pack_qty") or 1)),
             str(r.get("direct_url") or "").strip(),
@@ -331,7 +354,12 @@ def harvest_catalog(blocked: Set[str], max_items: int = 0, inbound_per_unit: flo
     return []
 
 
-def run_ingestion(max_items: int = 0, inbound_per_unit: float = 0.35, run_pipeline: bool = False) -> int:
+def run_ingestion(
+    max_items: int = 0,
+    inbound_per_unit: float = 0.35,
+    run_pipeline: bool = False,
+    skip_pipeline: bool = False,
+) -> int:
     lock_fp = open(SCRAPER_LOCK, "w")
     try:
         fcntl.flock(lock_fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -375,11 +403,16 @@ def run_ingestion(max_items: int = 0, inbound_per_unit: float = 0.35, run_pipeli
             f"(enqueued {enq:,} into SQLite queue)."
         )
 
-        if run_pipeline or len(records) > 0:
-            for cmd in (
+        if not skip_pipeline and (run_pipeline or len(records) > 0):
+            pipeline_cmds = [
+                # 1. Zero-Gemini SP-API UPC batch matcher first
+                [sys.executable, str(ROOT_DIR / "tools" / "frontier_upc_matcher.py"), "--max-rows", "8500"],
+                # 2. Cross-catalog matcher daemon fallback
                 [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
+                # 3. Sheet sync
                 [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
-            ):
+            ]
+            for cmd in pipeline_cmds:
                 if Path(cmd[1]).exists():
                     subprocess.run(cmd, check=False)
 
@@ -393,15 +426,17 @@ def run_ingestion(max_items: int = 0, inbound_per_unit: float = 0.35, run_pipeli
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=f"{VENDOR_DISPLAY} Catalog Scraper v3.3")
+    parser = argparse.ArgumentParser(description=f"{VENDOR_DISPLAY} Catalog Scraper v3.4")
     parser.add_argument("--max-items", type=int, default=0, help="Max items to harvest (0 = full catalog)")
     parser.add_argument("--inbound-per-unit", type=float, default=0.35, help="Estimated inbound shipping/prep per unit")
-    parser.add_argument("--run-pipeline", action="store_true", help="Run cross-catalog matcher and 75-row sheet sync")
+    parser.add_argument("--run-pipeline", action="store_true", help="Run SP-API UPC matcher, daemon, and 75-row sheet sync")
+    parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape and enqueue to SQLite (skip matcher/sheet sync)")
     args = parser.parse_args()
 
     count = run_ingestion(
         max_items=args.max_items,
         inbound_per_unit=args.inbound_per_unit,
         run_pipeline=args.run_pipeline,
+        skip_pipeline=args.skip_pipeline,
     )
     sys.exit(0)
