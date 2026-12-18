@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
 """
-tools/scrape_clearbrand.py (v3.5 — Optional RESIDENTIAL_PROXY + Keepa 20/min Pacing)
+tools/scrape_clearbrand.py (v3.6 — 2026.12.17 Dict Blocklist + UPC-12 Normalization + Full Diagnostic Logging)
 -------------------------------------------------------------------------------------------------------------
 - Authenticates to ClearBrand Distribution (`clearbranddistribution.com`) using universal
   `DISTRIBUTOR_USER` and `DISTRIBUTOR_PASS` environment variables (with optional `CLEARBRAND_USER` /
   `CLEARBRAND_PASS` fallback).
-- Harvests full Clearbrand catalog via paginated Shopify `/products.json` & `/collections/<handle>/products.json`
-  endpoints (`limit=250`), plus authenticated HTTP/1.1 Chromium search/category fallback.
-- Routes `requests` and Playwright through `RESIDENTIAL_PROXY` if set (runs directly from Railway when unset,
-  since `clearbranddistribution.com` returns HTTP 200).
-- Runs Keepa Reverse-Discovery tuned for a 20 tokens/min bucket (`perPage=100`, `tokensLeft <= 5` throttle)
-  and triggers `auto_cross_catalog_matcher_daemon.py` + `push_full_backlog_to_sheet.py`.
+- Properly reads the `2026.12.17` dict schema of `ip_blocklist.json` (`[{"brand": ..., "status": "PERMANENT_BLOCK"}]`)
+  and normalizes `0`-prefixed 13-digit GTINs to 12-digit UPC-A.
+- Logs HTTP status, content-type, final URL, and page title on Shopify JSON, Playwright login, and search
+  pages so silent failures are impossible to miss.
+- Logs exact `drop_stats` inside `run_clearbrand_keepa_finder()` so you can see why any Keepa ASIN was filtered.
 """
 
 import argparse
@@ -23,6 +22,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
@@ -184,6 +184,7 @@ def get_requests_proxies() -> Optional[Dict[str, str]]:
 
 
 def load_blocked_brands() -> Set[str]:
+    """Reads both flat list and 2026.12.17 structured dict schema from ip_blocklist.json."""
     blocked: Set[str] = set()
     for base in (DATA_DIR, ROOT_DIR / "data"):
         for fname in ("ip_blocklist.json", "ip_blacklist.json"):
@@ -193,12 +194,25 @@ def load_blocked_brands() -> Set[str]:
             try:
                 raw = json.loads(p.read_text(encoding="utf-8"))
                 if isinstance(raw, list):
-                    blocked.update(str(b).strip().upper() for b in raw if b)
+                    for b in raw:
+                        if isinstance(b, str) and b.strip():
+                            blocked.add(b.strip().upper())
+                        elif isinstance(b, dict) and b.get("brand"):
+                            if str(b.get("status", "PERMANENT_BLOCK")).upper() == "PERMANENT_BLOCK":
+                                blocked.add(str(b["brand"]).strip().upper())
                 elif isinstance(raw, dict):
-                    for k in ("permanent_blocks", "brands"):
-                        blocked.update(str(b).strip().upper() for b in raw.get(k, []) if isinstance(b, str) and b)
-            except Exception:
-                continue
+                    for b in raw.get("permanent_blocks", []):
+                        if isinstance(b, str) and b.strip():
+                            blocked.add(b.strip().upper())
+                    for entry in raw.get("brands", []):
+                        if isinstance(entry, str) and entry.strip():
+                            blocked.add(entry.strip().upper())
+                        elif isinstance(entry, dict) and entry.get("brand"):
+                            if str(entry.get("status", "PERMANENT_BLOCK")).upper() == "PERMANENT_BLOCK":
+                                blocked.add(str(entry["brand"]).strip().upper())
+            except Exception as exc:
+                logger.warning("Blocklist load error (%s): %s", p, exc)
+    logger.info("Loaded %d PERMANENT_BLOCK brands from ip_blocklist.json.", len(blocked))
     return blocked
 
 
@@ -211,9 +225,12 @@ def is_blocked(brand: str, title: str, blocked: Set[str]) -> bool:
 
 
 def normalize_upc(val: Any) -> str:
+    """Normalizes barcodes to 12-digit UPC-A (strips leading '0' from 0-prefixed 13-digit GTINs)."""
     d = re.sub(r"\D", "", str(val or ""))
     if len(d) == 11:
         d = "0" + d
+    elif len(d) == 13 and d.startswith("0"):
+        d = d[1:]
     return d if len(d) in (12, 13, 14) and len(set(d)) > 1 else ""
 
 
@@ -417,11 +434,20 @@ def fetch_shopify_catalog_endpoints(
                 break
             try:
                 resp = session.get(ep, params={"limit": 250, "page": page_num}, timeout=25)
-                if resp.status_code != 200 or "json" not in (resp.headers.get("content-type") or "").lower():
+                ct = (resp.headers.get("content-type") or "").lower()
+                if resp.status_code != 200 or "json" not in ct:
+                    logger.info(
+                        "Shopify endpoint %s (page %d) returned HTTP %d (content-type=%s) -> stopping endpoint",
+                        ep.replace(BASE_URL, ""),
+                        page_num,
+                        resp.status_code,
+                        ct or "none",
+                    )
                     break
                 data = resp.json()
                 products = data.get("products") or []
                 if not products:
+                    logger.info("Shopify endpoint %s (page %d): 0 products", ep.replace(BASE_URL, ""), page_num)
                     break
                 extracted = extract_records_from_json_payload(data, blocked)
                 for rec in extracted:
@@ -438,7 +464,8 @@ def fetch_shopify_catalog_endpoints(
                 if len(products) < 250:
                     break
                 time.sleep(0.4)
-            except Exception:
+            except Exception as exc:
+                logger.warning("Shopify endpoint %s (page %d) error: %s", ep.replace(BASE_URL, ""), page_num, exc)
                 break
 
     return list(found.values())[:max_items]
@@ -481,7 +508,8 @@ def keepa_request_with_retry(
                 resp = requests.post(url, params=params, json=json_body, headers={"Content-Type": "application/json"}, timeout=45)
             else:
                 resp = requests.get(url, params=params, timeout=35)
-        except Exception:
+        except Exception as exc:
+            logger.warning("[KEEPA-ERR] %s", exc)
             time.sleep(6)
             continue
 
@@ -544,8 +572,13 @@ def post_leads_safe(leads: List[Dict[str, Any]]) -> None:
 
 def run_clearbrand_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float], pages: int = 3) -> int:
     if not KEEPA_API_KEY:
+        logger.warning("KEEPA_API_KEY not set; skipping Keepa finder.")
         return 0
     clean_brands = [b for b in CLEARBRAND_CPG_BRANDS if not is_blocked(b, b, blocked)]
+    logger.info("Keepa finder clean_brands (%d): %s", len(clean_brands), clean_brands)
+    if not clean_brands:
+        return 0
+
     seen: Set[str] = set()
     if SEEN_ASINS_FILE.exists():
         try:
@@ -584,10 +617,13 @@ def run_clearbrand_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, flo
             break
 
     new_asins = [a for a in dict.fromkeys(candidate_asins) if a not in seen]
+    logger.info("[CLEARBRAND-KEEPA-FINDER] %d unique ASINs -> %d unseen (seen=%d)", len(set(candidate_asins)), len(new_asins), len(seen))
     if not new_asins:
         return 0
 
     qualified: List[Dict[str, Any]] = []
+    drops: Counter = Counter()
+
     for i in range(0, len(new_asins), 25):
         chunk = new_asins[i : i + 25]
         try:
@@ -596,19 +632,25 @@ def run_clearbrand_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, flo
                 "https://api.keepa.com/product",
                 params={"key": KEEPA_API_KEY, "domain": 1, "asin": ",".join(chunk), "stats": 90, "history": 0},
             )
-        except Exception:
+        except Exception as exc:
+            logger.warning("Keepa product fetch error: %s", exc)
             continue
 
         for prod in (payload.get("products") or []):
             asin = str(prod.get("asin") or "").strip().upper()
             brand = str(prod.get("brand") or "").strip()
             title = str(prod.get("title") or "").strip()
-            if len(asin) != 10 or not title or is_blocked(brand, title, blocked):
+            if len(asin) != 10 or not title:
+                drops["invalid_asin_or_title"] += 1
+                continue
+            if is_blocked(brand, title, blocked):
+                drops["blocked_brand"] += 1
                 continue
             seen.add(asin)
             mpn = str(prod.get("partNumber") or prod.get("model") or "").strip()
             upc = next((normalize_upc(c) for fld in ("upcList", "eanList") for c in (prod.get(fld) or []) if normalize_upc(c)), "")
             if round((prod.get("packageWeight") or prod.get("itemWeight") or 0) / 453.592, 2) > 10.0:
+                drops["weight_gt_10lb"] += 1
                 continue
 
             stats = prod.get("stats") or {}
@@ -617,6 +659,7 @@ def run_clearbrand_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, flo
             a90_c = next((avg90[idx] for idx in (18, 10, 1, 0) if len(avg90) > idx and avg90[idx] and avg90[idx] > 0), bb_c)
             bb = min(round(bb_c / 100.0, 2), round(a90_c / 100.0, 2)) if a90_c > 0 else round(bb_c / 100.0, 2)
             if bb < 13.50:
+                drops["bb_lt_13_50"] += 1
                 continue
 
             real_cost = catalog_lookup.get(upc) or catalog_lookup.get(re.sub(r"[^A-Z0-9]", "", mpn.upper())) or 0.0
@@ -624,15 +667,18 @@ def run_clearbrand_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, flo
             fba, fbm = max(0, int(stats.get("offerCountFBA") or 0)), max(0, int(stats.get("offerCountFBM") or 0))
             total_sellers = max(fba + fbm, int(current[11] if len(current) > 11 and current[11] and current[11] > 0 else 0))
             if total_sellers < 2 or not ((fba == 0 and fbm >= 2) or (1 <= fba <= 7)):
+                drops["seller_window"] += 1
                 continue
 
             drops_90 = int(stats.get("salesRankDrops90") or 0)
             vel = int(prod.get("monthlySold") or 0) or max(1, round((drops_90 / 3.0) * 1.15))
             if vel < int(MIN_VERIFIED_VELOCITY):
+                drops["velocity_lt_30"] += 1
                 continue
 
             our_share = round(vel / (fba + 1), 1)
             if our_share < 8.0:
+                drops["share_lt_8"] += 1
                 continue
 
             pack_count = parse_pack_qty(title)
@@ -645,10 +691,12 @@ def run_clearbrand_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, flo
             net_profit = round(bb - ref_fee - fba_fee - landed_cogs, 2)
             roi_pct = round((net_profit / max(0.01, landed_cogs)) * 100.0, 1)
             if net_profit < float(MIN_VERIFIED_NET_PROFIT) or roi_pct < 25.0:
+                drops["profit_or_roi"] += 1
                 continue
 
             monthly_pool = round(vel * net_profit, 2)
             if (our_share * net_profit) < float(MIN_VERIFIED_PROFIT_POOL):
+                drops["pool_lt_100"] += 1
                 continue
 
             lookup = mpn or upc or title[:45]
@@ -686,6 +734,7 @@ def run_clearbrand_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, flo
             })
         time.sleep(1.5)
 
+    logger.info("[CLEARBRAND-KEEPA-FILTER] qualified=%d | drops=%s", len(qualified), dict(drops))
     SEEN_ASINS_FILE.write_text(json.dumps(sorted(seen), indent=2), encoding="utf-8")
     if not qualified:
         return 0
@@ -736,10 +785,11 @@ def run_clearbrand_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, flo
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Clearbrand Full B2B Catalog Scraper + Keepa CPG Discovery (v3.5)")
+    parser = argparse.ArgumentParser(description="Clearbrand Full B2B Catalog Scraper + Keepa CPG Discovery (v3.6)")
     parser.add_argument("--max-items", type=int, default=15000)
     parser.add_argument("--max-pages", type=int, default=20)
     parser.add_argument("--keepa-pages", type=int, default=3)
+    parser.add_argument("--skip-keepa", action="store_true", help="Skip Keepa fallback for fast portal-only testing")
     parser.add_argument("--run-pipeline", action="store_true")
     args = parser.parse_args()
 
@@ -772,6 +822,7 @@ def main() -> None:
         req_proxies = get_requests_proxies()
         if req_proxies:
             sess.proxies.update(req_proxies)
+            logger.info("Using proxy for requests session.")
         shopify_rows = fetch_shopify_catalog_endpoints(
             sess, blocked=blocked, max_items=args.max_items, max_pages_per_collection=args.max_pages
         )
@@ -806,9 +857,15 @@ def main() -> None:
 
                     if DISTRIBUTOR_USER and DISTRIBUTOR_PASS:
                         try:
-                            logger.info("Authenticating to Clearbrand portal as %s...", DISTRIBUTOR_USER)
-                            page.goto(f"{BASE_URL}/account/login", timeout=25000, wait_until="domcontentloaded")
+                            logger.info("Authenticating to Clearbrand portal (%s/account/login) as %s...", BASE_URL, DISTRIBUTOR_USER)
+                            login_resp = page.goto(f"{BASE_URL}/account/login", timeout=25000, wait_until="domcontentloaded")
                             page.wait_for_timeout(1200)
+                            logger.info(
+                                "Login page HTTP %s | url=%s | title=%s",
+                                login_resp.status if login_resp else "None",
+                                page.url,
+                                page.title(),
+                            )
                             email_el = page.locator("input[type='email'], input[name='customer[email]']").first
                             pass_el = page.locator("input[type='password'], input[name='customer[password]']").first
                             if email_el.count() > 0 and pass_el.count() > 0:
@@ -816,7 +873,14 @@ def main() -> None:
                                 pass_el.fill(DISTRIBUTOR_PASS)
                                 pass_el.press("Enter")
                                 page.wait_for_timeout(3000)
-                                logger.info("Clearbrand login submitted; current URL: %s", page.url)
+                                logger.info("Clearbrand login submitted; current URL: %s | title=%s", page.url, page.title())
+                            else:
+                                logger.warning(
+                                    "Login form inputs NOT found (email=%d, pass=%d) on %s",
+                                    email_el.count(),
+                                    pass_el.count(),
+                                    page.url,
+                                )
                         except Exception as login_err:
                             logger.warning("Clearbrand login notice: %s", login_err)
 
@@ -840,19 +904,31 @@ def main() -> None:
                             if len(records_by_key) >= args.max_items:
                                 break
                             try:
-                                resp = page.goto(
-                                    f"{BASE_URL}/search?q={quote_plus(term)}&page={pg}",
-                                    timeout=25000,
-                                    wait_until="domcontentloaded",
-                                )
+                                search_url = f"{BASE_URL}/search?q={quote_plus(term)}&page={pg}"
+                                resp = page.goto(search_url, timeout=25000, wait_until="domcontentloaded")
                                 if not resp or resp.status >= 400:
+                                    logger.warning(
+                                        "Search %s returned HTTP %s -> skipping term",
+                                        search_url,
+                                        resp.status if resp else "None",
+                                    )
                                     break
                                 page.wait_for_timeout(1200)
-                                cards, _ = harvest_rendered_cards(page.content(), blocked)
+                                cards, pdp_urls = harvest_rendered_cards(page.content(), blocked)
                                 added = _add_records(cards)
+                                logger.info(
+                                    "Search '%s' p%d: HTTP %d | cards=%d | added=%d | pdp_links=%d",
+                                    term,
+                                    pg,
+                                    resp.status,
+                                    len(cards),
+                                    added,
+                                    len(pdp_urls),
+                                )
                                 if added == 0 and pg > 1:
                                     break
-                            except Exception:
+                            except Exception as search_exc:
+                                logger.warning("Search '%s' p%d error: %s", term, pg, search_exc)
                                 break
                     browser.close()
             except Exception as exc:
@@ -863,8 +939,10 @@ def main() -> None:
         catalog_lookup = {r["upc"]: float(r["unit_cost"]) for r in rows if r.get("upc")}
         catalog_lookup.update({r["clean_mpn"]: float(r["unit_cost"]) for r in rows if r.get("clean_mpn")})
 
-        keepa_leads = run_clearbrand_keepa_finder(blocked, catalog_lookup, pages=args.keepa_pages)
-        logger.info("Clearbrand v3.5 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
+        keepa_leads = 0
+        if not args.skip_keepa:
+            keepa_leads = run_clearbrand_keepa_finder(blocked, catalog_lookup, pages=args.keepa_pages)
+        logger.info("Clearbrand v3.6 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
 
         if len(rows) > 0 or keepa_leads > 0:
             for cmd in (
