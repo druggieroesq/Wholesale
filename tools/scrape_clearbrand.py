@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 """
-tools/scrape_clearbrand.py (v4.4 — /buyer-login + /api/buyer-catalog + UPCs)
-----------------------------------------------------------------------------
-Scrapes https://www.clearbranddistribution.com using the real /buyer-login
+tools/scrape_clearbrand.py (v4.5 — /buyer-login + /api/buyer-catalog exact keys)
+--------------------------------------------------------------------------------
+Scrapes https://www.clearbranddistribution.com using the verified /buyer-login
 route and intercepts GET /api/buyer-catalog?asins=... JSON responses.
 
-Key Features in v4.4:
-  - Uses the verified /buyer-login route (instead of 404 /login).
-  - Extracts real UPCs, ASINs, brands, categories, and wholesale prices from
-    GET /api/buyer-catalog responses.
-  - Relaunches a fresh Chromium browser context per category to prevent
-    memory-related "Target page, context or browser has been closed" crashes.
-  - Saves progress incrementally after every category to incoming/ and indexed/.
-  - Pipe-delimited (|) --categories flag for safe resumption.
+Verified JSON schema:
+  {
+    "asin": "B002TSA916",
+    "upc": "011111013667",
+    "title": "...",
+    "brand": "DOVE MEN + CARE",
+    "category": "Beauty & Personal Care > ...",
+    "approved_wholesale_price": 15.76,
+    "case_pack": 6,
+    "product_status": "active"
+  }
 """
 
 import argparse
@@ -178,12 +181,17 @@ def extract_buyer_catalog_products(payload: Any, blocked: Set[str]) -> List[Dict
     for node in products:
         if not isinstance(node, dict):
             continue
+        if str(node.get("product_status") or "active").strip().lower() not in ("active", ""):
+            continue
+
         asin = str(node.get("asin") or node.get("ASIN") or "").strip().upper()
         asin_clean = re.sub(r"[^A-Z0-9]", "", asin)
         title = re.sub(r"\s+", " ", str(node.get("title") or node.get("name") or "")).strip()
         brand = str(node.get("brand") or "").strip()
+
         price_raw = (
-            node.get("unit_cost")
+            node.get("approved_wholesale_price")
+            or node.get("unit_cost")
             or node.get("wholesale_cost")
             or node.get("wholesalePrice")
             or node.get("unitPrice")
@@ -199,7 +207,10 @@ def extract_buyer_catalog_products(payload: Any, blocked: Set[str]) -> List[Dict
 
         upc_norm = normalize_upc(node.get("upc") or node.get("gtin") or "")
         try:
-            pack_qty = max(1, int(float(node.get("pack_qty") or node.get("caseQty") or node.get("unitsPerCase") or 0)))
+            pack_qty = max(
+                1,
+                int(float(node.get("case_pack") or node.get("pack_qty") or node.get("caseQty") or 0)),
+            )
         except Exception:
             pack_qty = parse_pack_qty(title)
         unit_cost = round(price / pack_qty, 4) if pack_qty > 1 else round(price, 4)
@@ -352,7 +363,7 @@ def scrape_category(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Clearbrand Scraper v4.4 (/buyer-login + /api/buyer-catalog)")
+    parser = argparse.ArgumentParser(description="Clearbrand Scraper v4.5 (/buyer-login + /api/buyer-catalog)")
     parser.add_argument("--max-items", type=int, default=50000)
     parser.add_argument("--max-pages", type=int, default=200, help="Max pages per category")
     parser.add_argument(
@@ -388,7 +399,7 @@ def main() -> None:
 
         rows = list(records_by_asin.values())[: args.max_items]
         save_catalog(rows)
-        logger.info("Clearbrand v4.4 complete: clean_portal_skus=%d", len(rows))
+        logger.info("Clearbrand v4.5 complete: clean_portal_skus=%d", len(rows))
 
         if rows:
             for cmd in (
