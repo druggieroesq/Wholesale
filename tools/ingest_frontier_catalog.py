@@ -2,11 +2,12 @@
 """
 tools/ingest_frontier_catalog.py
 --------------------------------
-Ingests Frontier Catalog - Web Business.xlsx into hunter_engine.db safely:
-1. Normalizes hyphenated 12-digit UPCs and 14-digit case GTINs.
-2. Preserves Whls Price as unit wholesale cost (keeps Case Count separate).
-3. Cleans out known cross-brand UPC mismatches from verified_deals.
-4. Registers clean Frontier Co-op SKUs in catalog_ingest_queue using SQLite WAL retries.
+Ingests Frontier_Catalog.xlsx into hunter_engine.db safely:
+1. Auto-locates Frontier_Catalog.xlsx across standard /app/data/catalogs paths.
+2. Normalizes hyphenated 12-digit UPCs and 14-digit case GTINs.
+3. Preserves Whls Price as unit wholesale cost (keeps Case Count separate).
+4. Cleans out known cross-brand UPC mismatches from verified_deals.
+5. Registers clean Frontier Co-op SKUs in catalog_ingest_queue using SQLite WAL retries.
 """
 
 import argparse
@@ -43,9 +44,16 @@ INDEXED_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "indexed"
 INCOMING_DIR.mkdir(parents=True, exist_ok=True)
 INDEXED_DIR.mkdir(parents=True, exist_ok=True)
 
-DEFAULT_XLSX = INCOMING_DIR / "Frontier Catalog - Web Business.xlsx"
+DEFAULT_XLSX = DATA_DIR / "catalogs" / "incoming" / "Frontier_Catalog.xlsx"
+FALLBACK_PATHS = [
+    DEFAULT_XLSX,
+    DATA_DIR / "catalogs" / "Frontier_Catalog.xlsx",
+    DATA_DIR / "catalogs" / "processed" / "Frontier_Catalog.xlsx",
+    INCOMING_DIR / "Frontier Catalog - Web Business.xlsx",
+]
+
 OUT_CSV = INCOMING_DIR / "Frontier_Catalog.csv"
-INDEXED_CSV = INDEXED_DIR / "Frontier_Catalog.csv"
+INDEXED_CSV = INDEXED_DIR / "frontier_normalized.csv"
 NORM_PQ = INDEXED_DIR / "frontier_normalized.parquet"
 
 FRONTIER_BAD_KEYWORDS = (
@@ -120,6 +128,16 @@ def parse_int(val: Any, default: int = 1) -> int:
         return default
 
 
+def resolve_frontier_file(requested_path: Path) -> Path:
+    if requested_path.exists():
+        return requested_path
+    for candidate in FALLBACK_PATHS:
+        if candidate.exists():
+            logger.info(f"Using detected Frontier catalog path: {candidate}")
+            return candidate
+    return requested_path
+
+
 def clean_bad_frontier_deals(conn: sqlite3.Connection) -> int:
     now_iso = datetime.now(timezone.utc).isoformat()
     like_clauses = " OR ".join(["LOWER(COALESCE(title, '')) LIKE ?" for _ in FRONTIER_BAD_KEYWORDS])
@@ -142,13 +160,14 @@ def clean_bad_frontier_deals(conn: sqlite3.Connection) -> int:
 
 
 def ingest_frontier(xlsx_path: Path) -> None:
-    if not xlsx_path.exists():
-        logger.error(f"Frontier file not found at {xlsx_path}")
+    target_path = resolve_frontier_file(xlsx_path)
+    if not target_path.exists():
+        logger.error(f"Frontier file not found at {target_path}")
         return
 
-    logger.info(f"Loading Frontier catalog: {xlsx_path}")
-    # Header row is row 2 (index 1) in Frontier Catalog - Web Business.xlsx
-    df_raw = pd.read_excel(xlsx_path, sheet_name=0, header=1, dtype=str)
+    logger.info(f"Loading Frontier catalog: {target_path}")
+    # Header row is row 2 (index 1) in Frontier_Catalog.xlsx
+    df_raw = pd.read_excel(target_path, sheet_name=0, header=1, dtype=str)
     df_raw.columns = [str(c).strip() for c in df_raw.columns]
 
     records: List[Dict[str, Any]] = []
@@ -259,7 +278,7 @@ if __name__ == "__main__":
         "--file",
         type=str,
         default=str(DEFAULT_XLSX),
-        help="Path to Frontier Catalog - Web Business.xlsx",
+        help="Path to Frontier_Catalog.xlsx",
     )
     args = parser.parse_args()
     ingest_frontier(Path(args.file))
