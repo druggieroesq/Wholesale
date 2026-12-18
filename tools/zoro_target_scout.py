@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-tools/zoro_target_scout.py (v3.2 — 13-Digit GTIN Fix + Playwright Proxy Pass-Through)
--------------------------------------------------------------------------------------
+tools/zoro_target_scout.py (v3.3 — SQLite Busy-Lock Retry + Immediate Commit + 13-Digit GTIN + Proxy)
+-----------------------------------------------------------------------------------------------------
 Authenticated Zoro.com MRO Web Portal Scanner & Wholesale Matcher:
 1. Logs into Zoro.com using ZORO_USER / ZORO_PASS (or ZORO_EMAIL / ZORO_PASSWORD) with validated
    ZORO_PROXY support passed to both `requests.Session` and headless Playwright Chromium
@@ -13,7 +13,9 @@ Authenticated Zoro.com MRO Web Portal Scanner & Wholesale Matcher:
 4. Enforces MIN_MONTHLY_VELOCITY (60 u/mo), MIN_UNIT_NET_PROFIT ($3.00/u), and
    MIN_MONTHLY_PROFIT_POOL ($500.00/mo on our rotational share) before promoting deals to
    `verified_deals` or Google Sheets.
-5. Exports verified Zoro hits to `incoming/Zoro_Catalog.csv`, `indexed/Zoro_Catalog.csv`, and
+5. Uses `safe_execute()` with SQLite busy-lock retries and immediate commits so it safely
+   coexists with `master_orchestrator.py` and its concurrent daemons.
+6. Exports verified Zoro hits to `incoming/Zoro_Catalog.csv`, `indexed/Zoro_Catalog.csv`, and
    `indexed/zoro_normalized.csv/.parquet`, and registers them in `catalog_ingest_queue`.
 """
 
@@ -102,6 +104,27 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+
+def safe_execute(
+    conn: sqlite3.Connection,
+    sql: str,
+    params: tuple = (),
+    retries: int = 10,
+    commit: bool = True,
+) -> None:
+    """Execute a SQLite write with exponential backoff on busy/locked errors."""
+    for attempt in range(1, retries + 1):
+        try:
+            conn.execute(sql, params)
+            if commit:
+                conn.commit()
+            return
+        except sqlite3.OperationalError as exc:
+            if "locked" in str(exc).lower() and attempt < retries:
+                time.sleep(0.5 * attempt)
+                continue
+            raise
 
 
 def norm_brand(b: Any) -> str:
@@ -475,8 +498,9 @@ def flush_zoro_catalog_and_queue(records: List[Dict[str, Any]]) -> None:
         conn = sqlite3.connect(DB_PATH, timeout=60.0)
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA busy_timeout = 60000")
-        cur = conn.cursor()
-        cur.execute("""
+        safe_execute(
+            conn,
+            """
             CREATE TABLE IF NOT EXISTS catalog_ingest_queue (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 vendor TEXT NOT NULL,
@@ -494,7 +518,8 @@ def flush_zoro_catalog_and_queue(records: List[Dict[str, Any]]) -> None:
                 updated_at TEXT,
                 UNIQUE(vendor, gtin14)
             )
-        """)
+            """,
+        )
         now_iso = datetime.now(timezone.utc).isoformat()
         for r in records:
             mpn = str(r.get("mpn") or "").strip().upper()
@@ -502,23 +527,36 @@ def flush_zoro_catalog_and_queue(records: List[Dict[str, Any]]) -> None:
             gtin14 = raw_upc.zfill(14) if raw_upc else (f"MPN:{mpn}" if mpn else "")
             if not gtin14:
                 continue
-            cur.execute("""
+            safe_execute(
+                conn,
+                """
                 INSERT OR IGNORE INTO catalog_ingest_queue
                 (vendor, gtin14, raw_upc, mpn, title, wholesale_cost, pack_qty, direct_url, asin, spapi_checked, keepa_checked, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 0, 0, ?, ?)
-            """, (
-                "ZORO",
-                gtin14,
-                raw_upc,
-                mpn,
-                str(r.get("title") or "").strip()[:180],
-                round(float(r["wholesale_cost"]), 4),
-                max(1, int(r.get("pack_qty") or 1)),
-                str(r.get("direct_url") or "").strip(),
-                now_iso,
-                now_iso,
-            ))
-        conn.commit()
+                """,
+                (
+                    "ZORO",
+                    gtin14,
+                    raw_upc,
+                    mpn,
+                    str(r.get("title") or "").strip()[:180],
+                    round(float(r["wholesale_cost"]), 4),
+                    max(1, int(r.get("pack_qty") or 1)),
+                    str(r.get("direct_url") or "").strip(),
+                    now_iso,
+                    now_iso,
+                ),
+                commit=False,
+            )
+        for attempt in range(1, 11):
+            try:
+                conn.commit()
+                break
+            except sqlite3.OperationalError as exc:
+                if "locked" in str(exc).lower() and attempt < 10:
+                    time.sleep(0.5 * attempt)
+                    continue
+                raise
         conn.close()
     except Exception as exc:
         logger.warning(f"Zoro queue registration notice: {exc}")
@@ -657,9 +695,11 @@ def run_zoro_mro_scan(max_items: int = 0, min_roi_pct: float = 15.0, sync_sheet:
             if bb < 20.0:
                 continue
 
-            cur.execute("UPDATE candidate_cache SET zoro_scanned_at = datetime('now') WHERE asin = ?", (asin,))
-            if scanned % 25 == 0:
-                conn.commit()
+            safe_execute(
+                conn,
+                "UPDATE candidate_cache SET zoro_scanned_at = datetime('now') WHERE asin = ?",
+                (asin,),
+            )
 
             res = zoro.search_mro_item(query, expected_upc=upc, expected_mpn=mpn, expected_brand=brand)
             scanned += 1
@@ -732,7 +772,9 @@ def run_zoro_mro_scan(max_items: int = 0, min_roi_pct: float = 15.0, sync_sheet:
                 f"${net_profit:.2f} net ({roi_pct:.1f}% ROI) | Your Pool ${your_pool:.2f}/mo"
             )
 
-            cur.execute("""
+            safe_execute(
+                conn,
+                """
                 INSERT INTO verified_deals (
                     asin, title, brand, vendor, confidence_tier, mpn, upc, sales_rank,
                     monthly_velocity, monthly_profit_pool, buy_box_price,
@@ -759,11 +801,13 @@ def run_zoro_mro_scan(max_items: int = 0, min_roi_pct: float = 15.0, sync_sheet:
                     direct_url = excluded.direct_url,
                     status = CASE WHEN verified_deals.status = 'REJECTED' THEN 'REJECTED' ELSE excluded.status END,
                     updated_at = excluded.updated_at
-            """, (
-                asin, title[:180], norm_brand(brand), "ZORO", "[VERIFIED 95%+]", mpn, upc, rank,
-                vel, monthly_pool, bb, landed_bundle_cogs, landed_bundle_cogs,
-                net_profit, roi_pct, roi_pct, notes, res.get("url", ""), deal_status, now_iso
-            ))
+                """,
+                (
+                    asin, title[:180], norm_brand(brand), "ZORO", "[VERIFIED 95%+]", mpn, upc, rank,
+                    vel, monthly_pool, bb, landed_bundle_cogs, landed_bundle_cogs,
+                    net_profit, roi_pct, roi_pct, notes, res.get("url", ""), deal_status, now_iso
+                ),
+            )
 
             sheet_leads.append({
                 "asin": asin,
@@ -796,7 +840,6 @@ def run_zoro_mro_scan(max_items: int = 0, min_roi_pct: float = 15.0, sync_sheet:
             )
             time.sleep(0.45)
 
-        conn.commit()
         conn.close()
 
         flush_zoro_catalog_and_queue(catalog_records)
@@ -817,7 +860,7 @@ def run_zoro_mro_scan(max_items: int = 0, min_roi_pct: float = 15.0, sync_sheet:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Authenticated Zoro.com MRO Web Portal Scanner v3.2")
+    parser = argparse.ArgumentParser(description="Authenticated Zoro.com MRO Web Portal Scanner v3.3")
     parser.add_argument("--max-items", type=int, default=0, help="Max candidate items to scan on Zoro.com")
     parser.add_argument("--min-roi", type=float, default=15.0, help="Minimum Net ROI % threshold")
     parser.add_argument("--sync-sheet", action="store_true", help="Push newly matched Zoro leads to Google Sheets in 40-row batches")
