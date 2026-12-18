@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """
-tools/zoro_target_scout.py (v3.1 — HTTP/1.1 Akamai Bypass + Direct Parquet Export + 60 u/mo Gate)
----------------------------------------------------------------------------------------------------
+tools/zoro_target_scout.py (v3.2 — 13-Digit GTIN Fix + Playwright Proxy Pass-Through)
+-------------------------------------------------------------------------------------
 Authenticated Zoro.com MRO Web Portal Scanner & Wholesale Matcher:
-1. Logs into Zoro.com using ZORO_USER / ZORO_PASS (or ZORO_EMAIL / ZORO_PASSWORD) with validated ZORO_PROXY
-   support and headless Playwright Chromium (`--disable-http2`) fallback.
-2. Enforces the NFD-normalized IP blocklist (`permanent_blocks` + structured entries) and weight/pack guards.
-3. Validates that the matched Zoro product's MPN/UPC/brand matches the queried candidate.
-4. Enforces MIN_MONTHLY_VELOCITY (60 u/mo), MIN_UNIT_NET_PROFIT ($3.00/u), and MIN_MONTHLY_PROFIT_POOL
-   ($500.00/mo on our rotational share) before promoting deals to `verified_deals` or Google Sheets.
+1. Logs into Zoro.com using ZORO_USER / ZORO_PASS (or ZORO_EMAIL / ZORO_PASSWORD) with validated
+   ZORO_PROXY support passed to both `requests.Session` and headless Playwright Chromium
+   (`--disable-http2`) fallback.
+2. Enforces the NFD-normalized IP blocklist (`permanent_blocks` + structured entries) and
+   weight/pack guards.
+3. Validates that the matched Zoro product's MPN/UPC/brand matches the queried candidate,
+   normalizing 11-digit and leading-zero 13-digit GTINs to 12-digit UPCs.
+4. Enforces MIN_MONTHLY_VELOCITY (60 u/mo), MIN_UNIT_NET_PROFIT ($3.00/u), and
+   MIN_MONTHLY_PROFIT_POOL ($500.00/mo on our rotational share) before promoting deals to
+   `verified_deals` or Google Sheets.
 5. Exports verified Zoro hits to `incoming/Zoro_Catalog.csv`, `indexed/Zoro_Catalog.csv`, and
    `indexed/zoro_normalized.csv/.parquet`, and registers them in `catalog_ingest_queue`.
 """
@@ -113,9 +117,12 @@ def clean_alnum(val: Any) -> str:
 
 
 def normalize_upc(val: Any) -> str:
+    """Normalize 11-digit, 12-digit, leading-zero 13-digit GTIN/EAN, or 14-digit codes."""
     digits = re.sub(r"\D", "", str(val or ""))
     if len(digits) == 11:
         digits = "0" + digits
+    elif len(digits) == 13 and digits.startswith("0"):
+        digits = digits[1:]
     return digits if len(digits) in (12, 13, 14) and len(set(digits)) > 1 else ""
 
 
@@ -132,6 +139,23 @@ def sanitize_proxy_url(raw_proxy: str) -> str:
         return p
     except Exception:
         return ""
+
+
+def build_playwright_proxy(proxy_url: str) -> Optional[Dict[str, str]]:
+    """Convert a validated proxy URL into Playwright's proxy config dict."""
+    if not proxy_url:
+        return None
+    try:
+        parsed = urlparse(proxy_url)
+        if not parsed.hostname or not parsed.port:
+            return None
+        cfg: Dict[str, str] = {"server": f"{parsed.scheme or 'http'}://{parsed.hostname}:{parsed.port}"}
+        if parsed.username and parsed.password:
+            cfg["username"] = parsed.username
+            cfg["password"] = parsed.password
+        return cfg
+    except Exception:
+        return None
 
 
 def load_blocked_brands() -> Set[str]:
@@ -208,9 +232,9 @@ class ZoroWholesaleSession:
         self.username = username
         self.password = password
         self.session = requests.Session()
-        valid_proxy = sanitize_proxy_url(proxy_url)
-        if valid_proxy:
-            self.session.proxies.update({"http": valid_proxy, "https": valid_proxy})
+        self.proxy_url = sanitize_proxy_url(proxy_url)
+        if self.proxy_url:
+            self.session.proxies.update({"http": self.proxy_url, "https": self.proxy_url})
             logger.info("Configured validated ZORO_PROXY endpoint.")
         elif proxy_url:
             logger.warning("Ignoring unconfigured placeholder ZORO_PROXY ('host:port'); using direct session.")
@@ -230,21 +254,29 @@ class ZoroWholesaleSession:
             return False
 
         try:
+            launch_kwargs: Dict[str, Any] = {
+                "headless": True,
+                "args": [
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-http2",
+                    "--disable-blink-features=AutomationControlled",
+                ],
+            }
+            pw_proxy = build_playwright_proxy(self.proxy_url)
+            if pw_proxy:
+                launch_kwargs["proxy"] = pw_proxy
+                logger.info("Passing validated ZORO_PROXY to Playwright: %s", pw_proxy["server"])
+
             with sync_playwright() as p:
-                browser = p.chromium.launch(
-                    headless=True,
-                    args=[
-                        "--no-sandbox",
-                        "--disable-dev-shm-usage",
-                        "--disable-http2",
-                        "--disable-blink-features=AutomationControlled",
-                    ],
-                )
+                browser = p.chromium.launch(**launch_kwargs)
                 ctx = browser.new_context(user_agent=USER_AGENT, ignore_https_errors=True)
                 page = ctx.new_page()
                 page.goto("https://www.zoro.com/login/", wait_until="domcontentloaded", timeout=35000)
                 page.wait_for_timeout(2000)
-                u_loc = page.locator("input[type='email']:visible, input[name*='user' i]:visible, input[name*='email' i]:visible").first
+                u_loc = page.locator(
+                    "input[type='email']:visible, input[name*='user' i]:visible, input[name*='email' i]:visible"
+                ).first
                 p_loc = page.locator("input[type='password']:visible").first
                 if u_loc.count() > 0 and p_loc.count() > 0:
                     u_loc.fill(self.username, timeout=12000)
@@ -322,7 +354,11 @@ class ZoroWholesaleSession:
             exp_mpn_clean = clean_alnum(expected_mpn)
             exp_brand_norm = norm_brand(expected_brand)
 
-            for raw_json in re.findall(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', html, re.DOTALL | re.I):
+            for raw_json in re.findall(
+                r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+                html,
+                re.DOTALL | re.I,
+            ):
                 try:
                     data = json.loads(raw_json.strip())
                     items = data if isinstance(data, list) else data.get("@graph", [data])
@@ -339,7 +375,9 @@ class ZoroWholesaleSession:
 
                         sku = str(obj.get("sku") or "").strip().upper()
                         mpn = str(obj.get("mpn") or "").strip().upper()
-                        gtin = normalize_upc(obj.get("gtin12") or obj.get("gtin13") or obj.get("gtin14") or obj.get("gtin") or "")
+                        gtin = normalize_upc(
+                            obj.get("gtin12") or obj.get("gtin13") or obj.get("gtin14") or obj.get("gtin") or ""
+                        )
                         b_raw = obj.get("brand")
                         b_name = b_raw.get("name", "") if isinstance(b_raw, dict) else str(b_raw or "")
                         title = str(obj.get("name") or "").strip()
@@ -357,7 +395,12 @@ class ZoroWholesaleSession:
                                 or exp_mpn_clean in clean_alnum(title)
                             )
                         )
-                        brand_ok = (not exp_brand_norm) or (not b_name) or (exp_brand_norm in norm_brand(b_name)) or (norm_brand(b_name) in exp_brand_norm)
+                        brand_ok = (
+                            (not exp_brand_norm)
+                            or (not b_name)
+                            or (exp_brand_norm in norm_brand(b_name))
+                            or (norm_brand(b_name) in exp_brand_norm)
+                        )
 
                         if (upc_match or mpn_match) and brand_ok:
                             return {
@@ -381,7 +424,11 @@ class ZoroWholesaleSession:
                         continue
 
                 price_el = card.select_one("[data-contract-price], .price, [data-za='product-price']")
-                price_txt = price_el.get("data-contract-price") if (price_el and price_el.get("data-contract-price")) else (price_el.get_text() if price_el else "")
+                price_txt = (
+                    price_el.get("data-contract-price")
+                    if (price_el and price_el.get("data-contract-price"))
+                    else (price_el.get_text() if price_el else "")
+                )
                 m_p = re.search(r"(\d[\d,]*\.\d{2})", str(price_txt))
                 if not m_p:
                     continue
@@ -770,7 +817,7 @@ def run_zoro_mro_scan(max_items: int = 0, min_roi_pct: float = 15.0, sync_sheet:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Authenticated Zoro.com MRO Web Portal Scanner v3.1")
+    parser = argparse.ArgumentParser(description="Authenticated Zoro.com MRO Web Portal Scanner v3.2")
     parser.add_argument("--max-items", type=int, default=0, help="Max candidate items to scan on Zoro.com")
     parser.add_argument("--min-roi", type=float, default=15.0, help="Minimum Net ROI % threshold")
     parser.add_argument("--sync-sheet", action="store_true", help="Push newly matched Zoro leads to Google Sheets in 40-row batches")
