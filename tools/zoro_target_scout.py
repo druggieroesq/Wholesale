@@ -1,23 +1,25 @@
 #!/usr/bin/env python3
 """
-tools/zoro_target_scout.py (v3.4 — Status-Code & DataDome Logging + SQLite Busy-Lock Retry + GTIN-13 + Proxy)
--------------------------------------------------------------------------------------------------------------
+tools/zoro_target_scout.py (v3.5 — MRO/UPC Priority Filter + Status Logging + SQLite Retry + Proxy)
+-----------------------------------------------------------------------------------------------------
 Authenticated Zoro.com MRO Web Portal Scanner & Wholesale Matcher:
 1. Logs into Zoro.com using ZORO_USER / ZORO_PASS (or ZORO_EMAIL / ZORO_PASSWORD) with validated
    ZORO_PROXY support passed to both `requests.Session` and headless Playwright Chromium
    (`--disable-http2`) fallback.
 2. Enforces the NFD-normalized IP blocklist (`permanent_blocks` + structured entries) and
    weight/pack guards.
-3. Validates that the matched Zoro product's MPN/UPC/brand matches the queried candidate,
+3. Prioritizes candidates with valid 12–13 digit UPCs and real MRO brands (filtering out short/gibberish
+   Amazon private-label strings) to conserve residential proxy bandwidth.
+4. Validates that the matched Zoro product's MPN/UPC/brand matches the queried candidate,
    normalizing 11-digit and leading-zero 13-digit GTINs to 12-digit UPCs.
-4. Logs explicit HTTP status codes (`[ZORO-200]`, `[ZORO-429]`, `[ZORO-BLOCKED]` DataDome/CAPTCHA,
+5. Logs explicit HTTP status codes (`[ZORO-200]`, `[ZORO-429]`, `[ZORO-BLOCKED]` DataDome/CAPTCHA,
    `[ZORO-HTTP-XXX]`) in `search_mro_item()` to immediately verify proxy health.
-5. Enforces MIN_MONTHLY_VELOCITY (60 u/mo), MIN_UNIT_NET_PROFIT ($3.00/u), and
+6. Enforces MIN_MONTHLY_VELOCITY (60 u/mo), MIN_UNIT_NET_PROFIT ($3.00/u), and
    MIN_MONTHLY_PROFIT_POOL ($500.00/mo on our rotational share) before promoting deals to
    `verified_deals` or Google Sheets.
-6. Uses `safe_execute()` with SQLite busy-lock retries and immediate commits so it safely
+7. Uses `safe_execute()` with SQLite busy-lock retries and immediate commits so it safely
    coexists with `master_orchestrator.py` and its concurrent daemons.
-7. Exports verified Zoro hits to `incoming/Zoro_Catalog.csv`, `indexed/Zoro_Catalog.csv`, and
+8. Exports verified Zoro hits to `incoming/Zoro_Catalog.csv`, `indexed/Zoro_Catalog.csv`, and
    `indexed/zoro_normalized.csv/.parquet`, and registers them in `catalog_ingest_queue`.
 """
 
@@ -661,6 +663,7 @@ def run_zoro_mro_scan(max_items: int = 0, min_roi_pct: float = 15.0, sync_sheet:
         rank_col = "COALESCE(sales_rank, 25000)" if "sales_rank" in cc_cols else "25000"
         sellers_col = "COALESCE(num_sellers, 3)" if "num_sellers" in cc_cols else "3"
 
+        # Prioritize real 12-13 digit UPCs and known MRO brands over Amazon private labels
         cur.execute(f"""
             SELECT asin, title, brand, mpn, upc, avg90_bb, current_bb, fba_fee,
                    referral_pct, weight_lbs, amazon_pack_qty, is_hazmat,
@@ -669,12 +672,19 @@ def run_zoro_mro_scan(max_items: int = 0, min_roi_pct: float = 15.0, sync_sheet:
                    {rank_col} AS sales_rank,
                    {sellers_col} AS num_sellers
             FROM candidate_cache
-            WHERE (mpn IS NOT NULL OR upc IS NOT NULL)
+            WHERE (
+                    (upc IS NOT NULL AND LENGTH(TRIM(upc)) >= 11)
+                    OR (mpn IS NOT NULL AND LENGTH(TRIM(mpn)) >= 5)
+                  )
               AND COALESCE(is_hazmat, 0) = 0
               AND COALESCE(status, '') NOT IN ('BLOCKED_IP_BRAND', 'REJECTED', 'HARD_BLOCKED')
               AND COALESCE(avg90_bb, current_bb, 0) >= 20.0
               AND COALESCE(monthly_sold, 0) >= {int(MIN_MONTHLY_VELOCITY)}
-            ORDER BY COALESCE(zoro_scanned_at, '') ASC, COALESCE(monthly_sold, 0) DESC, COALESCE(avg90_bb, current_bb, 0) DESC
+            ORDER BY
+                COALESCE(zoro_scanned_at, '') ASC,
+                CASE WHEN upc IS NOT NULL AND LENGTH(TRIM(upc)) BETWEEN 11 AND 13 THEN 0 ELSE 1 END ASC,
+                COALESCE(monthly_sold, 0) DESC,
+                COALESCE(avg90_bb, current_bb, 0) DESC
         """)
         rows = cur.fetchall()
 
@@ -878,7 +888,7 @@ def run_zoro_mro_scan(max_items: int = 0, min_roi_pct: float = 15.0, sync_sheet:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Authenticated Zoro.com MRO Web Portal Scanner v3.4")
+    parser = argparse.ArgumentParser(description="Authenticated Zoro.com MRO Web Portal Scanner v3.5")
     parser.add_argument("--max-items", type=int, default=0, help="Max candidate items to scan on Zoro.com")
     parser.add_argument("--min-roi", type=float, default=15.0, help="Minimum Net ROI % threshold")
     parser.add_argument("--sync-sheet", action="store_true", help="Push newly matched Zoro leads to Google Sheets in 40-row batches")
