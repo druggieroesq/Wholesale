@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
-tools/scrape_clearbrand.py (v4.2 — Per-Category Browser + Resume Support)
--------------------------------------------------------------------------
+tools/scrape_clearbrand.py (v4.3 — Per-Category Browser + Safe Pipe-Delimited Resume)
+-------------------------------------------------------------------------------------
 Scrapes https://www.clearbranddistribution.com catalog pages and intercepted
 JSON API responses.
 
-Key Fixes in v4.2:
+Key Features in v4.3:
   - Relaunches a fresh Chromium browser context per category to prevent
     memory-related "Target page, context or browser has been closed" crashes.
   - Saves progress incrementally after every category to incoming/ and indexed/.
-  - Adds --categories CLI flag to resume specific categories cleanly.
+  - Uses pipe-delimited (|) --categories flag so names with commas
+    (e.g., "Patio, Lawn & Garden") parse cleanly.
 """
 
 import argparse
@@ -22,7 +23,7 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
-from urllib.parse import quote_plus, urljoin, urlparse
+from urllib.parse import quote_plus, urlparse
 
 import pandas as pd
 from dotenv import load_dotenv
@@ -262,7 +263,13 @@ def login_clearbrand(page) -> bool:
     return False
 
 
-def scrape_category(cat: str, max_pages: int, max_items: int, blocked: Set[str], records_by_asin: Dict[str, Dict[str, Any]]) -> None:
+def scrape_category(
+    cat: str,
+    max_pages: int,
+    max_items: int,
+    blocked: Set[str],
+    records_by_asin: Dict[str, Dict[str, Any]],
+) -> None:
     """Launch a fresh Chromium instance for a single category to avoid memory crashes."""
     from playwright.sync_api import sync_playwright
 
@@ -334,13 +341,13 @@ def scrape_category(cat: str, max_pages: int, max_items: int, blocked: Set[str],
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Clearbrand Scraper v4.2 (Per-Category Browser)")
+    parser = argparse.ArgumentParser(description="Clearbrand Scraper v4.3 (Per-Category Browser)")
     parser.add_argument("--max-items", type=int, default=50000)
     parser.add_argument("--max-pages", type=int, default=200, help="Max pages per category")
     parser.add_argument(
         "--categories",
         default="",
-        help="Comma-separated category subset (e.g. 'Beauty & Personal Care,Grocery & Gourmet Food')",
+        help="Pipe-delimited category subset (e.g. 'Beauty & Personal Care|Patio, Lawn & Garden')",
     )
     parser.add_argument("--skip-keepa", action="store_true", help="Kept for CLI compatibility")
     args = parser.parse_args()
@@ -356,7 +363,7 @@ def main() -> None:
     try:
         blocked = load_blocked_brands()
         categories = (
-            [c.strip() for c in args.categories.split(",") if c.strip()]
+            [c.strip() for c in args.categories.split("|") if c.strip()]
             if args.categories.strip()
             else PRIORITY_CATEGORIES
         )
@@ -371,7 +378,7 @@ def main() -> None:
 
         rows = list(records_by_asin.values())[: args.max_items]
         save_catalog(rows)
-        logger.info("Clearbrand v4.2 complete: clean_portal_skus=%d", len(rows))
+        logger.info("Clearbrand v4.3 complete: clean_portal_skus=%d", len(rows))
 
         if rows:
             for cmd in (
