@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-tools/ingest_bci_catalog.py (v3.5 — Unified ip_blocklist.json + distributor_restricted_brands + UPC-12 Normalization + BCI Vendor # Shield + Parquet Index + Auto-Sync)
----------------------------------------------------------------------------------------------------------------
+tools/ingest_bci_catalog.py (v3.6 — Ingest Hygiene + Universal SP-API UPC Hook + Raw UPC Backfill + Unified IP Shield)
+----------------------------------------------------------------------------------------------------------------------
 Dedicated BCI Full Inventory Parser & Normalizer ('Inven5Full' schema):
 - Reads `data/ip_blocklist.json` (`brands` with `status == "PERMANENT_BLOCK"` + `bci_restricted_vendor_numbers`).
 - Creates/seeds SQLite `distributor_restricted_brands` for BCI (ZYMOX, AQUEON, FOXFARM, FOX FARM, EARTHBATH,
@@ -9,16 +9,15 @@ Dedicated BCI Full Inventory Parser & Normalizer ('Inven5Full' schema):
   `data/ip_blocklist.json` in place while preserving the full dict schema.
 - Purges any previously matched restricted deals (`BLOCKED_IP_BRAND` / `BCI_RESTRICTED`) and known OOS/discontinued
   SKUs (`B000Z3ODTG`, `02720`, `1PB-470BL12` -> `BCI_OOS_DISCONTINUED`) in SQLite `verified_deals`.
-- Normalizes `0`-prefixed 13-digit GTINs to 12-digit UPC-A so BCI stops flagging valid US barcodes.
-- Maps exact BCI columns (`UPC12`/`UPC10`, `MFGNUMBER`/`ITEM`, `PRICE`/`DEALERPRICE`, `QTYONHAND`, `WEIGHT`),
-  generates direct `https://www.bcidist.com/search?q=...` URLs, writes `BCI_Catalog.csv`,
-  `bci_normalized_index.csv`, `bci_normalized.csv`, and `bci_normalized.parquet` to `indexed/`,
-  registers SKUs in `catalog_ingest_queue`, and runs `auto_cross_catalog_matcher_daemon.py` +
-  `push_full_backlog_to_sheet.py --batch-size 75`.
+- Normalizes `0`-prefixed 13-digit GTINs to 12-digit UPC-A and runs `clean_title()` on `DESCRIPTION50`.
+- Backfills missing `raw_upc` on existing `catalog_ingest_queue` rows for BCI.
+- Automatically chains zero-Gemini `tools/spapi_upc_matcher.py --vendors BCI` before
+  `auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py --batch-size 75`.
 """
 
 import argparse
 import fcntl
+import html
 import json
 import logging
 import os
@@ -41,6 +40,8 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 load_dotenv(ROOT_DIR / ".env", override=True)
+
+VENDOR_NAME = "BCI"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -91,6 +92,12 @@ BCI_SEEDED_RESTRICTIONS: List[Tuple[str, str, str]] = [
 
 BCI_OOS_DISCONTINUED_ASINS: Set[str] = {"B000Z3ODTG"}
 BCI_OOS_DISCONTINUED_MPNS: Set[str] = {"02720", "1PB-470BL12"}
+
+
+def clean_title(text: Any) -> str:
+    """v3.6 ingest hygiene: unescape HTML entities and collapse extra whitespace."""
+    t = html.unescape(str(text or ""))
+    return re.sub(r"\s+", " ", t).strip()
 
 
 def norm_brand(text: Any) -> str:
@@ -271,7 +278,7 @@ def is_bci_restricted(
 
     b = norm_brand(brand)
     t = norm_brand(title)
-    if not b or b in ("BCI", "UNKNOWN", "GENERIC", "NA") or b in blocked_brands:
+    if not b or b in (VENDOR_NAME, "UNKNOWN", "GENERIC", "NA") or b in blocked_brands:
         return True
 
     for sub in RESTRICTED_SUBBRAND_LINES:
@@ -309,7 +316,7 @@ def purge_restricted_deals_in_db(blocked_brands: Set[str]) -> int:
         a_up = str(asin or "").upper()
         m_up = str(mpn or "").upper()
 
-        if v_up == "BCI" and (a_up in BCI_OOS_DISCONTINUED_ASINS or m_up in BCI_OOS_DISCONTINUED_MPNS):
+        if v_up == VENDOR_NAME and (a_up in BCI_OOS_DISCONTINUED_ASINS or m_up in BCI_OOS_DISCONTINUED_MPNS):
             cur.execute(
                 "UPDATE verified_deals SET status = 'BCI_OOS_DISCONTINUED', updated_at = ? WHERE asin = ?",
                 (now_iso, asin),
@@ -399,6 +406,7 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
 
     now_iso = datetime.now(timezone.utc).isoformat()
     inserted = 0
+    backfilled_upcs = 0
     for r in records:
         raw_upc = str(r.get("upc") or "").strip()
         mpn = str(r.get("mpn") or r.get("bci_item") or "").strip().upper()
@@ -411,11 +419,11 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
             (vendor, gtin14, raw_upc, mpn, title, wholesale_cost, pack_qty, direct_url, asin, spapi_checked, keepa_checked, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 0, 0, ?, ?)
         """, (
-            "BCI",
+            VENDOR_NAME,
             gtin14,
             raw_upc,
             mpn,
-            str(r.get("title") or "").strip()[:180],
+            clean_title(r.get("title"))[:180],
             round(float(r["unit_cost"]), 4),
             1,
             str(r.get("direct_url") or "").strip(),
@@ -424,12 +432,28 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
         ))
         inserted += cur.rowcount
 
+        # Backfill missing raw_upc if row existed previously with blank raw_upc
+        if cur.rowcount == 0 and raw_upc:
+            upd = cur.execute("""
+                UPDATE catalog_ingest_queue
+                SET raw_upc = ?, updated_at = ?
+                WHERE vendor = ? AND gtin14 = ? AND (raw_upc IS NULL OR LENGTH(TRIM(raw_upc)) < 11)
+            """, (raw_upc, now_iso, VENDOR_NAME, gtin14))
+            backfilled_upcs += upd.rowcount
+
     conn.commit()
     conn.close()
+    if backfilled_upcs:
+        logger.info(f"Backfilled {backfilled_upcs} missing raw_upc values into existing BCI queue rows.")
     return inserted
 
 
-def ingest_bci_workbook(feed_path: str = "", min_qty_on_hand: int = 1, max_weight_lbs: float = 10.0) -> Path:
+def ingest_bci_workbook(
+    feed_path: str = "",
+    min_qty_on_hand: int = 1,
+    max_weight_lbs: float = 10.0,
+    skip_pipeline: bool = False,
+) -> Path:
     blocked_brands, blocked_vendor_nums = load_unified_ip_blocklist()
     purge_restricted_deals_in_db(blocked_brands)
 
@@ -458,7 +482,7 @@ def ingest_bci_workbook(feed_path: str = "", min_qty_on_hand: int = 1, max_weigh
             continue
 
         std_code = str(row.get("STD", "EA")).strip().upper()
-        desc50 = str(row.get("DESCRIPTION50", "")).strip()
+        desc50 = clean_title(row.get("DESCRIPTION50", ""))
         if std_code == "DS" or "DISPLAY" in desc50.upper():
             skipped_display += 1
             continue
@@ -523,7 +547,7 @@ def ingest_bci_workbook(feed_path: str = "", min_qty_on_hand: int = 1, max_weigh
         direct_url = f"https://www.bcidist.com/search?q={lookup_q}"
 
         normalized_rows.append({
-            "vendor": "BCI",
+            "vendor": VENDOR_NAME,
             "bci_item": bci_item,
             "sku": bci_item or mpn_val,
             "upc": upc12,
@@ -570,9 +594,18 @@ def ingest_bci_workbook(feed_path: str = "", min_qty_on_hand: int = 1, max_weigh
         f"{skipped_heavy:,} >{max_weight_lbs}lb, {skipped_ip:,} 3rd-party/IP-restricted)."
     )
 
-    if len(out_df) > 0:
+    if not skip_pipeline and len(out_df) > 0:
         for cmd in (
+            # 1. Zero-Gemini universal SP-API UPC batch matcher scoped to BCI
+            [
+                sys.executable,
+                str(ROOT_DIR / "tools" / "spapi_upc_matcher.py"),
+                "--vendors", VENDOR_NAME,
+                "--max-rows", "15000",
+            ],
+            # 2. Cross-catalog matcher daemon fallback
             [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
+            # 3. Sheet sync
             [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
         ):
             if Path(cmd[1]).exists():
@@ -583,10 +616,11 @@ def ingest_bci_workbook(feed_path: str = "", min_qty_on_hand: int = 1, max_weigh
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="BCI Full Inventory ('Inven5Full') Normalizer v3.5")
+    parser = argparse.ArgumentParser(description="BCI Full Inventory ('Inven5Full') Normalizer v3.6")
     parser.add_argument("--feed", type=str, default="", help="Optional path to BCI .xlsx file")
     parser.add_argument("--min-qty", type=int, default=1, help="Minimum QTYONHAND required")
     parser.add_argument("--max-weight", type=float, default=10.0, help="Maximum unit weight in lbs")
+    parser.add_argument("--skip-pipeline", action="store_true", help="Only normalize/enqueue (skip matcher & sheet sync)")
     args = parser.parse_args()
 
     lock_fp = open(INGEST_LOCK, "w")
@@ -598,7 +632,12 @@ def main() -> None:
         return
 
     try:
-        ingest_bci_workbook(feed_path=args.feed, min_qty_on_hand=args.min_qty, max_weight_lbs=args.max_weight)
+        ingest_bci_workbook(
+            feed_path=args.feed,
+            min_qty_on_hand=args.min_qty,
+            max_weight_lbs=args.max_weight,
+            skip_pipeline=args.skip_pipeline,
+        )
     finally:
         try:
             fcntl.flock(lock_fp, fcntl.LOCK_UN)
