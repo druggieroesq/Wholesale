@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """
-tools/multipack_reverse_upc_hunter.py (v3.1 - Staged Match Hydrator + All 18 Distributors)
-------------------------------------------------------------------------------------------
+tools/multipack_reverse_upc_hunter.py (v3.2 — Zero-Zoro + Pack-Check Guard + Status Preservation + Ingest Hygiene)
+--------------------------------------------------------------------------------------------------------------------
 Reverse-queries Keepa for verified catalog UPCs/GTINs AND hydrates staged real-catalog ASIN
-matches (`verified_deals.status = 'NEEDS_KEEPA_HYDRATION'`) across all 18 distributors:
-1. Hydrates `NEEDS_KEEPA_HYDRATION` ASINs in 25-ASIN batches (updating Buy Box, velocity,
-   fees, and promoting qualifying rows to `ACTIVE`).
-2. Queries SQLite `catalog_ingest_queue` (`keepa_checked = 0` rows) and indexed `.parquet` / `.csv` / `.xlsx`
+matches (`verified_deals.status = 'NEEDS_KEEPA_HYDRATION'`) across all active distributors:
+1. Permanently excludes Zoro from vendor mapping and catalog scanning.
+2. Hard-quarantines Sub-15% COGS / Pack-Check mismatches as `QUARANTINED_PACK_CHECK` instead of `ACTIVE`.
+3. Preserves terminal/audit statuses (`REJECTED`, `ZORO_PAUSED`, `BLOCKED_IP_BRAND`, `BCI_RESTRICTED`,
+   `BCI_OOS_DISCONTINUED`) on `ON CONFLICT(asin) DO UPDATE`.
+4. Queries SQLite `catalog_ingest_queue` (`keepa_checked = 0` rows) and indexed `.parquet` / `.csv` / `.xlsx`
    catalogs in `data/catalogs/wholesale_catalogs/indexed/`.
 """
 
 import argparse
 import fcntl
+import html
 import json
 import logging
 import os
@@ -41,6 +44,8 @@ except Exception:
     MIN_MONTHLY_VELOCITY = 60
     MIN_MONTHLY_PROFIT_POOL = 500.00
     MIN_UNIT_NET_PROFIT = 3.00
+
+MIN_VERIFIED_COGS_RATIO = float(os.getenv("MIN_VERIFIED_COGS_RATIO", "0.15"))
 
 logging.basicConfig(
     level=logging.INFO,
@@ -105,7 +110,6 @@ VENDOR_CANONICAL_MAP = {
     "FASTENAL": "Fastenal",
     "PRIME NATIONAL": "Prime National",
     "CONTARMARKET": "Contarmarket",
-    "ZORO": "Zoro",
     "BCI": "BCI",
     "AFFIRMA": "Affirma",
     "EE DISTRIBUTION": "EE Distribution",
@@ -126,9 +130,26 @@ VENDOR_CANONICAL_MAP = {
     "LOLLICUPSTORE": "LollicupStore",
 }
 
+PRESERVED_STATUSES = (
+    "REJECTED",
+    "ZORO_PAUSED",
+    "BLOCKED_IP_BRAND",
+    "BCI_RESTRICTED",
+    "BCI_OOS_DISCONTINUED",
+    "DISMISSED",
+)
+
+
+def clean_title(text: Any) -> str:
+    t = html.unescape(str(text or ""))
+    t = re.sub(r"May melt during shipment.*$", "", t, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", t).strip()
+
 
 def canonical_vendor_name(raw_v: str) -> str:
     key = re.sub(r"\s+", " ", str(raw_v or "").upper().replace("_", " ")).strip()
+    if "ZORO" in key:
+        return ""
     return VENDOR_CANONICAL_MAP.get(key, str(raw_v or "").strip())
 
 
@@ -188,6 +209,8 @@ def to_keepa_code(val: Any) -> str:
         d = d[2:]
     elif len(d) == 14 and d.startswith("0"):
         d = d[1:]
+    elif len(d) == 13 and d.startswith("0"):
+        d = d[1:]
     elif len(d) < 12:
         d = d.zfill(12)
     return d if len(d) in (12, 13, 14) else ""
@@ -207,6 +230,8 @@ def extract_pack_qty(title: str) -> int:
 def detect_vendor(filepath: Path) -> str:
     fn = filepath.name.lower()
     full = str(filepath).lower()
+    if "zoro" in fn:
+        return ""
     if "atlantic" in fn:
         return "Atlantic Spice"
     if "frontier" in fn:
@@ -233,8 +258,6 @@ def detect_vendor(filepath: Path) -> str:
         return "Clearbrand"
     if "lollicup" in fn:
         return "LollicupStore"
-    if "zoro" in fn:
-        return "Zoro"
     if fn.startswith("jb_") or "jb_tool" in fn or "jbtool" in fn or "/jb/" in full:
         return "JB Tools"
     if "petedge" in fn or "pet_edge" in fn:
@@ -292,6 +315,7 @@ def hydrate_staged_verified_deals(conn: sqlite3.Connection, max_asins: int = 250
         FROM verified_deals
         WHERE status = 'NEEDS_KEEPA_HYDRATION'
           AND COALESCE(wholesale_cost, 0) > 0.25
+          AND UPPER(COALESCE(vendor, '')) NOT LIKE '%ZORO%'
         LIMIT ?
     """, (max_asins,)).fetchall()
     if not rows:
@@ -302,6 +326,7 @@ def hydrate_staged_verified_deals(conn: sqlite3.Connection, max_asins: int = 250
     logger.info(f"Hydrating {len(asins)} staged NEEDS_KEEPA_HYDRATION catalog matches via Keepa...")
 
     promoted = 0
+    quarantined = 0
     now_iso = datetime.now(timezone.utc).isoformat()
     for i in range(0, len(asins), 25):
         batch = asins[i : i + 25]
@@ -333,16 +358,20 @@ def hydrate_staged_verified_deals(conn: sqlite3.Connection, max_asins: int = 250
                 cur.execute("UPDATE verified_deals SET status = 'NO_BUYBOX', updated_at = ? WHERE asin = ?", (now_iso, asin))
                 continue
 
+            cogs_ratio = cogs / bb
             net = round(bb - (bb * 0.15) - fba_fee - cogs, 2)
             roi = round((net / max(0.01, cogs)) * 100.0, 1)
             pool = round(vel * net, 2)
-            new_status = (
-                "ACTIVE"
-                if (vel >= int(MIN_MONTHLY_VELOCITY) and net >= float(MIN_UNIT_NET_PROFIT) and pool >= float(MIN_MONTHLY_PROFIT_POOL) and 15.0 <= roi <= 350.0)
-                else "LOW_VELOCITY_PRUNED"
-            )
-            if new_status == "ACTIVE":
+
+            if cogs_ratio < MIN_VERIFIED_COGS_RATIO:
+                new_status = "QUARANTINED_PACK_CHECK"
+                quarantined += 1
+            elif vel >= int(MIN_MONTHLY_VELOCITY) and net >= float(MIN_UNIT_NET_PROFIT) and pool >= float(MIN_MONTHLY_PROFIT_POOL) and 15.0 <= roi <= 350.0:
+                new_status = "ACTIVE"
                 promoted += 1
+            else:
+                new_status = "LOW_VELOCITY_PRUNED"
+
             cur.execute("""
                 UPDATE verified_deals
                 SET buy_box_price = ?, net_profit = ?, roi_pct = ?, roi_percent = ?,
@@ -350,7 +379,7 @@ def hydrate_staged_verified_deals(conn: sqlite3.Connection, max_asins: int = 250
                 WHERE asin = ?
             """, (bb, net, roi, roi, vel, pool, bsr, new_status, now_iso, asin))
         conn.commit()
-    logger.info(f"Staged match hydration complete: +{promoted} promoted to ACTIVE.")
+    logger.info(f"Staged match hydration complete: +{promoted} promoted to ACTIVE, {quarantined} quarantined (Sub-15% COGS).")
     return promoted
 
 
@@ -375,12 +404,13 @@ def load_queue_upcs(
                 FROM catalog_ingest_queue
                 WHERE COALESCE(keepa_checked, 0) = 0
                   AND wholesale_cost > 0.15
+                  AND UPPER(COALESCE(vendor, '')) NOT LIKE '%ZORO%'
                 ORDER BY id DESC
             """).fetchall()
 
             for r in rows:
                 vendor = canonical_vendor_name(r["vendor"])
-                if vendor not in allowed_vendors or vendor_counts.get(vendor, 0) >= max_per_vendor:
+                if not vendor or vendor not in allowed_vendors or vendor_counts.get(vendor, 0) >= max_per_vendor:
                     continue
                 code = to_keepa_code(r["raw_upc"] or r["gtin14"])
                 if not code:
@@ -395,7 +425,7 @@ def load_queue_upcs(
                     upc_map[code] = {
                         "vendor": vendor,
                         "cost": round(c_val, 4),
-                        "title": str(r["title"] or "").strip(),
+                        "title": clean_title(r["title"]),
                         "sku": str(r["mpn"] or "").strip(),
                         "direct_url": str(r["direct_url"] or "").strip(),
                         "queue_id": int(r["id"]),
@@ -412,7 +442,7 @@ def load_target_catalog_upcs(
     vendor_counts: Dict[str, int] = {}
 
     default_vendors = set(VENDOR_CANONICAL_MAP.values())
-    allowed_vendors = {canonical_vendor_name(v) for v in target_vendors} if target_vendors else default_vendors
+    allowed_vendors = {canonical_vendor_name(v) for v in target_vendors if canonical_vendor_name(v)} if target_vendors else default_vendors
 
     load_queue_upcs(upc_map, vendor_counts, allowed_vendors, max_per_vendor)
 
@@ -427,10 +457,10 @@ def load_target_catalog_upcs(
 
         for f in files:
             fn_low = str(f).lower()
-            if any(skip in fn_low for skip in ("contour", "restricted_skipped")):
+            if any(skip in fn_low for skip in ("contour", "restricted_skipped", "zoro")):
                 continue
             vendor = detect_vendor(f)
-            if vendor not in allowed_vendors or vendor_counts.get(vendor, 0) >= max_per_vendor:
+            if not vendor or vendor not in allowed_vendors or vendor_counts.get(vendor, 0) >= max_per_vendor:
                 continue
 
             try:
@@ -475,7 +505,7 @@ def load_target_catalog_upcs(
                         upc_map[code] = {
                             "vendor": vendor,
                             "cost": round(c_val, 4),
-                            "title": str(r.get(title_c) or "").strip() if title_c else "",
+                            "title": clean_title(r.get(title_c)) if title_c else "",
                             "sku": str(r.get(sku_c) or "").strip() if sku_c else "",
                             "direct_url": d_url,
                         }
@@ -499,7 +529,7 @@ def parse_keepa_product(
 ) -> Optional[Dict[str, Any]]:
     asin = str(p.get("asin") or "").strip().upper()
     brand = str(p.get("brand") or "").strip()
-    title = str(p.get("title") or "").strip()
+    title = clean_title(p.get("title"))
     if not asin or len(asin) != 10 or not brand or is_brand_blocked(brand, blocked_set):
         return None
 
@@ -574,6 +604,9 @@ def parse_keepa_product(
     if monthly_pool < float(MIN_MONTHLY_PROFIT_POOL):
         return None
 
+    cogs_ratio = landed_cogs / effective_bb
+    status = "QUARANTINED_PACK_CHECK" if cogs_ratio < MIN_VERIFIED_COGS_RATIO else "ACTIVE"
+
     eff_comp = fba_count if fba_count > 0 else max(1, round(total_sellers * 0.45))
     our_share = max(1, round(vel / (eff_comp + 1)))
     bsr = int(curr[3] if len(curr) > 3 and curr[3] and curr[3] > 0 else 0)
@@ -612,6 +645,7 @@ def parse_keepa_product(
         "direct_url": direct_url,
         "referral_pct": ref_pct,
         "fba_fee": total_fba,
+        "status": status,
         "notes": notes,
     }
 
@@ -671,6 +705,7 @@ def run_multipack_reverse_hunt(
             now_iso = datetime.now(timezone.utc).isoformat()
             tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
             has_queue_table = "catalog_ingest_queue" in tables
+            preserved_sql = ", ".join(f"'{s}'" for s in PRESERVED_STATUSES)
 
             total_batches = (len(all_upcs) + 99) // 100
             for i in range(0, len(all_upcs), 100):
@@ -722,12 +757,12 @@ def run_multipack_reverse_hunt(
                             (deal["asin"], now_iso, cat["queue_id"]),
                         )
 
-                    cur.execute("""
+                    cur.execute(f"""
                         INSERT INTO verified_deals
                         (asin, title, brand, confidence_tier, sales_rank, buy_box_price, wholesale_cost,
                          net_profit, roi_percent, roi_pct, monthly_velocity, monthly_profit_pool,
                          vendor, mpn, upc, direct_url, notes, status, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(asin) DO UPDATE SET
                             title = excluded.title,
                             brand = excluded.brand,
@@ -745,13 +780,13 @@ def run_multipack_reverse_hunt(
                             upc = COALESCE(NULLIF(excluded.upc, ''), verified_deals.upc),
                             direct_url = COALESCE(NULLIF(excluded.direct_url, ''), verified_deals.direct_url),
                             notes = excluded.notes,
-                            status = CASE WHEN verified_deals.status = 'REJECTED' THEN 'REJECTED' ELSE 'ACTIVE' END,
+                            status = CASE WHEN verified_deals.status IN ({preserved_sql}) THEN verified_deals.status ELSE excluded.status END,
                             updated_at = excluded.updated_at
                     """, (
                         deal["asin"], deal["title"], deal["brand"], deal["confidence_tier"], deal["sales_rank"],
                         deal["buy_box_price"], deal["wholesale_cost"], deal["net_profit"],
                         deal["roi_percent"], deal["roi_percent"], deal["monthly_velocity"], deal["monthly_profit_pool"],
-                        deal["vendor"], deal["mpn"], deal["upc"], deal["direct_url"], deal["notes"], now_iso
+                        deal["vendor"], deal["mpn"], deal["upc"], deal["direct_url"], deal["notes"], deal["status"], now_iso
                     ))
                     saved_hits += 1
                     hits_by_vendor[deal["vendor"]] = hits_by_vendor.get(deal["vendor"], 0) + 1
@@ -774,7 +809,7 @@ def run_multipack_reverse_hunt(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Reverse UPC Keepa Hydrator for Indexed Distributor Catalogs v3.1")
+    parser = argparse.ArgumentParser(description="Reverse UPC Keepa Hydrator for Indexed Distributor Catalogs v3.2")
     parser.add_argument("--vendors", type=str, default="", help="Comma-separated vendors")
     parser.add_argument("--max-per-vendor", type=int, default=25000, help="Max UPCs per vendor to query")
     parser.add_argument("--include-speculative-brands", action="store_true")
