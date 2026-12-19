@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-tools/ingest_affirma_catalog.py (v3.1 — Direct Parquet Index + ASIN Pre-Scoring + Auto-Sync)
----------------------------------------------------------------------------------------------
+tools/ingest_affirma_catalog.py (v3.2 — Ingest Hygiene + Universal SP-API UPC Hook + Direct ASIN Pre-Scoring)
+-------------------------------------------------------------------------------------------------------------
 Fetches the latest Affirma Distributors Stock Sheet directly from Google Sheets CSV export,
-normalizes UPCs, OEM MPNs, brands, wholesale prices, MOQs, direct Affirma search URLs, and Amazon ASINs,
-applies Affirma's volume discount tiers plus their $1.00/unit direct FBA prep & ship fee:
+normalizes UPCs (including 13-digit EAN -> 12-digit UPC), HTML-unescaped titles, OEM MPNs, brands,
+wholesale prices, MOQs, direct Affirma search URLs, and Amazon ASINs.
+Applies Affirma's volume discount tiers plus their $1.00/unit direct FBA prep & ship fee:
 - $3,000+  -> 3% off + $1.00/unit FBA prep/ship
 - $5,000+  -> 4% off + $1.00/unit FBA prep/ship
 - $10,000+ -> 5% off + $1.00/unit FBA prep/ship
@@ -13,12 +14,14 @@ applies Affirma's volume discount tiers plus their $1.00/unit direct FBA prep & 
 Filters restricted brands via NFD-normalized `ip_blocklist.json`, merges with existing indexed
 records, writes `incoming/Affirma_Catalog.csv`, `indexed/Affirma_Catalog.csv`, and
 `indexed/affirma_normalized.csv/.parquet`, registers SKUs into SQLite `catalog_ingest_queue`,
-and triggers `auto_cross_catalog_matcher_daemon.py` + `push_full_backlog_to_sheet.py --batch-size 75`.
+and automatically triggers zero-Gemini `tools/spapi_upc_matcher.py --vendors AFFIRMA` before
+`auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py --batch-size 75`.
 """
 
 import argparse
 import csv
 import fcntl
+import html
 import json
 import logging
 import os
@@ -44,6 +47,7 @@ if str(ROOT_DIR) not in sys.path:
 
 load_dotenv(ROOT_DIR / ".env", override=True)
 
+VENDOR_NAME = "AFFIRMA"
 MIN_VERIFIED_VELOCITY = 30
 MIN_VERIFIED_NET_PROFIT = 2.50
 MIN_VERIFIED_PROFIT_POOL = 100.00
@@ -101,6 +105,22 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] AffirmaIngest: %(message)s"
 )
 logger = logging.getLogger("AffirmaIngest")
+
+
+def clean_title(text: Any) -> str:
+    """v3.2 ingest hygiene: unescape HTML entities and collapse extra whitespace."""
+    t = html.unescape(str(text or ""))
+    t = re.sub(r"May melt during shipment.*$", "", t, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def normalize_upc(val: Any) -> str:
+    digits = re.sub(r"\D", "", str(val or ""))
+    if len(digits) == 11:
+        digits = "0" + digits
+    elif len(digits) == 13 and digits.startswith("0"):
+        digits = digits[1:]
+    return digits if len(digits) in (12, 13, 14) and len(set(digits)) > 1 else ""
 
 
 def norm_upper(text: Any) -> str:
@@ -218,34 +238,47 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
 
     now_iso = datetime.now(timezone.utc).isoformat()
     inserted = 0
+    backfilled_asins = 0
     for r in records:
-        raw_upc = str(r.get("upc_raw") or "").strip()
+        raw_upc = normalize_upc(r.get("upc_raw"))
         mpn = str(r.get("clean_mpn") or "").strip().upper()
-        gtin14 = raw_upc.zfill(14) if len(raw_upc) in (12, 13, 14) else (f"MPN:{mpn}" if mpn else "")
+        gtin14 = raw_upc.zfill(14) if raw_upc else (f"MPN:{mpn}" if mpn else "")
         if not gtin14:
             continue
+        asin_val = str(r.get("asin") or "").strip().upper()
 
         cur.execute("""
             INSERT OR IGNORE INTO catalog_ingest_queue
             (vendor, gtin14, raw_upc, mpn, title, wholesale_cost, pack_qty, direct_url, asin, spapi_checked, keepa_checked, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
         """, (
-            "AFFIRMA",
+            VENDOR_NAME,
             gtin14,
             raw_upc,
             mpn,
-            str(r.get("title") or "").strip()[:180],
+            clean_title(r.get("title"))[:180],
             round(float(r["unit_cost"]), 4),
             1,
             str(r.get("direct_url") or "").strip(),
-            str(r.get("asin") or "").strip().upper(),
+            asin_val,
             now_iso,
             now_iso,
         ))
         inserted += cur.rowcount
 
+        # Preserve direct Amazon ASIN from the stock sheet if the queue row existed with an empty ASIN
+        if cur.rowcount == 0 and len(asin_val) == 10:
+            upd = cur.execute("""
+                UPDATE catalog_ingest_queue
+                SET asin = ?, updated_at = ?
+                WHERE vendor = ? AND gtin14 = ? AND (asin IS NULL OR TRIM(asin) = '')
+            """, (asin_val, now_iso, VENDOR_NAME, gtin14))
+            backfilled_asins += upd.rowcount
+
     conn.commit()
     conn.close()
+    if backfilled_asins:
+        logger.info(f"Backfilled {backfilled_asins} direct ASINs into existing Affirma queue rows.")
     return inserted
 
 
@@ -313,9 +346,9 @@ def score_direct_asins_from_cache(records: List[Dict[str, Any]], blocked_brands:
 
         row_map = {
             "asin": asin,
-            "title": str(amz_title or rec["title"])[:180],
+            "title": clean_title(amz_title or rec["title"])[:180],
             "brand": norm_upper(brand),
-            "vendor": "AFFIRMA",
+            "vendor": VENDOR_NAME,
             "confidence_tier": "[VERIFIED WHOLESALE]",
             "mpn": rec["clean_mpn"],
             "upc": rec["upc_raw"],
@@ -348,7 +381,8 @@ def score_direct_asins_from_cache(records: List[Dict[str, Any]], blocked_brands:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Affirma Distributors Stock Sheet Ingestor v3.1")
+    parser = argparse.ArgumentParser(description="Affirma Distributors Stock Sheet Ingestor v3.2")
+    parser.add_argument("--skip-pipeline", action="store_true", help="Only ingest/enqueue (skip matcher & sheet sync)")
     parser.add_argument("--run-upc-hunter", action="store_true", help="Chain multipack_reverse_upc_hunter.py --vendors Affirma")
     args = parser.parse_args()
 
@@ -400,7 +434,7 @@ def main() -> None:
                 continue
 
             sku = get_col(row, "SKU")
-            title = get_col(row, "Item Name")
+            title = clean_title(get_col(row, "Item Name"))
             base_price = parse_price(get_col(row, "Wholesale Price"))
             if not title or base_price <= 0.05:
                 continue
@@ -410,10 +444,7 @@ def main() -> None:
                 skipped_ip += 1
                 continue
 
-            upc_digits = re.sub(r"\D", "", get_col(row, "UPC"))
-            if len(upc_digits) == 11:
-                upc_digits = "0" + upc_digits
-            upc_raw = upc_digits if 12 <= len(upc_digits) <= 14 else ""
+            upc_raw = normalize_upc(get_col(row, "UPC"))
             gtin14 = upc_raw.zfill(14) if upc_raw else ""
 
             clean_mpn = extract_mpn(title, sku)
@@ -430,7 +461,7 @@ def main() -> None:
             direct_url = f"https://www.affirmadistribution.com/catalogsearch/result/?q={lookup_q}"
 
             out_rows.append({
-                "vendor": "AFFIRMA",
+                "vendor": VENDOR_NAME,
                 "brand": norm_upper(brand),
                 "sku": sku or clean_mpn,
                 "mpn": clean_mpn,
@@ -489,12 +520,22 @@ def main() -> None:
                 f"(enqueued {enq:,} into SQLite queue | promoted {promoted} direct ASINs | filtered {skipped_ip} restricted-brand rows)."
             )
 
-            for cmd in (
-                [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
-                [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
-            ):
-                if Path(cmd[1]).exists():
-                    subprocess.run(cmd, check=False)
+            if not args.skip_pipeline:
+                for cmd in (
+                    # 1. Zero-Gemini universal SP-API UPC batch matcher scoped to AFFIRMA
+                    [
+                        sys.executable,
+                        str(ROOT_DIR / "tools" / "spapi_upc_matcher.py"),
+                        "--vendors", VENDOR_NAME,
+                        "--max-rows", "5000",
+                    ],
+                    # 2. Cross-catalog matcher daemon fallback
+                    [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
+                    # 3. Sheet sync
+                    [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
+                ):
+                    if Path(cmd[1]).exists():
+                        subprocess.run(cmd, check=False)
 
         if args.run_upc_hunter and out_rows:
             hunter_script = ROOT_DIR / "tools" / "multipack_reverse_upc_hunter.py"
