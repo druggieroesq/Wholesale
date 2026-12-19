@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Universal Direct SP-API UPC Batch Matcher (v1.0)
+Universal Direct SP-API UPC Batch Matcher (v1.1)
 GitHub path: tools/spapi_upc_matcher.py
 
 Zero Gemini API calls — bypasses the 500/day Free Tier quota completely by
@@ -8,9 +8,14 @@ batching up to 20 normalized 12-digit UPCs per SP-API Catalog Items v2022-04-01
 request, applying a title-token sanity guardrail to block cross-brand UPC
 collisions, and writing verified ASINs straight to catalog_ingest_queue.
 
+v1.1:
+- Accepts both space-separated and comma-separated --vendors lists.
+- Permanently excludes Zoro rows from matching.
+
 Usage:
     python3 -u tools/spapi_upc_matcher.py --vendors "FRONTIER CO-OP" --max-rows 8500
     python3 -u tools/spapi_upc_matcher.py --vendors "JB TOOLS" "ATLANTIC SPICE" --max-rows 5000
+    python3 -u tools/spapi_upc_matcher.py --vendors "JB TOOLS,ATLANTIC SPICE" --max-rows 5000
     python3 -u tools/spapi_upc_matcher.py --all-vendors --max-rows 10000
 """
 
@@ -96,6 +101,19 @@ def title_tokens(text: str) -> Set[str]:
     return {w for w in words if w not in STOP_WORDS}
 
 
+def expand_vendors(vendors: Optional[Sequence[str]]) -> Optional[List[str]]:
+    """Support both space-separated and comma-separated vendor arguments; drop Zoro."""
+    if not vendors:
+        return None
+    expanded = [
+        item.strip().upper()
+        for v in vendors
+        for item in str(v).split(",")
+        if item.strip() and "ZORO" not in item.upper()
+    ]
+    return list(dict.fromkeys(expanded)) if expanded else None
+
+
 def load_unchecked_rows(
     conn: sqlite3.Connection,
     vendors: Optional[Sequence[str]],
@@ -106,16 +124,18 @@ def load_unchecked_rows(
         FROM catalog_ingest_queue
         WHERE (asin IS NULL OR TRIM(asin) = '')
           AND COALESCE(spapi_checked, 0) = 0
+          AND UPPER(COALESCE(vendor, '')) NOT LIKE '%ZORO%'
           AND (
               (raw_upc IS NOT NULL AND LENGTH(TRIM(raw_upc)) >= 11)
               OR (gtin14 IS NOT NULL AND gtin14 NOT LIKE 'MPN:%' AND LENGTH(TRIM(gtin14)) >= 12)
           )
     """
     params: List[object] = []
-    if vendors:
-        placeholders = ",".join("?" for _ in vendors)
+    expanded = expand_vendors(vendors)
+    if expanded:
+        placeholders = ",".join("?" for _ in expanded)
         base_sql += f" AND UPPER(vendor) IN ({placeholders})"
-        params.extend(v.strip().upper() for v in vendors)
+        params.extend(expanded)
 
     base_sql += " ORDER BY id ASC LIMIT ?"
     params.append(max_rows)
@@ -130,6 +150,7 @@ def run_upc_matcher(
     dry_run: bool = False,
 ) -> Tuple[int, int]:
     batch_size = max(1, min(int(batch_size), 20))
+    expanded = expand_vendors(vendors)
 
     conn = sqlite3.connect(DB_PATH, timeout=60.0)
     try:
@@ -138,15 +159,15 @@ def run_upc_matcher(
         pass
     conn.execute("PRAGMA busy_timeout=60000;")
 
-    rows = load_unchecked_rows(conn, vendors=vendors, max_rows=max_rows)
-    scope = ", ".join(v.upper() for v in vendors) if vendors else "ALL VENDORS"
+    rows = load_unchecked_rows(conn, vendors=expanded, max_rows=max_rows)
+    scope = ", ".join(expanded) if expanded else "ALL VENDORS"
     logger.info(f"Loaded {len(rows)} unchecked UPC rows for [{scope}] (dry_run={dry_run}).")
     if not rows:
         conn.close()
         return 0, 0
 
     token = get_spapi_access_token()
-    headers = {"x-amz-access-token": token, "User-Agent": "UniversalSpapiUPCMatcher/1.0"}
+    headers = {"x-amz-access-token": token, "User-Agent": "UniversalSpapiUPCMatcher/1.1"}
 
     matched_total = 0
     checked_total = 0
@@ -280,12 +301,12 @@ def run_upc_matcher(
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Universal Direct SP-API UPC Batch Matcher")
+    parser = argparse.ArgumentParser(description="Universal Direct SP-API UPC Batch Matcher v1.1")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument(
         "--vendors",
         nargs="+",
-        help='One or more vendor names (e.g. --vendors "FRONTIER CO-OP" "MARLO BEAUTY SUPPLY")',
+        help='One or more vendor names, space- or comma-separated (e.g. --vendors "JB TOOLS" "ATLANTIC SPICE")',
     )
     group.add_argument(
         "--all-vendors",
