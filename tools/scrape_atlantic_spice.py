@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
 """
-tools/scrape_atlantic_spice.py (v3.3 — Optional RESIDENTIAL_PROXY + Keepa 20/min Pacing)
--------------------------------------------------------------------------------------------------------
+tools/scrape_atlantic_spice.py (v3.4 — Ingest Hygiene + Universal SP-API UPC Hook + Keepa 20/min Pacing)
+---------------------------------------------------------------------------------------------------------
 - Authenticates to Atlantic Spice Co. (`atlanticspice.com`) using universal `DISTRIBUTOR_USER` and
   `DISTRIBUTOR_PASS` environment variables (with optional `ATLANTIC_USER` / `ATLANTIC_PASS` fallback).
 - Harvests product URLs from `atlanticspice.com/sitemap.xml` with 3rd-party marketplace restriction
-  filtering, merges with existing indexed records, and writes canonical `Atlantic_Spice_Catalog.csv`,
-  `indexed/Atlantic_Spice_Catalog.csv`, and `indexed/atlantic_spice_normalized.csv/.parquet`.
+  filtering, runs `clean_title()` (`html.unescape()` + shipping-warning stripping), merges with
+  existing indexed records, and writes canonical CSV/Parquet files.
 - Routes `requests.Session` through `RESIDENTIAL_PROXY` if set (runs directly from Railway when unset,
   since `atlanticspice.com` returns HTTP 200).
 - Runs Keepa Reverse-Discovery tuned for a 20 tokens/min bucket (`perPage=100`, `tokensLeft <= 5`,
-  `time.sleep(15)`) and triggers `auto_cross_catalog_matcher_daemon.py` + `push_full_backlog_to_sheet.py`.
+  `time.sleep(15)`) and automatically triggers zero-Gemini `tools/spapi_upc_matcher.py --vendors "ATLANTIC SPICE"`
+  before `auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py`.
 """
 
 import argparse
 import fcntl
+import html
 import json
 import logging
 import os
@@ -44,6 +46,7 @@ if str(ROOT_DIR) not in sys.path:
 
 load_dotenv(ROOT_DIR / ".env", override=True)
 
+VENDOR_NAME = "ATLANTIC SPICE"
 MIN_VERIFIED_VELOCITY = 30
 MIN_VERIFIED_NET_PROFIT = 2.50
 MIN_VERIFIED_PROFIT_POOL = 100.00
@@ -167,6 +170,15 @@ def get_requests_proxies() -> Optional[Dict[str, str]]:
     return {"http": raw, "https": raw}
 
 
+def clean_title(text: Any) -> str:
+    """v3.4 ingest hygiene: unescape HTML entities and strip glued shipping warnings."""
+    t = html.unescape(str(text or ""))
+    t = re.sub(r"May melt during shipment.*$", "", t, flags=re.IGNORECASE)
+    t = re.sub(r"Ships? (?:in|from) (?:cool|cold|refrigerated).*$", "", t, flags=re.IGNORECASE)
+    t = re.sub(r"\*+Note:.*$", "", t, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", t).strip()
+
+
 def norm_brand(b: Any) -> str:
     s = unicodedata.normalize("NFKD", str(b or ""))
     s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
@@ -179,6 +191,8 @@ def normalize_upc(val: Any) -> str:
     digits = re.sub(r"\D", "", str(val or ""))
     if len(digits) == 11:
         digits = "0" + digits
+    elif len(digits) == 13 and digits.startswith("0"):
+        digits = digits[1:]
     return digits if len(digits) in (12, 13, 14) and len(set(digits)) > 1 else ""
 
 
@@ -287,8 +301,8 @@ def parse_product_page(
     if resp is None or resp.status_code != 200:
         return None, None
 
-    html = resp.text
-    soup = BeautifulSoup(html, "html.parser")
+    html_doc = resp.text
+    soup = BeautifulSoup(html_doc, "html.parser")
     page_text = soup.get_text("\n", strip=True)
 
     if "OUT OF STOCK" in page_text.upper() and "ADD TO CART" not in page_text.upper():
@@ -297,11 +311,11 @@ def parse_product_page(
     m_id = re.search(r"_p_(\d+)", url.lower())
     canonical_mpn = f"ASP-{m_id.group(1)}" if m_id else url.rstrip("/").split("/")[-1].upper()
 
-    allowed, reason = check_marketplace_eligibility(soup, html)
+    allowed, reason = check_marketplace_eligibility(soup, html_doc)
     if not allowed:
         return None, {"sku": canonical_mpn, "url": url, "reason": reason}
 
-    title, brand, upc, price = "", "ATLANTIC SPICE", "", 0.0
+    title, brand, upc, price = "", VENDOR_NAME, "", 0.0
 
     for script in soup.find_all("script", type="application/ld+json"):
         if not script.string:
@@ -311,7 +325,7 @@ def parse_product_page(
             items = data if isinstance(data, list) else [data]
             for it in items:
                 if isinstance(it, dict) and it.get("@type") == "Product":
-                    title = str(it.get("name", "")).strip()
+                    title = clean_title(it.get("name", ""))
                     b_val = it.get("brand", "")
                     if isinstance(b_val, dict) and b_val.get("name"):
                         brand = str(b_val.get("name")).strip()
@@ -332,7 +346,7 @@ def parse_product_page(
 
     if not title:
         h1 = soup.find("h1")
-        title = h1.get_text(strip=True) if h1 else ""
+        title = clean_title(h1.get_text(strip=True)) if h1 else ""
 
     t_upper = title.upper()
     if any(skip_kw in t_upper for skip_kw in ("GIFT CERTIFICATE", "TEE SHIRT", "SWEATSHIRT", "SHOPPING BAG")):
@@ -359,7 +373,7 @@ def parse_product_page(
     if not upc:
         m_upc = re.search(r"\b(?:UPC|GTIN|Barcode)\s*:?\s*([0-9]{11,14})\b", page_text, re.IGNORECASE | re.MULTILINE)
         if not m_upc:
-            m_upc = re.search(r"\b(?:UPC|GTIN)[^0-9]{0,25}([0-9]{11,14})\b", html, re.IGNORECASE | re.DOTALL)
+            m_upc = re.search(r"\b(?:UPC|GTIN)[^0-9]{0,25}([0-9]{11,14})\b", html_doc, re.IGNORECASE | re.DOTALL)
         if m_upc:
             upc = m_upc.group(1)
 
@@ -388,7 +402,7 @@ def parse_product_page(
     mpn_alnum = re.sub(r"[^A-Z0-9]", "", mpn_up)
 
     return {
-        "vendor": "ATLANTIC SPICE",
+        "vendor": VENDOR_NAME,
         "brand": norm_brand(brand),
         "sku": mpn_up,
         "mpn": mpn_up,
@@ -411,7 +425,7 @@ def parse_product_page(
 
 
 def title_signature(title: str) -> str:
-    t = re.sub(r"[^A-Z0-9\s]", " ", str(title or "").upper())
+    t = re.sub(r"[^A-Z0-9\s]", " ", clean_title(title).upper())
     stop = {"THE", "AND", "FOR", "WITH", "ORGANIC", "BULK", "BAG", "POUCH", "SPICE", "CO", "ATLANTIC"}
     tokens = [w for w in t.split() if len(w) >= 3 and w not in stop]
     return " ".join(sorted(tokens[:5]))
@@ -499,7 +513,7 @@ def match_catalog_against_candidate_cache(
             "asin": asin,
             "title": amz_title,
             "brand": norm_brand(brand),
-            "vendor": "ATLANTIC SPICE",
+            "vendor": VENDOR_NAME,
             "confidence_tier": tier,
             "mpn": rec["mpn"],
             "upc": u or amz_upc or "",
@@ -668,7 +682,7 @@ def run_atlantic_keepa_finder(blocked: Set[str], blocked_multi: List[str], pages
         for prod in (payload.get("products") or []):
             asin = str(prod.get("asin") or "").strip().upper()
             brand = str(prod.get("brand") or "").strip()
-            title = str(prod.get("title") or "").strip()
+            title = clean_title(prod.get("title") or "")
             if len(asin) != 10 or not title or is_brand_blocked(brand, blocked, blocked_multi):
                 continue
             seen.add(asin)
@@ -727,7 +741,7 @@ def run_atlantic_keepa_finder(blocked: Set[str], blocked_multi: List[str], pages
                 "net_profit": net_profit,
                 "roi_pct": roi_pct,
                 "monthly_profit_pool": monthly_pool,
-                "vendor": "ATLANTIC SPICE",
+                "vendor": VENDOR_NAME,
                 "confidence_tier": "[KEEPA BULK DISCOVERY]",
                 "status": "MANUAL_REVIEW",
                 "mpn": mpn,
@@ -803,11 +817,11 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
                 (vendor, gtin14, raw_upc, mpn, title, wholesale_cost, pack_qty, direct_url, asin, spapi_checked, keepa_checked, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 0, 0, ?, ?)
             """, (
-                "ATLANTIC SPICE",
+                VENDOR_NAME,
                 gtin14,
                 raw_upc,
                 mpn,
-                str(r.get("title") or "").strip()[:180],
+                clean_title(r.get("title"))[:180],
                 round(float(r["wholesale_cost"]), 4),
                 max(1, int(r.get("pack_qty") or 1)),
                 str(r.get("direct_url") or "").strip(),
@@ -863,7 +877,7 @@ def run_atlantic_spice_ingestion(
         return 0
 
     try:
-        logger.info(f"Fetching Atlantic Spice sitemap (v3.3): {SITEMAP_URL}")
+        logger.info(f"Fetching Atlantic Spice sitemap (v3.4): {SITEMAP_URL}")
         session = create_atlantic_session()
         blocked_brands, blocked_multi = load_blocked_brands()
 
@@ -926,9 +940,18 @@ def run_atlantic_spice_ingestion(
 
 
 def trigger_downstream_match_and_sync():
-    logger.info("Triggering cross-catalog matcher and Google Sheets backlog sync for Atlantic Spice...")
+    logger.info("Triggering universal SP-API UPC matcher, cross-catalog daemon, and Google Sheets sync for Atlantic Spice...")
     for cmd in (
+        # 1. Zero-Gemini universal SP-API UPC batch matcher scoped to ATLANTIC SPICE
+        [
+            sys.executable,
+            str(ROOT_DIR / "tools" / "spapi_upc_matcher.py"),
+            "--vendors", VENDOR_NAME,
+            "--max-rows", "5000",
+        ],
+        # 2. Cross-catalog matcher daemon fallback
         [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
+        # 3. Sheet sync
         [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
     ):
         script_path = Path(cmd[1])
@@ -938,12 +961,13 @@ def trigger_downstream_match_and_sync():
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Atlantic Spice Live Product Scraper + Title/Keepa Matcher v3.3")
+    parser = argparse.ArgumentParser(description="Atlantic Spice Live Product Scraper + Title/Keepa Matcher v3.4")
     parser.add_argument("--max-items", type=int, default=0, help="Max product pages to crawl (0 = all)")
     parser.add_argument("--freight-per-unit", type=float, default=0.65, help="Estimated inbound freight per unit")
     parser.add_argument("--delay", type=float, default=0.4, help="Delay in seconds between requests")
     parser.add_argument("--keepa-pages", type=int, default=3, help="Keepa Finder discovery pages")
-    parser.add_argument("--run-pipeline", action="store_true", help="Run cross-catalog matcher and Google Sheets sync after scraping")
+    parser.add_argument("--run-pipeline", action="store_true", help="Run SP-API UPC matcher, daemon, and Google Sheets sync")
+    parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape/enqueue (skip matcher & sheet sync)")
     args = parser.parse_args()
 
     count = run_atlantic_spice_ingestion(
@@ -952,6 +976,6 @@ if __name__ == "__main__":
         delay_sec=args.delay,
         keepa_pages=args.keepa_pages,
     )
-    if count > 0:
+    if not args.skip_pipeline and (args.run_pipeline or count > 0):
         trigger_downstream_match_and_sync()
     sys.exit(0)
