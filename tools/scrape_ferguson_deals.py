@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
 """
-tools/scrape_ferguson_deals.py (v3.4 — Optional RESIDENTIAL_PROXY + Clean Skip + Keepa 20/min Pacing)
-----------------------------------------------------------------------------------------------------------
+tools/scrape_ferguson_deals.py (v3.5 — MPN-First + 15% COGS Guard + Smart SP-API Hook + Keepa 20/min Pacing)
+-------------------------------------------------------------------------------------------------------------
 - Authenticates to Ferguson (`ferguson.com`) using universal `DISTRIBUTOR_USER` and `DISTRIBUTOR_PASS`
   environment variables (with optional `FERGUSON_USER` / `FERGUSON_PASS` fallback) in HTTP/1.1 Chromium.
 - Routes Playwright through `RESIDENTIAL_PROXY` (if set) to bypass Akamai HTTP 403; if unset, skips
-  the blocked storefront crawl cleanly (unless `FORCE_NO_PROXY_SCRAPE=1`) so it never stalls
-  `weekly_catalog_refresh.py`.
+  the blocked storefront crawl cleanly (unless `FORCE_NO_PROXY_SCRAPE=1`) so it never stalls.
+- Policy aligned with v3.3 matcher & v20.86 sheet pusher:
+  * UPC is a BONUS (`[HAS UPC]`), NOT a requirement for Ferguson — rows pass via MPN/SKU (`[ORDER BY MPN]`).
+  * Hard `COGS / Buy Box >= 15%` guard routes sub-15% anomalies to `QUARANTINED_PACK_CHECK`.
 - Exports `incoming/Ferguson_Catalog.csv`, `indexed/Ferguson_Catalog.csv`, and
   `indexed/ferguson_normalized.csv/.parquet` with canonical `mpn_clean`, `upc_gtin14`, `unit_cost`,
-  and `pack_qty` columns, and registers SKUs in SQLite `catalog_ingest_queue`.
+  `pack_qty`, and `order_method` columns, and registers SKUs in SQLite `catalog_ingest_queue`.
 - Runs Keepa Reverse-MRO discovery tuned for a 20 tokens/min bucket (`perPage=100`, `tokensLeft <= 5`
-  throttle) and automatically triggers `auto_cross_catalog_matcher_daemon.py` and
-  `push_full_backlog_to_sheet.py`.
+  throttle) and automatically triggers `spapi_upc_matcher.py` (only if UPCs exist),
+  `auto_cross_catalog_matcher_daemon.py`, and `push_full_backlog_to_sheet.py`.
 """
 
 import argparse
 import fcntl
+import html as html_lib
 import json
 import logging
 import os
@@ -47,6 +50,7 @@ load_dotenv(ROOT_DIR / ".env", override=True)
 MIN_VERIFIED_VELOCITY = 30
 MIN_VERIFIED_NET_PROFIT = 2.50
 MIN_VERIFIED_PROFIT_POOL = 100.00
+MIN_VERIFIED_COGS_RATIO = float(os.getenv("MIN_VERIFIED_COGS_RATIO", "0.15"))
 
 logging.basicConfig(
     level=logging.INFO,
@@ -202,6 +206,12 @@ def get_playwright_proxy() -> Optional[Dict[str, str]]:
     return proxy_cfg
 
 
+def clean_title(text: Any) -> str:
+    t = html_lib.unescape(str(text or ""))
+    t = re.sub(r"May melt during shipment.*$", "", t, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", t).strip()
+
+
 def norm_brand(text: Any) -> str:
     s = unicodedata.normalize("NFKD", str(text or ""))
     s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
@@ -264,6 +274,8 @@ def normalize_upc(val: Any) -> str:
     digits = re.sub(r"\D", "", str(val or ""))
     if len(digits) == 11:
         digits = "0" + digits
+    elif len(digits) == 13 and digits.startswith("0"):
+        digits = digits[1:]
     return digits if len(digits) in (12, 13, 14) and len(set(digits)) > 1 else ""
 
 
@@ -325,13 +337,13 @@ def parse_ferguson_json_item(
     if not brand or is_blocked(brand, blocked):
         return None
 
-    title = str(
+    title = clean_title(
         item.get("title")
         or item.get("name")
         or item.get("description")
         or item.get("displayName")
         or ""
-    ).strip()
+    )
     mpn = str(
         item.get("manufacturerPartNumber")
         or item.get("mpn")
@@ -379,6 +391,7 @@ def parse_ferguson_json_item(
         "upc": upc,
         "upc_gtin14": upc.zfill(14) if upc else "",
         "gtin14": upc.zfill(14) if upc else "",
+        "order_method": "HAS_UPC" if upc else "ORDER_BY_MPN",
         "title": title[:180],
         "wholesale_cost": unit_cogs,
         "unit_cost": unit_cogs,
@@ -667,7 +680,7 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
             gtin14,
             raw_upc,
             mpn,
-            str(r.get("title") or "").strip()[:180],
+            clean_title(r.get("title"))[:180],
             round(float(r["wholesale_cost"]), 4),
             max(1, int(r.get("pack_qty") or 1)),
             str(r.get("direct_url") or "").strip(),
@@ -819,11 +832,13 @@ def save_candidates_to_sqlite(
         ref_fee = round(bb * item["referral_pct"], 2)
         fba_fee = item["fba_fee"]
         landed = round(real_cost * item["pack_count"], 2) if has_real_price else round(bb * 0.48, 2)
+        cogs_ratio = landed / bb if bb > 0 else 0.0
         net_profit = round(bb - ref_fee - fba_fee - landed, 2)
         roi_pct = round((net_profit / max(0.01, landed)) * 100.0, 1)
         vel = int(item["monthly_velocity"])
         our_share = max(1, round(vel / float(max(2, item["competitive_fba"] + 1))))
         your_pool = round(our_share * net_profit, 2)
+        order_tag = "[HAS UPC]" if upc_key else "[ORDER BY MPN]"
 
         qualifies_for_sheet = (
             vel >= int(MIN_VERIFIED_VELOCITY)
@@ -833,8 +848,13 @@ def save_candidates_to_sqlite(
         )
 
         if qualifies_for_sheet:
-            lead_status = "ACTIVE" if (has_real_price and roi_pct <= 150.0) else "MANUAL_REVIEW"
-            conf_tier = "[VERIFIED WHOLESALE]" if has_real_price else "[KEEPA MRO DISCOVERY]"
+            if cogs_ratio < MIN_VERIFIED_COGS_RATIO:
+                lead_status = "QUARANTINED_PACK_CHECK"
+                conf_tier = "[QUARANTINED — SUB-15% COGS]"
+            else:
+                lead_status = "ACTIVE" if (has_real_price and roi_pct <= 150.0) else "MANUAL_REVIEW"
+                conf_tier = "[VERIFIED WHOLESALE]" if has_real_price else "[KEEPA MRO DISCOVERY]"
+
             cost_note = (
                 f"Verified Ferguson Catalog COGS ${landed:.2f}"
                 if has_real_price
@@ -848,7 +868,9 @@ def save_candidates_to_sqlite(
             item["monthly_profit_pool"] = round(vel * net_profit, 2)
             item["status"] = lead_status
             item["confidence_tier"] = conf_tier
-            verified_promoted.append(item)
+
+            if lead_status != "QUARANTINED_PACK_CHECK":
+                verified_promoted.append(item)
 
             if vd_cols:
                 row_map = {
@@ -867,7 +889,7 @@ def save_candidates_to_sqlite(
                     "monthly_velocity": vel,
                     "monthly_profit_pool": item["monthly_profit_pool"],
                     "sales_rank": item["sales_rank"],
-                    "notes": f"{cost_note} ({roi_pct:.1f}% ROI) | Your Pool ${your_pool:.2f}/mo | {item['direct_url']}",
+                    "notes": f"{order_tag} {cost_note} ({roi_pct:.1f}% ROI) | Your Pool ${your_pool:.2f}/mo | {item['direct_url']}",
                     "direct_url": item["direct_url"],
                     "status": lead_status,
                     "created_at": now_iso,
@@ -895,7 +917,7 @@ def save_candidates_to_sqlite(
                 "current_bb": item["buy_box_price"],
                 "referral_pct": item["referral_pct"],
                 "fba_fee": item["fba_fee"],
-                "status": "ACTIVE" if has_real_price else ("MANUAL_REVIEW" if qualifies_for_sheet else "UNMAPPED_CANDIDATE"),
+                "status": "ACTIVE" if (has_real_price and cogs_ratio >= MIN_VERIFIED_COGS_RATIO) else ("MANUAL_REVIEW" if qualifies_for_sheet else "UNMAPPED_CANDIDATE"),
                 "num_sellers": item["total_sellers"],
                 "amazon_pack_qty": item["pack_count"],
                 "wholesale_cost": landed,
@@ -1008,7 +1030,7 @@ def evaluate_products(
         if our_monthly_profit < float(MIN_VERIFIED_PROFIT_POOL):
             continue
 
-        title = str(prod.get("title") or "").strip()
+        title = clean_title(prod.get("title") or "")
         amz_pack = extract_pack_count(title)
         max_unit_cost_before_inbound = round(max(0.01, (max_landed_cogs / amz_pack) - inbound_per_unit), 2)
 
@@ -1025,6 +1047,7 @@ def evaluate_products(
         mpn = str(prod.get("partNumber") or prod.get("model") or "").strip()
         lookup_term = mpn or upc or title[:45]
         ferguson_search_url = f"https://www.ferguson.com/search?searchTerm={urllib.parse.quote_plus(lookup_term)}"
+        order_tag = "[HAS UPC]" if upc else "[ORDER BY MPN]"
 
         qualified.append({
             "asin": asin,
@@ -1050,7 +1073,7 @@ def evaluate_products(
             "upc": upc,
             "direct_url": ferguson_search_url,
             "notes": (
-                f"TARGET FERGUSON BUY <= ${max_unit_cost_before_inbound:.2f}/u (x{amz_pack}-pk = ${max_landed_cogs:.2f} Max COGS) | "
+                f"{order_tag} TARGET FERGUSON BUY <= ${max_unit_cost_before_inbound:.2f}/u (x{amz_pack}-pk = ${max_landed_cogs:.2f} Max COGS) | "
                 f"UPC: {upc or 'N/A'} | MPN: {mpn or 'N/A'} | {ferguson_search_url}"
             ),
         })
@@ -1097,7 +1120,7 @@ def push_to_sheets(verified_leads: List[Dict[str, Any]]) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Ferguson B2B Catalog Scraper + Keepa Finder v3.4")
+    parser = argparse.ArgumentParser(description="Ferguson B2B Catalog Scraper + Keepa Finder v3.5")
     parser.add_argument("--brands", type=str, default=",".join(DEFAULT_FERGUSON_BRANDS))
     parser.add_argument("--max-pages", type=int, default=4, help="Max storefront search pages per Ferguson keyword")
     parser.add_argument("--per-page", type=int, default=100)
@@ -1106,6 +1129,7 @@ def main() -> None:
     parser.add_argument("--inbound-per-unit", type=float, default=0.35)
     parser.add_argument("--include-seen", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape/enqueue to SQLite (skip Keepa/matcher/sheet sync)")
     parser.add_argument("--run-upc-hunter", action="store_true", help="Run multipack_reverse_upc_hunter.py --vendors Ferguson")
     parser.add_argument("--run-pipeline", action="store_true", help="Run cross-catalog matcher and Google Sheets sync")
     args = parser.parse_args()
@@ -1127,9 +1151,11 @@ def main() -> None:
         )
 
         catalog_lookup: Dict[str, float] = {}
+        has_any_upc = False
         for r in cat_records:
             if r.get("upc"):
                 catalog_lookup[r["upc"]] = float(r["unit_cost"])
+                has_any_upc = True
             mpn_clean = re.sub(r"[^A-Z0-9]", "", str(r.get("mpn") or "").upper())
             if mpn_clean:
                 catalog_lookup[mpn_clean] = float(r["unit_cost"])
@@ -1144,8 +1170,17 @@ def main() -> None:
             except Exception:
                 pass
             enq = enqueue_to_sqlite(df.to_dict(orient="records"))
-            logger.info(f"Exported {len(df):,} Ferguson SKUs -> {OUT_CSV}, {INDEXED_CSV}, & {NORM_PQ} (enqueued {enq:,} into queue).")
+            logger.info(
+                f"Exported {len(df):,} Ferguson SKUs -> {OUT_CSV}, {INDEXED_CSV}, & {NORM_PQ} "
+                f"(enqueued {enq:,} into queue | has_upcs={has_any_upc})."
+            )
+            if args.skip_pipeline:
+                logger.info("--skip-pipeline enabled; exiting after enqueue.")
+                return
         elif not cat_records:
+            if args.skip_pipeline:
+                logger.info("0 SKUs harvested and --skip-pipeline enabled; exiting.")
+                return
             logger.info("Ferguson portal skipped/0 SKUs — proceeding directly to Ferguson Keepa MRO Discovery...")
 
         brands = [b.strip() for b in args.brands.split(",") if b.strip() and not is_blocked(b, blocked_brands)]
@@ -1197,10 +1232,19 @@ def main() -> None:
                 subprocess.run([sys.executable, str(hunter_script), "--vendors", "Ferguson"], check=False)
 
         if not args.dry_run and (len(cat_records) > 0 or len(verified_to_push) > 0):
-            for cmd in (
+            pipeline_cmds: List[List[str]] = []
+            if has_any_upc:
+                pipeline_cmds.append([
+                    sys.executable,
+                    str(ROOT_DIR / "tools" / "spapi_upc_matcher.py"),
+                    "--vendors", "FERGUSON",
+                    "--max-rows", "8500",
+                ])
+            pipeline_cmds.extend([
                 [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
                 [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
-            ):
+            ])
+            for cmd in pipeline_cmds:
                 if Path(cmd[1]).exists():
                     subprocess.run(cmd, check=False)
     finally:
