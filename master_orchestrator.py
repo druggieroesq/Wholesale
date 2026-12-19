@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Master Orchestrator & Centralized Telegram Gateway (v7.9.15 Unblocked Scrapers + Duplicate-Guard + 30k Non-Contending Sheet Sync + AI Distributor Scout)
---------------------------------------------------------------------------------------------------------------------------------------------------------
+Master Orchestrator & Centralized Telegram Gateway (v7.9.16 Zero-Zoro + Universal SP-API UPC Hook + 30k Sheet Sync)
+--------------------------------------------------------------------------------------------------------------------
 Supervises dedicated background workers, persistent volume state, and continuous sheet growth:
 1. ReverseAmazonHunter         (tools/reverse_amazon_finder.py — paused when Priority Gate or Scraper is active)
 2. CrossCatalogMatcher         (tools/auto_cross_catalog_matcher_daemon.py --interval 1800)
@@ -14,9 +14,8 @@ Supervises dedicated background workers, persistent volume state, and continuous
   - HealthServer (+ /sheet-callback SQLite persistence)
   - MasterTelegramListener
   - TwoTierCatalogWatcher (recursive .rglob -> WHOLESALE_INDEXED + Motion/BCI specialized ingesters)
-  - PeriodicSpecialtyScrapersWorker (auto-discovers ALL tools/scrape_*.py, triggers incremental sheet sync per vendor)
+  - PeriodicSpecialtyScrapersWorker (auto-discovers ALL tools/scrape_*.py except Zoro/template, triggers incremental sheet sync)
   - PeriodicEEDistributionWorker (guarded by Priority Gate + Exclusive Keepa Lock)
-  - PeriodicZoroScoutWorker (guarded by Priority Gate + Exclusive Keepa Lock)
   - PeriodicBeautyMultipackWorker (guarded by Priority Gate + Exclusive Keepa Lock)
   - PeriodicAIDistributorScoutWorker (Gemini Search grounding, 0 Keepa tokens, runs every 4h)
   - PeriodicBacklogSheetSyncWorker (single-instance /proc + threading.Lock guarded, 75-row safe batching, 30k modeled cap)
@@ -112,7 +111,6 @@ SP_API_RESTRICTIONS_LOG_FILE = REPORTS_DIR / "sp_api_restrictions.log"
 
 REORDER_INTERVAL_SECONDS = int(os.getenv("REORDER_INTERVAL_SECONDS", 21600))
 EE_DIST_INTERVAL_SECONDS = int(os.getenv("EE_DIST_INTERVAL_SECONDS", 43200))
-ZORO_INTERVAL_SECONDS = int(os.getenv("ZORO_INTERVAL_SECONDS", 43200))
 SPECIALTY_INTERVAL_SECONDS = int(os.getenv("SPECIALTY_INTERVAL_SECONDS", 21600))
 BEAUTY_MULTIPACK_INTERVAL_SECONDS = int(os.getenv("BEAUTY_MULTIPACK_INTERVAL_SECONDS", 43200))
 AI_SCOUT_INTERVAL_SECONDS = int(os.getenv("AI_SCOUT_INTERVAL_SECONDS", 14400))
@@ -185,7 +183,6 @@ def is_another_keepa_worker_running(exclude_script: str = "") -> tuple[bool, str
     """Checks /proc for any active Keepa-consuming scraper, hydrator, or ReverseAmazonHunter process."""
     keepa_markers = (
         "scrape_",
-        "zoro_target_scout.py",
         "ingest_eedistribution_catalog.py",
         "beauty_multipack_scout.py",
         "run_chained_distributors.sh",
@@ -316,7 +313,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(b'{"status":"healthy","service":"wholesale_mro_engine","engine":"v7_9_15_unified"}')
+            self.wfile.write(b'{"status":"healthy","service":"wholesale_mro_engine","engine":"v7_9_16_unified"}')
         elif parsed.path == "/sheet-callback":
             qs = parse_qs(parsed.query)
             action = (qs.get("action") or [""])[0]
@@ -858,8 +855,28 @@ def sync_distributor_database():
                 logger.warning(f"Distributor sync notice ({name}): {exc}")
 
 
+def run_spapi_upc_batch_pass(vendors: list[str] | None = None, max_rows: int = 8500):
+    """Runs zero-Gemini direct SP-API UPC batch matching before Keepa or daemon passes."""
+    upc_script = ROOT_DIR / "tools" / "spapi_upc_matcher.py"
+    if not upc_script.exists() or is_script_running("spapi_upc_matcher.py"):
+        return
+    cmd = [sys.executable, "-u", str(upc_script), "--max-rows", str(max_rows)]
+    if vendors:
+        cmd.extend(["--vendors", *vendors])
+    else:
+        cmd.append("--all-vendors")
+    logger.info("Running zero-Gemini SP-API UPC batch pass: %s", " ".join(cmd))
+    try:
+        with open(CROSS_CATALOG_LOG_FILE, "a") as log_fp:
+            subprocess.run(cmd, stdout=log_fp, stderr=log_fp, check=False, timeout=900)
+    except Exception as exc:
+        logger.warning(f"SP-API UPC batch pass notice: {exc}")
+
+
 def run_startup_match_and_hydration():
-    """Runs CrossCatalogMatcher + Keepa hydration synchronously on startup before syncing the Google Sheet."""
+    """Runs zero-Gemini SP-API UPC batching, then CrossCatalogMatcher + Keepa hydration on startup."""
+    run_spapi_upc_batch_pass()
+
     matcher_script = ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"
     if not matcher_script.exists():
         return
@@ -987,7 +1004,9 @@ def run_periodic_ai_distributor_scout_worker():
 
 
 def trigger_candidate_rescore():
-    logger.info("Triggering cross-catalog matcher, Keepa hydration, and incremental sheet sync...")
+    logger.info("Triggering SP-API UPC batch match, cross-catalog matcher, Keepa hydration, and incremental sheet sync...")
+    run_spapi_upc_batch_pass()
+
     matcher_script = ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"
     if matcher_script.exists() and not is_script_running("auto_cross_catalog_matcher_daemon.py"):
         try:
@@ -1091,81 +1110,18 @@ def run_periodic_ee_distribution_worker():
         time.sleep(EE_DIST_INTERVAL_SECONDS)
 
 
-def run_periodic_zoro_scout_worker():
-    """Automatically scans Zoro.com MRO portal on startup (staggered 90s) and every 12h."""
-    zoro_script = ROOT_DIR / "tools" / "zoro_target_scout.py"
-    if not zoro_script.exists():
-        logger.info("tools/zoro_target_scout.py not found. Zoro scout worker in standby.")
-        return
-
-    logger.info(f"Periodic Zoro.com MRO Portal Scanner ACTIVE (Interval: {ZORO_INTERVAL_SECONDS}s).")
-    time.sleep(90)
-
-    while True:
-        try:
-            gate_active, gate_reason = is_keepa_priority_gate_active()
-            if gate_active:
-                logger.info(f"Deferring Zoro MRO scan: {gate_reason}. Rechecking in 180s...")
-                time.sleep(180)
-                continue
-
-            other_active, other_reason = is_another_keepa_worker_running("zoro_target_scout.py")
-            if other_active:
-                logger.info(f"Deferring Zoro MRO scan: {other_reason}. Rechecking in 180s...")
-                time.sleep(180)
-                continue
-
-            if is_script_running("zoro_target_scout.py"):
-                logger.info("Zoro full-catalog scan already active; skipping overlapping pass.")
-                time.sleep(ZORO_INTERVAL_SECONDS)
-                continue
-
-            lock_fh = acquire_keepa_exclusive_lock("zoro_target_scout.py")
-            if lock_fh is None:
-                logger.info("Deferring Zoro MRO scan: Keepa exclusive lock held. Rechecking in 180s...")
-                time.sleep(180)
-                continue
-
-            try:
-                logger.info("Running scheduled Zoro.com MRO web portal scan pass...")
-                res = subprocess.run(
-                    [
-                        sys.executable,
-                        "-u",
-                        str(zoro_script),
-                        "--max-items",
-                        "0",
-                        "--min-roi",
-                        "15.0",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=21600,
-                )
-                if res.returncode == 0:
-                    logger.info("Zoro.com MRO portal scan pass completed successfully.")
-                    trigger_incremental_sheet_append(reset_sync=False)
-                else:
-                    logger.warning(f"Zoro scout exited with code {res.returncode}:\n{res.stderr or res.stdout}")
-            finally:
-                release_keepa_exclusive_lock(lock_fh)
-        except Exception as e:
-            logger.warning(f"Zoro scout worker exception: {e}")
-
-        time.sleep(ZORO_INTERVAL_SECONDS)
-
-
 def discover_specialty_scrapers():
     """
     Auto-discovers every `tools/scrape_*.py` plug-and-play distributor scraper so adding
     a new web distributor requires zero edits to master_orchestrator.py.
+    Explicitly skips Zoro, template, and legacy Contarmarket scrapers.
     """
     discovered = []
     seen_paths = set()
+    skip_names = {"scrape_template.py", "scrape_contarmarket_deals.py", "scrape_zoro_deals.py"}
     for path_str in sorted(glob.glob(str(ROOT_DIR / "tools" / "scrape_*.py"))):
         p = Path(path_str)
-        if p.name in ("scrape_template.py", "scrape_contarmarket_deals.py"):
+        if p.name in skip_names or "zoro" in p.name.lower():
             continue
         if p.is_file() and str(p.resolve()) not in seen_paths:
             seen_paths.add(str(p.resolve()))
@@ -1464,7 +1420,7 @@ def spawn_worker(cmd_args: list, log_file: Path) -> subprocess.Popen:
 
 
 def main():
-    logger.info(f"Initializing Master Pipeline Orchestrator v7.9.15 (DATA_DIR={DATA_DIR} | Webhook={get_verified_webhook_url()})...")
+    logger.info(f"Initializing Master Pipeline Orchestrator v7.9.16 (DATA_DIR={DATA_DIR} | Webhook={get_verified_webhook_url()})...")
 
     load_ip_blocklist_cached()
 
@@ -1483,9 +1439,6 @@ def main():
 
     ee_dist_thread = threading.Thread(target=run_periodic_ee_distribution_worker, daemon=True)
     ee_dist_thread.start()
-
-    zoro_scout_thread = threading.Thread(target=run_periodic_zoro_scout_worker, daemon=True)
-    zoro_scout_thread.start()
 
     specialty_thread = threading.Thread(target=run_periodic_specialty_scrapers_worker, daemon=True)
     specialty_thread.start()
