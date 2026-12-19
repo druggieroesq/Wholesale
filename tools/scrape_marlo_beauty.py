@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
 """
-tools/scrape_marlo_beauty.py (v3.4 — Optional RESIDENTIAL_PROXY + Keepa 20/min Pacing)
-------------------------------------------------------------------------------------------------------
+tools/scrape_marlo_beauty.py (v3.5 — Ingest Hygiene + Universal SP-API UPC Hook + Raw UPC Backfill + Keepa 20/min Pacing)
+------------------------------------------------------------------------------------------------------------------------
 - Authenticates to Marlo Beauty Supply (`marlobeauty.com`) using universal `DISTRIBUTOR_USER` and
   `DISTRIBUTOR_PASS` environment variables (with optional `MARLO_USER` / `MARLO_PASS` / `MARLO_COOKIE` fallback).
 - Routes `requests.Session` and Playwright through `RESIDENTIAL_PROXY` if set (runs directly from
   Railway when unset).
+- v3.5 Ingest Hygiene: runs `clean_title()` (`html.unescape()` + shipping-warning stripping) and
+  normalizes `0`-prefixed 13-digit EANs to 12-digit UPC-A.
 - Harvests open-brand salon, haircare, nail, skincare, and spa supply SKUs across 14 category URLs and
   24 search terms via authenticated HTTP + HTTP/1.1 Chromium fallback, filtering out `ip_blocklist.json`.
 - Merges new SKUs with existing indexed records and exports canonical `Marlo_Beauty_Catalog.csv`,
   `indexed/marlo_beauty_normalized.csv/.parquet`, and `indexed/marlo_normalized.csv/.parquet`.
 - Runs Keepa Reverse-Beauty discovery tuned for a 20 tokens/min bucket (`perPage=100`, `tokensLeft <= 5`,
-  `time.sleep(15)`) using inclusive distributor-tab thresholds (`>= 30 u/mo`, `>= $2.50/u` net, `>= $100/mo` pool)
-  and triggers `auto_cross_catalog_matcher_daemon.py` + `push_full_backlog_to_sheet.py`.
+  `time.sleep(15)`) using inclusive distributor-tab thresholds (`>= 30 u/mo`, `>= $2.50/u` net, `>= $100/mo` pool).
+- Automatically chains zero-Gemini `tools/spapi_upc_matcher.py --vendors "MARLO BEAUTY SUPPLY"` before
+  `auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py`.
 """
 
 import argparse
 import fcntl
+import html
 import json
 import logging
 import os
@@ -43,6 +47,7 @@ if str(ROOT_DIR) not in sys.path:
 
 load_dotenv(ROOT_DIR / ".env", override=True)
 
+VENDOR_NAME = "MARLO BEAUTY SUPPLY"
 MIN_VERIFIED_VELOCITY = 30
 MIN_VERIFIED_NET_PROFIT = 2.50
 MIN_VERIFIED_PROFIT_POOL = 100.00
@@ -177,6 +182,14 @@ USER_AGENT = (
 )
 
 
+def clean_title(text: Any) -> str:
+    """v3.5 ingest hygiene: unescape HTML entities and strip glued shipping warnings."""
+    t = html.unescape(str(text or ""))
+    t = re.sub(r"May melt during shipment.*$", "", t, flags=re.IGNORECASE)
+    t = re.sub(r"Ships? (?:in|from) (?:cool|cold|refrigerated).*$", "", t, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", t).strip()
+
+
 def get_playwright_proxy() -> Optional[Dict[str, str]]:
     """Parses RESIDENTIAL_PROXY (or PLAYWRIGHT_PROXY) into Playwright's dict format."""
     raw = (
@@ -249,7 +262,7 @@ def load_blocked_brands() -> Set[str]:
 def is_blocked(brand: str, title: str, blocked: Set[str]) -> bool:
     b = norm_brand(brand)
     t = norm_brand(title)
-    if not b or b in ("MARLO", "MARLO BEAUTY", "MARLO BEAUTY SUPPLY", "UNKNOWN", "GENERIC", "NA") or b in blocked:
+    if not b or b in ("MARLO", "MARLO BEAUTY", VENDOR_NAME, "UNKNOWN", "GENERIC", "NA") or b in blocked:
         return True
     for blk in blocked:
         if len(blk) >= 5 and (b == blk or b.startswith(blk + " ") or (" " + blk) in b or (" " + blk + " ") in f" {t} "):
@@ -261,6 +274,8 @@ def normalize_upc(val: Any) -> str:
     digits = re.sub(r"\D", "", str(val or ""))
     if len(digits) == 11:
         digits = "0" + digits
+    elif len(digits) == 13 and digits.startswith("0"):
+        digits = digits[1:]
     return digits if len(digits) in (12, 13, 14) and len(set(digits)) > 1 else ""
 
 
@@ -400,8 +415,8 @@ def create_authenticated_marlo_session() -> requests.Session:
     return sess
 
 
-def extract_cards_from_html(html: str, blocked: Set[str], inbound_per_unit: float) -> List[Dict[str, Any]]:
-    soup = BeautifulSoup(html, "html.parser")
+def extract_cards_from_html(html_doc: str, blocked: Set[str], inbound_per_unit: float) -> List[Dict[str, Any]]:
+    soup = BeautifulSoup(html_doc, "html.parser")
     rows: List[Dict[str, Any]] = []
 
     for card in soup.select(".product, .productGrid .product, article.card, [data-product-id], li.product"):
@@ -409,7 +424,7 @@ def extract_cards_from_html(html: str, blocked: Set[str], inbound_per_unit: floa
         if not link_el:
             continue
         href = urljoin(BASE_URL, link_el.get("href", "").split("?")[0].split("#")[0])
-        title = re.sub(r"\s+", " ", link_el.get_text(" ", strip=True))
+        title = clean_title(link_el.get_text(" ", strip=True))
         if len(title) < 4:
             continue
 
@@ -447,7 +462,7 @@ def extract_cards_from_html(html: str, blocked: Set[str], inbound_per_unit: floa
         unit_cost = round((price / pack_qty) + inbound_per_unit, 4)
 
         rows.append({
-            "vendor": "MARLO BEAUTY SUPPLY",
+            "vendor": VENDOR_NAME,
             "brand": norm_brand(brand),
             "sku": sku_raw,
             "mpn": sku_raw,
@@ -496,6 +511,7 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
     """)
     now_iso = datetime.now(timezone.utc).isoformat()
     inserted = 0
+    backfilled_upcs = 0
     for r in records:
         mpn = str(r.get("mpn") or r.get("sku") or "").strip().upper()
         raw_upc = normalize_upc(r.get("upc"))
@@ -507,11 +523,11 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
             (vendor, gtin14, raw_upc, mpn, title, wholesale_cost, pack_qty, direct_url, asin, spapi_checked, keepa_checked, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 0, 0, ?, ?)
         """, (
-            "MARLO BEAUTY SUPPLY",
+            VENDOR_NAME,
             gtin14,
             raw_upc,
             mpn,
-            str(r.get("title") or "").strip()[:180],
+            clean_title(r.get("title"))[:180],
             round(float(r["unit_cost"]), 4),
             max(1, int(r.get("pack_qty") or 1)),
             str(r.get("direct_url") or "").strip(),
@@ -519,8 +535,19 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
             now_iso,
         ))
         inserted += cur.rowcount
+
+        if cur.rowcount == 0 and raw_upc:
+            upd = cur.execute("""
+                UPDATE catalog_ingest_queue
+                SET raw_upc = ?, updated_at = ?
+                WHERE vendor = ? AND gtin14 = ? AND (raw_upc IS NULL OR LENGTH(TRIM(raw_upc)) < 11)
+            """, (raw_upc, now_iso, VENDOR_NAME, gtin14))
+            backfilled_upcs += upd.rowcount
+
     conn.commit()
     conn.close()
+    if backfilled_upcs:
+        logger.info(f"Backfilled {backfilled_upcs} missing raw_upc values into existing Marlo Beauty queue rows.")
     return inserted
 
 
@@ -654,7 +681,7 @@ def run_marlo_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float], 
         for prod in (payload.get("products") or []):
             asin = str(prod.get("asin") or "").strip().upper()
             brand = str(prod.get("brand") or "").strip()
-            title = str(prod.get("title") or "").strip()
+            title = clean_title(prod.get("title") or "")
             if len(asin) != 10 or not title or is_blocked(brand, title, blocked):
                 continue
             seen.add(asin)
@@ -728,7 +755,7 @@ def run_marlo_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float], 
                 "net_profit": net_profit,
                 "roi_pct": roi_pct,
                 "monthly_profit_pool": monthly_pool,
-                "vendor": "MARLO BEAUTY SUPPLY",
+                "vendor": VENDOR_NAME,
                 "confidence_tier": conf_tier,
                 "status": lead_status,
                 "mpn": mpn,
@@ -754,7 +781,7 @@ def run_marlo_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float], 
                 "asin": item["asin"],
                 "title": item["title"],
                 "brand": item["brand"],
-                "vendor": "MARLO BEAUTY SUPPLY",
+                "vendor": VENDOR_NAME,
                 "confidence_tier": item["confidence_tier"],
                 "mpn": item["mpn"],
                 "upc": item["upc"],
@@ -793,8 +820,9 @@ def run_marlo_beauty_ingestion(
     keepa_pages: int = 3,
     inbound_per_unit: float = 0.35,
     dry_run: bool = False,
+    skip_pipeline: bool = False,
 ) -> int:
-    logger.info("Starting authenticated full-catalog Marlo Beauty Supply scrape (v3.4)...")
+    logger.info("Starting authenticated full-catalog Marlo Beauty Supply scrape (v3.5)...")
     blocked = load_blocked_brands()
     session = create_authenticated_marlo_session()
 
@@ -876,11 +904,20 @@ def run_marlo_beauty_ingestion(
             catalog_lookup[r["clean_mpn"]] = float(r["unit_cost"])
 
     keepa_leads = run_marlo_keepa_finder(blocked, catalog_lookup, pages=keepa_pages) if not dry_run else 0
-    logger.info("Marlo Beauty v3.4 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
+    logger.info("Marlo Beauty v3.5 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
 
-    if not dry_run and (len(rows) > 0 or keepa_leads > 0):
+    if not dry_run and not skip_pipeline and (len(rows) > 0 or keepa_leads > 0):
         for cmd in (
+            # 1. Zero-Gemini universal SP-API UPC batch matcher scoped to MARLO BEAUTY SUPPLY
+            [
+                sys.executable,
+                str(ROOT_DIR / "tools" / "spapi_upc_matcher.py"),
+                "--vendors", VENDOR_NAME,
+                "--max-rows", "15000",
+            ],
+            # 2. Cross-catalog matcher daemon fallback
             [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
+            # 3. Sheet sync
             [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
         ):
             if Path(cmd[1]).exists():
@@ -890,12 +927,13 @@ def run_marlo_beauty_ingestion(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Authenticated Marlo Beauty Supply Catalog Scraper (v3.4)")
+    parser = argparse.ArgumentParser(description="Authenticated Marlo Beauty Supply Catalog Scraper (v3.5)")
     parser.add_argument("--max-items", type=int, default=15000)
     parser.add_argument("--max-pages", type=int, default=6)
     parser.add_argument("--keepa-pages", type=int, default=3)
     parser.add_argument("--inbound-per-unit", type=float, default=0.35)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape/enqueue (skip matcher & sheet sync)")
     args = parser.parse_args()
 
     lock_fp = open(SCRAPER_LOCK, "w")
@@ -913,6 +951,7 @@ def main() -> None:
             keepa_pages=args.keepa_pages,
             inbound_per_unit=args.inbound_per_unit,
             dry_run=args.dry_run,
+            skip_pipeline=args.skip_pipeline,
         )
     finally:
         try:
