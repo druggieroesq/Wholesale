@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """
-tools/push_full_backlog_to_sheet.py (v20.84 — Chokepoint IP Sync + Reverify-Queue Quarantine + SKU/UPC/MPN + Unmapped AI Vendor Suggest)
------------------------------------------------------------------------------------------------------------------------------------------
+tools/push_full_backlog_to_sheet.py (v20.85 — Note Dedupe + Zero-Zoro + Chokepoint IP Sync + Reverify-Queue Quarantine)
+------------------------------------------------------------------------------------------------------------------------
 Streams verified_deals and modeled candidate_cache leads to Google Sheets via Code.gs v20.83+:
 - Loads & syncs ip_blocklist.json (including sub-brand token matching) to Apps Script via SYNC_BLOCKLIST.
+- Removes ZORO from VERIFIED_VENDOR_TOKENS so paused Zoro rows are never pushed to the sheet.
+- Deduplicates repeated notes (e.g. '[LOW SCORE - MANUAL MATCH: Verify Size/Pack]') before pushing.
 - Hard-quarantines 'Sub-15% COGS / Pack Check' mismatches into SQLite `reverify_queue` instead of pushing.
 - Exports `vendor_sku`, `upc`, and `mpn` for Columns AO ('Vendor SKU') and AP ('UPC / MPN').
 - Enriches every 'Unmapped (Needs Catalog Match)' row with a rule-based AI vendor suggestion in
@@ -54,10 +56,13 @@ EXCLUDED_STATUSES = (
     "UNMAPPED_CANDIDATE",
     "FILTERED",
     "QUARANTINED_PACK_CHECK",
+    "ZORO_PAUSED",
+    "NEEDS_UPC_AUDIT",
+    "NEEDS_PACK_AUDIT",
 )
 
 VERIFIED_VENDOR_TOKENS = (
-    "ZORO", "GRAINGER", "MOTION", "BCI", "EE DIST", "EEDIST",
+    "GRAINGER", "MOTION", "BCI", "EE DIST", "EEDIST",
     "FRONTIER", "ATLANTIC", "JB TOOL", "JB", "PETEDGE",
     "GLOBAL INDUSTRIAL", "MARLO", "MSC", "MIDLAND", "FERGUSON",
     "FASTENAL", "IMPERIAL", "AFFIRMA", "CONTAR", "PRIME NATIONAL",
@@ -65,6 +70,38 @@ VERIFIED_VENDOR_TOKENS = (
 )
 
 MIN_VERIFIED_COGS_RATIO = float(os.getenv("MIN_VERIFIED_COGS_RATIO", "0.15"))
+
+
+def dedupe_notes(raw_notes: Any) -> str:
+    """Deduplicates repeated pipe-delimited notes and repeated bracketed tags."""
+    s = str(raw_notes or "").strip()
+    if not s:
+        return ""
+
+    # Collapse repeated consecutive '[LOW SCORE - MANUAL MATCH: Verify Size/Pack]' tags
+    tag = "[LOW SCORE - MANUAL MATCH: Verify Size/Pack]"
+    if s.count(tag) > 1:
+        parts = [p.strip() for p in s.split("|") if p.strip()]
+        seen_tag = False
+        cleaned: List[str] = []
+        for p in parts:
+            if tag in p:
+                if seen_tag:
+                    continue
+                seen_tag = True
+            cleaned.append(p)
+        s = " | ".join(cleaned)
+
+    # General pipe-segment deduplication preserving order
+    seen: Set[str] = set()
+    out: List[str] = []
+    for seg in s.split("|"):
+        norm = re.sub(r"\s+", " ", seg).strip()
+        key = norm.upper()
+        if norm and key not in seen:
+            seen.add(key)
+            out.append(norm)
+    return " | ".join(out)[:500]
 
 
 def _suggest_vendor_for_unmapped(brand: str, category: str, title: str) -> str:
@@ -91,7 +128,7 @@ def _suggest_vendor_for_unmapped(brand: str, category: str, title: str) -> str:
 
 def is_verified_vendor(vendor: Any) -> bool:
     v = str(vendor or "").strip().upper()
-    if not v or any(bad in v for bad in ("UNMAPPED", "CONTOUR", "TARGET BRAND", "UNKNOWN", "NONE", "MODELED")):
+    if not v or any(bad in v for bad in ("UNMAPPED", "CONTOUR", "TARGET BRAND", "UNKNOWN", "NONE", "MODELED", "ZORO")):
         return False
     return any(tok in v for tok in VERIFIED_VENDOR_TOKENS)
 
@@ -321,7 +358,7 @@ def collect_backlog_leads(
             vendor_sku = str(d.get("vendor_sku") or d.get("sku") or "").strip()
             upc = str(d.get("upc") or "").strip()
             mpn = str(d.get("mpn") or "").strip()
-            notes = str(d.get("notes") or "")
+            notes = dedupe_notes(d.get("notes") or "")
             status = str(d.get("status") or "")
             cogs_ratio = round(ws / bb, 4) if bb > 0 else 0.0
 
@@ -519,7 +556,7 @@ def post_batch_with_retry(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Stream backlog leads to Google Sheets safely (v20.84).")
+    parser = argparse.ArgumentParser(description="Stream backlog leads to Google Sheets safely (v20.85).")
     parser.add_argument("--batch-size", type=int, default=75)
     parser.add_argument("--max-modeled", type=int, default=30000)
     parser.add_argument("--reset-sync", action="store_true")
