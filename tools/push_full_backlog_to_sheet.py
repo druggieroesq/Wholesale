@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
 """
-tools/push_full_backlog_to_sheet.py (v20.85 — Note Dedupe + Zero-Zoro + Chokepoint IP Sync + Reverify-Queue Quarantine)
-------------------------------------------------------------------------------------------------------------------------
+tools/push_full_backlog_to_sheet.py (v20.86 — Zero-Zoro/Midland + MPN-First Non-BCI + Ungated Normalization)
+-------------------------------------------------------------------------------------------------------------
 Streams verified_deals and modeled candidate_cache leads to Google Sheets via Code.gs v20.83+:
-- Loads & syncs ip_blocklist.json (including sub-brand token matching) to Apps Script via SYNC_BLOCKLIST.
-- Removes ZORO from VERIFIED_VENDOR_TOKENS so paused Zoro rows are never pushed to the sheet.
-- Deduplicates repeated notes (e.g. '[LOW SCORE - MANUAL MATCH: Verify Size/Pack]') before pushing.
-- Hard-quarantines 'Sub-15% COGS / Pack Check' mismatches into SQLite `reverify_queue` instead of pushing.
-- Exports `vendor_sku`, `upc`, and `mpn` for Columns AO ('Vendor SKU') and AP ('UPC / MPN').
-- Enriches every 'Unmapped (Needs Catalog Match)' row with a rule-based AI vendor suggestion in
-  `confidence_tier` and `notes` (`Suggested Source: <VENDOR> | UPC: <UPC|N/A>`).
-- Preserves lock-free read-only SQLite collection, WAL write retry, and 75-row non-contending batching.
+- Permanently excludes ZORO and MIDLAND METAL from VERIFIED_VENDOR_TOKENS and sheet pushes.
+- Policy split:
+  * BCI: requires valid UPC/GTIN + COGS/Buy Box >= 15% (missing UPC -> QUARANTINED_MISSING_UPC in reverify_queue).
+  * All other active distributors: UPC is a BONUS (`[HAS UPC]`), NOT a requirement — rows pass via MPN/SKU
+    (`[ORDER BY MPN]`) as long as COGS/Buy Box >= 15%.
+- Normalizes `is_ungated` / `gating_status` to `"YES"` / `"NO"` so Apps Script `Ungated Ready` counts accurately.
+- Deduplicates repeated notes and preserves lock-free read-only SQLite collection + 75-row non-contending batching.
 """
 
 import argparse
@@ -56,20 +55,40 @@ EXCLUDED_STATUSES = (
     "UNMAPPED_CANDIDATE",
     "FILTERED",
     "QUARANTINED_PACK_CHECK",
+    "QUARANTINED_MISSING_UPC",
     "ZORO_PAUSED",
+    "PAUSED_VENDOR",
     "NEEDS_UPC_AUDIT",
     "NEEDS_PACK_AUDIT",
 )
 
+EXCLUDED_VENDOR_TOKENS = ("UNMAPPED", "CONTOUR", "TARGET BRAND", "UNKNOWN", "NONE", "MODELED", "ZORO", "MIDLAND")
+
 VERIFIED_VENDOR_TOKENS = (
     "GRAINGER", "MOTION", "BCI", "EE DIST", "EEDIST",
     "FRONTIER", "ATLANTIC", "JB TOOL", "JB", "PETEDGE",
-    "GLOBAL INDUSTRIAL", "MARLO", "MSC", "MIDLAND", "FERGUSON",
+    "GLOBAL INDUSTRIAL", "MARLO", "MSC", "FERGUSON",
     "FASTENAL", "IMPERIAL", "AFFIRMA", "CONTAR", "PRIME NATIONAL",
     "LOLLICUP", "CLEARBRAND",
 )
 
+# Only these distributors require a valid UPC/GTIN to push to the sheet
+UPC_REQUIRED_VENDORS: Set[str] = {"BCI"}
+
 MIN_VERIFIED_COGS_RATIO = float(os.getenv("MIN_VERIFIED_COGS_RATIO", "0.15"))
+
+
+def has_valid_upc(val: Any) -> bool:
+    digits = re.sub(r"\D", "", str(val or ""))
+    return len(digits) >= 11 and len(set(digits)) > 1
+
+
+def normalize_ungated(raw_val: Any, fallback_val: Any = None) -> str:
+    for v in (raw_val, fallback_val):
+        s = str(v or "").strip().upper()
+        if s in ("YES", "Y", "TRUE", "1", "UNGATED", "APPROVED", "OPEN", "ELIGIBLE"):
+            return "YES"
+    return "NO"
 
 
 def dedupe_notes(raw_notes: Any) -> str:
@@ -78,7 +97,6 @@ def dedupe_notes(raw_notes: Any) -> str:
     if not s:
         return ""
 
-    # Collapse repeated consecutive '[LOW SCORE - MANUAL MATCH: Verify Size/Pack]' tags
     tag = "[LOW SCORE - MANUAL MATCH: Verify Size/Pack]"
     if s.count(tag) > 1:
         parts = [p.strip() for p in s.split("|") if p.strip()]
@@ -92,7 +110,6 @@ def dedupe_notes(raw_notes: Any) -> str:
             cleaned.append(p)
         s = " | ".join(cleaned)
 
-    # General pipe-segment deduplication preserving order
     seen: Set[str] = set()
     out: List[str] = []
     for seg in s.split("|"):
@@ -128,7 +145,7 @@ def _suggest_vendor_for_unmapped(brand: str, category: str, title: str) -> str:
 
 def is_verified_vendor(vendor: Any) -> bool:
     v = str(vendor or "").strip().upper()
-    if not v or any(bad in v for bad in ("UNMAPPED", "CONTOUR", "TARGET BRAND", "UNKNOWN", "NONE", "MODELED", "ZORO")):
+    if not v or any(bad in v for bad in EXCLUDED_VENDOR_TOKENS):
         return False
     return any(tok in v for tok in VERIFIED_VENDOR_TOKENS)
 
@@ -252,6 +269,7 @@ def quarantine_leads(flagged: List[Dict[str, Any]]) -> None:
     now_iso = datetime.now(timezone.utc).isoformat()
 
     def _write(conn: sqlite3.Connection) -> None:
+        has_status = "status" in _table_columns(conn, "verified_deals")
         for item in flagged:
             conn.execute("""
                 INSERT OR REPLACE INTO reverify_queue
@@ -271,10 +289,11 @@ def quarantine_leads(flagged: List[Dict[str, Any]]) -> None:
                 item["reason"],
                 now_iso,
             ))
-            if "status" in _table_columns(conn, "verified_deals"):
+            if has_status:
+                q_status = item.get("quarantine_status", "QUARANTINED_PACK_CHECK")
                 conn.execute(
-                    "UPDATE verified_deals SET status = 'QUARANTINED_PACK_CHECK', sheet_synced = 0 WHERE asin = ?",
-                    (item["asin"],),
+                    "UPDATE verified_deals SET status = ?, sheet_synced = 0 WHERE asin = ?",
+                    (q_status, item["asin"]),
                 )
 
     try:
@@ -361,13 +380,18 @@ def collect_backlog_leads(
             notes = dedupe_notes(d.get("notes") or "")
             status = str(d.get("status") or "")
             cogs_ratio = round(ws / bb, 4) if bb > 0 else 0.0
+            vendor_up = vendor.upper()
 
             # Hard Quarantine Chokepoint: Sub-15% COGS or Pack-Check mismatch
             flag_reason = ""
+            q_status = "QUARANTINED_PACK_CHECK"
             if cogs_ratio < MIN_VERIFIED_COGS_RATIO:
                 flag_reason = f"Sub-15% COGS ({cogs_ratio * 100:.1f}%) — Pack Check Required"
             elif "PACK CHECK" in notes.upper() or "SUB-15%" in notes.upper() or "PACK CHECK" in status.upper():
                 flag_reason = "Flagged Pack Check Mismatch"
+            elif vendor_up in UPC_REQUIRED_VENDORS and not has_valid_upc(upc):
+                flag_reason = "BCI Missing Valid UPC — Required Before PO"
+                q_status = "QUARANTINED_MISSING_UPC"
 
             if flag_reason:
                 quarantined.append({
@@ -382,9 +406,18 @@ def collect_backlog_leads(
                     "wholesale_cost": ws,
                     "cogs_ratio": cogs_ratio,
                     "reason": flag_reason,
+                    "quarantine_status": q_status,
                 })
                 seen_asins.add(asin)
                 continue
+
+            # Tag order method cleanly for non-UPC vs UPC rows
+            if has_valid_upc(upc):
+                if "[HAS UPC]" not in notes.upper():
+                    notes = dedupe_notes(f"[HAS UPC] | {notes}" if notes else "[HAS UPC]")
+            elif vendor_up not in UPC_REQUIRED_VENDORS:
+                if "[ORDER BY MPN]" not in notes.upper():
+                    notes = dedupe_notes(f"[ORDER BY MPN] | {notes}" if notes else "[ORDER BY MPN]")
 
             seen_asins.add(asin)
             leads.append({
@@ -397,7 +430,7 @@ def collect_backlog_leads(
                 "upc": upc,
                 "mpn": mpn,
                 "cost_source": d.get("cost_source") or "CATALOG_EXACT",
-                "is_ungated": d.get("is_ungated") or "NO",
+                "is_ungated": normalize_ungated(d.get("is_ungated"), d.get("gating_status")),
                 "pack_count": int(d.get("pack_count") or d.get("target_amazon_pack") or 1),
                 "buy_box_price": bb,
                 "wholesale_cost": ws,
@@ -455,7 +488,7 @@ def collect_backlog_leads(
                 "upc": upc_val,
                 "mpn": str(d.get("mpn") or "").strip(),
                 "cost_source": "MODELED_ESTIMATE",
-                "is_ungated": d.get("is_ungated") or "NO",
+                "is_ungated": normalize_ungated(d.get("is_ungated"), d.get("gating_status")),
                 "pack_count": int(d.get("pack_count") or 1),
                 "buy_box_price": bb,
                 "avg90_bb": float(d.get("avg90_bb") or bb),
@@ -556,7 +589,7 @@ def post_batch_with_retry(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Stream backlog leads to Google Sheets safely (v20.85).")
+    parser = argparse.ArgumentParser(description="Stream backlog leads to Google Sheets safely (v20.86).")
     parser.add_argument("--batch-size", type=int, default=75)
     parser.add_argument("--max-modeled", type=int, default=30000)
     parser.add_argument("--reset-sync", action="store_true")
@@ -586,7 +619,7 @@ def main() -> None:
 
         if quarantined:
             quarantine_leads(quarantined)
-            print(f"[INFO] Quarantined {len(quarantined):,} Sub-15% COGS / Pack-Check leads into reverify_queue.", flush=True)
+            print(f"[INFO] Quarantined {len(quarantined):,} Sub-15% COGS / Pack-Check / BCI-UPC leads into reverify_queue.", flush=True)
 
         total = len(leads)
         verified_cnt = sum(1 for l in leads if is_verified_vendor(l.get("vendor")))
