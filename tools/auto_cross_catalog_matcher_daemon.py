@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
 """
-tools/auto_cross_catalog_matcher_daemon.py (v3.0 — Cross-Catalog Matcher + Built-In Keepa Hydrator)
----------------------------------------------------------------------------------------------------
+tools/auto_cross_catalog_matcher_daemon.py (v3.1 — Zero-Zoro + Pack-Check Guard + Full Status Preservation + Ingest Hygiene)
+-----------------------------------------------------------------------------------------------------------------------------
 Universal Cross-Catalog Matcher & Keepa Hydration Daemon:
 - Dynamically loads all normalized distributor & manufacturer catalogs from
-  data/catalogs/wholesale_catalogs/indexed/ (*.parquet / *.csv).
+  data/catalogs/wholesale_catalogs/indexed/ (*.parquet / *.csv), permanently skipping Zoro.
 - Normalizes all vendor aliases to exact Google Sheet distributor tab names.
-- Matches candidate_cache & catalog items via EXACT_UPC (GTIN-14) and BRAND_MPN using inclusive
-  distributor-tab thresholds (MIN_VERIFIED_VELOCITY = 30 u/mo, MIN_VERIFIED_NET_PROFIT = $2.50/u,
-  MIN_VERIFIED_PROFIT_POOL = $100.00/mo) so secondary distributor tabs never starve.
+- Applies `clean_title()` (`html.unescape()` + shipping-warning strip) and 13->12 EAN->UPC normalization.
+- Hard-quarantines Sub-15% COGS / Pack-Check mismatches as `QUARANTINED_PACK_CHECK` instead of `ACTIVE`.
 - Automatically hydrates staged `NEEDS_KEEPA_HYDRATION` rows in batches of 100 via Keepa API
   right after matching, promoting profitable hits directly to `ACTIVE` and updating `candidate_cache`.
-- Protects `PO #1 FINALIZED` and `REJECTED` rows from being overwritten.
+- Preserves all terminal/audit statuses (`REJECTED`, `BLOCKED_IP_BRAND`, `PO #1 FINALIZED`, `ZORO_PAUSED`,
+  `BCI_RESTRICTED`, `BCI_OOS_DISCONTINUED`, `QUARANTINED_PACK_CHECK`, `DISMISSED`).
 """
 
 import argparse
 import fcntl
+import html
 import logging
 import os
 import re
@@ -42,6 +43,7 @@ except Exception:
 MIN_VERIFIED_VELOCITY = 30
 MIN_VERIFIED_NET_PROFIT = 2.50
 MIN_VERIFIED_PROFIT_POOL = 100.00
+MIN_VERIFIED_COGS_RATIO = float(os.getenv("MIN_VERIFIED_COGS_RATIO", "0.15"))
 
 logging.basicConfig(
     level=logging.INFO,
@@ -95,9 +97,19 @@ VENDOR_ALIASES: Dict[str, str] = {
     "FASTENAL": "FASTENAL",
     "FERGUSON": "FERGUSON",
     "GRAINGER": "GRAINGER",
-    "ZORO": "ZORO",
     "BCI": "BCI",
 }
+
+PRESERVED_STATUSES: Tuple[str, ...] = (
+    "REJECTED",
+    "BLOCKED_IP_BRAND",
+    "PO #1 FINALIZED",
+    "ZORO_PAUSED",
+    "BCI_RESTRICTED",
+    "BCI_OOS_DISCONTINUED",
+    "QUARANTINED_PACK_CHECK",
+    "DISMISSED",
+)
 
 NOISE_MPN_TOKENS: Set[str] = {
     "PACK", "CASE", "COUNT", "SIZE", "INCH", "FEET", "OZ", "LB", "LBS",
@@ -106,10 +118,18 @@ NOISE_MPN_TOKENS: Set[str] = {
 }
 
 
+def clean_title(text: object) -> str:
+    t = html.unescape(str(text or ""))
+    t = re.sub(r"May melt during shipment.*$", "", t, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", t).strip()
+
+
 def normalize_vendor_name(vendor: str) -> str:
     if not vendor:
         return ""
     v = str(vendor).strip()
+    if "ZORO" in v.upper():
+        return ""
     if re.match(r"^GRAINGER\s*\(", v, re.I):
         return "GRAINGER"
     v_up = re.sub(r"\s+", " ", v.upper()).strip()
@@ -132,6 +152,8 @@ def normalize_gtin14(raw_val: Optional[object]) -> str:
     digits = re.sub(r"\D", "", s)
     if len(digits) < 8 or len(digits) > 14 or len(set(digits)) == 1:
         return ""
+    if len(digits) == 13 and digits.startswith("0"):
+        digits = digits[1:]
     return digits.zfill(14)
 
 
@@ -248,6 +270,8 @@ def load_all_indexed_catalogs() -> Tuple[Dict[str, List[dict]], Dict[str, List[d
 
     files_by_stem: Dict[str, Path] = {}
     for f in sorted(WHOLESALE_INDEXED.glob("*_normalized.*")):
+        if "zoro" in f.name.lower():
+            continue
         if f.suffix.lower() in (".parquet", ".csv"):
             stem = f.stem
             if stem not in files_by_stem or f.suffix.lower() == ".parquet":
@@ -269,6 +293,11 @@ def load_all_indexed_catalogs() -> Tuple[Dict[str, List[dict]], Dict[str, List[d
 
         file_skus = 0
         for _, r in df.iterrows():
+            raw_vendor = str(r.get("vendor") or stem.replace("_normalized", "")).strip()
+            vendor = normalize_vendor_name(raw_vendor)
+            if not vendor:
+                continue
+
             cost = 0.0
             for c_col in ("unit_cost", "wholesale_cost", "promo_unit_cost", "cost", "price"):
                 if c_col in r and r[c_col] is not None:
@@ -282,8 +311,6 @@ def load_all_indexed_catalogs() -> Tuple[Dict[str, List[dict]], Dict[str, List[d
             if cost <= 0.01:
                 continue
 
-            raw_vendor = str(r.get("vendor") or stem.replace("_normalized", "")).strip()
-            vendor = normalize_vendor_name(raw_vendor)
             brand = str(r.get("brand") or vendor).strip()
             brand_clean = clean_token(brand)
             mpn_raw = str(r.get("mpn") or r.get("sku") or r.get("item_code") or "").strip()
@@ -301,7 +328,7 @@ def load_all_indexed_catalogs() -> Tuple[Dict[str, List[dict]], Dict[str, List[d
                 "mpn": mpn_raw or mpn_c,
                 "mpn_clean": mpn_c,
                 "gtin14": gtin14,
-                "title": str(r.get("title") or "").strip(),
+                "title": clean_title(r.get("title")),
                 "unit_cost": round(cost, 4),
                 "pack_qty": pack_qty,
                 "in_stock": str(r.get("in_stock") or "YES").strip().upper(),
@@ -401,6 +428,7 @@ def hydrate_staged_keepa_leads(conn: sqlite3.Connection, max_asins: int = 300) -
         FROM verified_deals
         WHERE status = 'NEEDS_KEEPA_HYDRATION'
           AND COALESCE(wholesale_cost, 0) > 0.05
+          AND UPPER(COALESCE(vendor, '')) NOT LIKE '%ZORO%'
         ORDER BY updated_at DESC
         LIMIT ?
     """, (int(max_asins),)).fetchall()
@@ -412,6 +440,7 @@ def hydrate_staged_keepa_leads(conn: sqlite3.Connection, max_asins: int = 300) -
     by_asin = {str(r["asin"]).strip().upper(): dict(r) for r in staged_rows if r["asin"]}
     asins = list(by_asin.keys())
     promoted = 0
+    quarantined = 0
     pruned = 0
     now_iso = datetime.now(timezone.utc).isoformat()
 
@@ -461,7 +490,7 @@ def hydrate_staged_keepa_leads(conn: sqlite3.Connection, max_asins: int = 300) -
                 if ref_pct > 1.0:
                     ref_pct /= 100.0
 
-                title = str(prod.get("title") or rec.get("title") or "").strip()[:180]
+                title = clean_title(prod.get("title") or rec.get("title") or "")[:180]
                 brand = str(prod.get("brand") or rec.get("brand") or "").strip()
 
                 if bb < 12.0 or vel < int(MIN_VERIFIED_VELOCITY):
@@ -472,10 +501,19 @@ def hydrate_staged_keepa_leads(conn: sqlite3.Connection, max_asins: int = 300) -
                     pruned += 1
                     continue
 
+                cogs_ratio = cogs / bb
                 net_profit = round(bb - (bb * ref_pct) - fba_fee - cogs, 2)
                 roi_pct = round((net_profit / max(0.01, cogs)) * 100.0, 2)
                 monthly_pool = round(vel * net_profit, 2)
                 your_pool = round(our_share * net_profit, 2)
+
+                if cogs_ratio < MIN_VERIFIED_COGS_RATIO:
+                    cur.execute(
+                        "UPDATE verified_deals SET status = 'QUARANTINED_PACK_CHECK', buy_box_price = ?, net_profit = ?, roi_pct = ?, roi_percent = ?, sales_rank = ?, monthly_velocity = ?, monthly_profit_pool = ?, updated_at = ? WHERE asin = ?",
+                        (bb, net_profit, roi_pct, roi_pct, bsr, vel, monthly_pool, now_iso, asin),
+                    )
+                    quarantined += 1
+                    continue
 
                 if net_profit < float(MIN_VERIFIED_NET_PROFIT) or roi_pct < 30.0 or your_pool < float(MIN_VERIFIED_PROFIT_POOL):
                     cur.execute(
@@ -529,7 +567,10 @@ def hydrate_staged_keepa_leads(conn: sqlite3.Connection, max_asins: int = 300) -
             logger.warning(f"Keepa hydration batch error: {e}")
             time.sleep(5.0)
 
-    logger.info(f"Keepa hydration pass finished: {promoted:,} promoted to ACTIVE | {pruned:,} pruned below floor.")
+    logger.info(
+        f"Keepa hydration pass finished: {promoted:,} promoted to ACTIVE | "
+        f"{quarantined:,} quarantined (Sub-15% COGS) | {pruned:,} pruned below floor."
+    )
     return promoted
 
 
@@ -570,9 +611,7 @@ def run_cross_catalog_match() -> int:
             a = str(r["asin"] or "").strip().upper()
             st = str(r["status"] or "").upper()
             nt = str(r["notes"] or "").upper()
-            if st in ("REJECTED", "BLOCKED_IP_BRAND"):
-                rejected_set.add(a)
-            elif "FINALIZED" in st or "FINALIZED" in nt:
+            if st in PRESERVED_STATUSES or "FINALIZED" in st or "FINALIZED" in nt:
                 protected_finalized.add(a)
 
         cur.execute("PRAGMA table_info(candidate_cache)")
@@ -613,6 +652,7 @@ def run_cross_catalog_match() -> int:
         """)
 
         now_iso = datetime.now(timezone.utc).isoformat()
+        preserved_sql = ", ".join(f"'{s}'" for s in PRESERVED_STATUSES)
         matched_updates = 0
         unhydrated_queued = 0
         skipped_low_velocity = 0
@@ -622,7 +662,7 @@ def run_cross_catalog_match() -> int:
             if len(asin) != 10 or asin in rejected_set or asin in protected_finalized:
                 continue
 
-            title = str(row["title"] or "").strip()
+            title = clean_title(row["title"])
             brand = str(row["brand"] or "").strip()
             bb = float(row["buy_box"] or 0.0)
             if not brand:
@@ -724,8 +764,12 @@ def run_cross_catalog_match() -> int:
                 continue
 
             rank = int(row["sales_rank"] or 0)
-            target_status = "ACTIVE" if (vel >= int(MIN_VERIFIED_VELOCITY) and bb >= 12.0) else "NEEDS_KEEPA_HYDRATION"
-            if target_status == "NEEDS_KEEPA_HYDRATION":
+            if bb > 0 and (best_offer["bundle_cogs"] / bb) < MIN_VERIFIED_COGS_RATIO:
+                target_status = "QUARANTINED_PACK_CHECK"
+            elif vel >= int(MIN_VERIFIED_VELOCITY) and bb >= 12.0:
+                target_status = "ACTIVE"
+            else:
+                target_status = "NEEDS_KEEPA_HYDRATION"
                 unhydrated_queued += 1
 
             notes = _build_verification_notes(
@@ -742,7 +786,7 @@ def run_cross_catalog_match() -> int:
                 unhydrated=(target_status == "NEEDS_KEEPA_HYDRATION"),
             )
 
-            cur.execute("""
+            cur.execute(f"""
                 INSERT INTO verified_deals (
                     asin, title, brand, vendor, wholesale_cost, buy_box_price,
                     net_profit, roi_pct, roi_percent, sales_rank, monthly_velocity,
@@ -763,7 +807,7 @@ def run_cross_catalog_match() -> int:
                     notes = excluded.notes,
                     direct_url = COALESCE(NULLIF(excluded.direct_url, ''), verified_deals.direct_url),
                     status = CASE
-                        WHEN verified_deals.status IN ('REJECTED', 'BLOCKED_IP_BRAND', 'PO #1 FINALIZED') THEN verified_deals.status
+                        WHEN verified_deals.status IN ({preserved_sql}) THEN verified_deals.status
                         ELSE excluded.status
                     END,
                     updated_at = excluded.updated_at
@@ -815,7 +859,7 @@ def run_cross_catalog_match() -> int:
 
 
 def run_daemon(interval_seconds: int = 1800) -> None:
-    logger.info(f"Auto Cross-Catalog Matcher & Hydrator Daemon v3.0 ACTIVE (interval: {interval_seconds}s)...")
+    logger.info(f"Auto Cross-Catalog Matcher & Hydrator Daemon v3.1 ACTIVE (interval: {interval_seconds}s)...")
     while True:
         try:
             run_cross_catalog_match()
@@ -828,7 +872,7 @@ def run_daemon(interval_seconds: int = 1800) -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Universal Cross-Catalog Matcher & Keepa Hydrator Daemon v3.0")
+    parser = argparse.ArgumentParser(description="Universal Cross-Catalog Matcher & Keepa Hydrator Daemon v3.1")
     parser.add_argument("--run-once", action="store_true", help="Run a single match + hydration pass and exit")
     parser.add_argument("--interval", type=int, default=1800, help="Loop interval in seconds")
     args = parser.parse_args()
