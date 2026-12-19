@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-tools/scrape_template.py (v3.5 — Universal SP-API UPC Hook + Ingest Hygiene + KeepaClient v2.0)
-------------------------------------------------------------------------------------------------
+tools/scrape_template.py (v3.6 — MPN-First Non-BCI + Zero-Zoro/Midland + Smart SP-API Hook)
+---------------------------------------------------------------------------------------------
 Standardized template for newly approved wholesale/B2B distributor scrapers:
 - Reads shared global `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS` first, with optional
   vendor-specific `<VENDOR>_USER` / `<VENDOR>_PASS` fallback.
@@ -9,13 +9,16 @@ Standardized template for newly approved wholesale/B2B distributor scrapers:
   support and a `REQUIRES_RESIDENTIAL_PROXY` flag to skip Akamai/Imperva-blocked portals.
 - Built-in ingest hygiene: `html.unescape()`, shipping-warning stripping, MPN prefix stripping,
   and 12/13/14-digit UPC normalization.
+- Policy split:
+  * BCI: requires a valid UPC/GTIN (`UPC_REQUIRED_VENDORS`).
+  * All other distributors: UPC is a bonus (`HAS_UPC`), NOT a requirement — rows pass via MPN/SKU (`ORDER_BY_MPN`).
+- Permanently blocks ZORO and MIDLAND METAL from running through the template.
 - Uses shared `tools/keepa_client.py` (`KeepaClient` v2.0, `min_tokens_floor=5`, `pace_sleep_sec=15`).
-- Enforces NFD-normalized IP blocklist (`permanent_blocks` + structured entries) and <= 10.0 lb ceiling.
+- Enforces NFD-normalized IP blocklist (`permanent_blocks` + structured entries).
 - Writes normalized CSV and Parquet files (`<Vendor>_Catalog.csv`, `<vendor_prefix>_normalized.csv/.parquet`)
-  to `incoming/` and `indexed/` with canonical `mpn_clean`, `upc_gtin14`, `unit_cost`, and `pack_qty` columns.
+  to `incoming/` and `indexed/` with canonical `mpn_clean`, `upc_gtin14`, `unit_cost`, `pack_qty`, and `order_method`.
 - Registers every SKU into SQLite `catalog_ingest_queue` (WAL + 60s busy_timeout + ISO-8601 UTC).
-- Automatically triggers universal zero-Gemini `tools/spapi_upc_matcher.py --vendors <VENDOR_NAME>`
-  before optional cross-catalog daemon and 75-row sheet sync.
+- Automatically triggers `spapi_upc_matcher.py` ONLY when UPCs exist, then cross-catalog daemon and 75-row sheet sync.
 """
 
 import argparse
@@ -55,6 +58,9 @@ LOGIN_URL = f"{BASE_URL}/login"
 CATALOG_FILENAME = "New_Distributor_Catalog.csv"
 REQUIRES_RESIDENTIAL_PROXY = False   # Set True for Akamai/Imperva-blocked distributors
 STRIP_MPN_PREFIXES: Tuple[str, ...] = ()  # e.g. ("AH", "ALC") for distributors like JB Tools
+
+EXCLUDED_VENDORS: Tuple[str, ...] = ("ZORO", "MIDLAND")
+UPC_REQUIRED_VENDORS: Set[str] = {"BCI"}
 
 logging.basicConfig(
     level=logging.INFO,
@@ -247,6 +253,14 @@ def build_sku_record(
     unit_cogs = round((raw_price / qty) + inbound_per_unit, 4)
     mpn_alnum = re.sub(r"[^A-Z0-9]", "", mpn_clean_raw)
     upc_norm = normalize_upc(upc)
+
+    if upc_norm:
+        order_method = "HAS_UPC"
+    elif VENDOR_NAME.upper() in UPC_REQUIRED_VENDORS:
+        order_method = "BCI_MISSING_UPC"
+    else:
+        order_method = "ORDER_BY_MPN"
+
     return {
         "vendor": VENDOR_NAME,
         "brand": brand_clean,
@@ -257,6 +271,7 @@ def build_sku_record(
         "upc": upc_norm,
         "upc_gtin14": upc_norm.zfill(14) if upc_norm else "",
         "gtin14": upc_norm.zfill(14) if upc_norm else "",
+        "order_method": order_method,
         "title": title_clean[:180],
         "unit_cost": unit_cogs,
         "wholesale_cost": unit_cogs,
@@ -362,6 +377,10 @@ def run_ingestion(
     run_pipeline: bool = False,
     skip_pipeline: bool = False,
 ) -> int:
+    if any(ex in VENDOR_NAME.upper() for ex in EXCLUDED_VENDORS):
+        logger.info(f"Vendor {VENDOR_NAME} is permanently excluded; aborting.")
+        return 0
+
     lock_fp = open(SCRAPER_LOCK, "w")
     try:
         fcntl.flock(lock_fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -400,25 +419,35 @@ def run_ingestion(
             pass
 
         enq = enqueue_to_sqlite(df.to_dict(orient="records"))
+        has_any_upc = bool((df["upc"].astype(str).str.len() >= 11).any()) if "upc" in df.columns else False
         logger.info(
             f"Saved {len(df):,} {VENDOR_DISPLAY} SKUs -> {OUT_CSV}, {INDEXED_CSV}, & {NORM_PQ} "
-            f"(enqueued {enq:,} into SQLite queue)."
+            f"(enqueued {enq:,} into SQLite queue | has_upcs={has_any_upc})."
         )
 
         if not skip_pipeline and (run_pipeline or len(records) > 0):
-            pipeline_cmds = [
-                # 1. Zero-Gemini universal SP-API UPC batch matcher scoped to this distributor
-                [
+            pipeline_cmds: List[List[str]] = []
+            # 1. Only run SP-API UPC matcher when the catalog actually contains UPCs
+            if has_any_upc:
+                pipeline_cmds.append([
                     sys.executable,
                     str(ROOT_DIR / "tools" / "spapi_upc_matcher.py"),
                     "--vendors", VENDOR_NAME,
                     "--max-rows", "8500",
-                ],
-                # 2. Cross-catalog matcher daemon fallback
-                [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
-                # 3. Sheet sync
-                [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
-            ]
+                ])
+            # 2. Cross-catalog matcher daemon (handles both MPN-first and UPC catalogs)
+            pipeline_cmds.append([
+                sys.executable,
+                str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"),
+                "--run-once",
+            ])
+            # 3. Sheet sync
+            pipeline_cmds.append([
+                sys.executable,
+                str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"),
+                "--batch-size", "75",
+                "--max-modeled", "10500",
+            ])
             for cmd in pipeline_cmds:
                 if Path(cmd[1]).exists():
                     subprocess.run(cmd, check=False)
@@ -433,10 +462,10 @@ def run_ingestion(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=f"{VENDOR_DISPLAY} Catalog Scraper v3.5")
+    parser = argparse.ArgumentParser(description=f"{VENDOR_DISPLAY} Catalog Scraper v3.6")
     parser.add_argument("--max-items", type=int, default=0, help="Max items to harvest (0 = full catalog)")
     parser.add_argument("--inbound-per-unit", type=float, default=0.35, help="Estimated inbound shipping/prep per unit")
-    parser.add_argument("--run-pipeline", action="store_true", help="Run universal SP-API UPC matcher, daemon, and 75-row sheet sync")
+    parser.add_argument("--run-pipeline", action="store_true", help="Run smart SP-API UPC matcher (if UPCs exist), daemon, and 75-row sheet sync")
     parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape and enqueue to SQLite (skip matcher/sheet sync)")
     args = parser.parse_args()
 
