@@ -1,21 +1,28 @@
 #!/usr/bin/env python3
 """
-Frontier Co-op Direct SP-API UPC Batch Matcher (v1.0)
+Frontier Co-op Direct SP-API UPC Batch Matcher (v1.1)
 GitHub path: tools/frontier_upc_matcher.py
 
-Zero Gemini API calls — bypasses the 500/day Free Tier quota completely by
-batching up to 20 normalized 12-digit UPCs per SP-API Catalog Items v2022-04-01
-request, applying a title-token sanity guardrail to block cross-brand UPC
-collisions, and writing verified ASINs straight to catalog_ingest_queue.
+Zero Gemini API calls — batches up to 20 normalized 12-digit UPCs per
+SP-API Catalog Items v2022-04-01 request, applies a title-token sanity
+guardrail to block cross-brand UPC collisions, and writes verified ASINs
+straight to catalog_ingest_queue.
+
+v1.1 Fixes:
+- Retries HTTP 429 / 403 on the same batch instead of skipping 20 UPCs.
+- Supports optional --vendors filter (defaults to FRONTIER).
+- Falls back to gtin14 when raw_upc is empty and pads 11-digit UPCs.
 """
 
 import argparse
+import html
 import logging
 import os
 import re
 import sqlite3
 import time
 from datetime import datetime, timezone
+from typing import Dict, List, Set, Tuple
 
 import requests
 
@@ -62,13 +69,28 @@ def get_spapi_access_token() -> str:
     return resp.json()["access_token"]
 
 
-def title_tokens(text: str) -> set:
-    words = re.findall(r"[a-z0-9]{3,}", (text or "").lower())
-    stop = {"the", "and", "for", "with", "organic", "natural", "pack", "case", "size", "oz", "lb"}
+def normalize_upc12(val: str) -> str:
+    digits = re.sub(r"\D", "", str(val or ""))
+    if len(digits) == 11:
+        digits = "0" + digits
+    elif len(digits) == 13 and digits.startswith("0"):
+        digits = digits[1:]
+    elif len(digits) == 14 and digits.startswith("00"):
+        digits = digits[2:]
+    return digits if len(digits) == 12 and len(set(digits)) > 1 else ""
+
+
+def title_tokens(text: str) -> Set[str]:
+    clean = html.unescape(text or "").lower()
+    words = re.findall(r"[a-z0-9]{3,}", clean)
+    stop = {
+        "the", "and", "for", "with", "organic", "natural",
+        "pack", "case", "size", "oz", "lb", "lbs", "count", "box", "bag",
+    }
     return {w for w in words if w not in stop}
 
 
-def run_upc_matcher(max_rows: int = 8500, batch_size: int = 20):
+def run_upc_matcher(vendors: str = "FRONTIER", max_rows: int = 8500, batch_size: int = 20) -> None:
     token = get_spapi_access_token()
     conn = sqlite3.connect(DB_PATH, timeout=60.0)
     try:
@@ -77,133 +99,155 @@ def run_upc_matcher(max_rows: int = 8500, batch_size: int = 20):
         pass
     conn.execute("PRAGMA busy_timeout=60000;")
 
+    vendor_list = [v.strip().upper() for v in vendors.split(",") if v.strip()]
+    like_clauses = " OR ".join("UPPER(vendor) LIKE ?" for _ in vendor_list)
+    like_params: List[object] = [f"%{v}%" for v in vendor_list]
+    like_params.append(max_rows)
+
     rows = conn.execute(
-        """
+        f"""
         SELECT id, raw_upc, gtin14, COALESCE(title, '')
         FROM catalog_ingest_queue
-        WHERE UPPER(vendor) LIKE '%FRONTIER%'
+        WHERE ({like_clauses})
           AND (asin IS NULL OR TRIM(asin) = '')
           AND spapi_checked = 0
-          AND raw_upc IS NOT NULL AND LENGTH(TRIM(raw_upc)) >= 12
+          AND (
+                (raw_upc IS NOT NULL AND LENGTH(TRIM(raw_upc)) >= 11)
+             OR (gtin14 IS NOT NULL AND gtin14 NOT LIKE 'MPN:%' AND LENGTH(TRIM(gtin14)) >= 11)
+          )
         ORDER BY id ASC
         LIMIT ?
         """,
-        (max_rows,),
+        like_params,
     ).fetchall()
 
-    logger.info(f"Loaded {len(rows)} unchecked Frontier Co-op UPCs for SP-API batch lookup.")
+    logger.info(f"Loaded {len(rows)} unchecked UPCs for vendors={vendor_list}.")
     if not rows:
         conn.close()
         return
 
     matched = 0
     checked = 0
-    headers = {"x-amz-access-token": token, "User-Agent": "FrontierUPCMatcher/1.0"}
+    headers = {"x-amz-access-token": token, "User-Agent": "FrontierUPCMatcher/1.1"}
 
     for i in range(0, len(rows), batch_size):
         chunk = rows[i : i + batch_size]
-        upc_map = {}
-        identifiers = []
+        upc_map: Dict[str, Tuple[int, str]] = {}
+        identifiers: List[str] = []
         for rid, raw_upc, gtin14, title in chunk:
-            upc = re.sub(r"\D", "", str(raw_upc or ""))
-            if len(upc) == 13 and upc.startswith("0"):
-                upc = upc[1:]
-            if len(upc) == 12:
+            upc = normalize_upc12(raw_upc) or normalize_upc12(gtin14)
+            if upc:
                 upc_map[upc] = (rid, title)
                 identifiers.append(upc)
 
         if not identifiers:
+            now_iso = datetime.now(timezone.utc).isoformat()
+            for rid, _, _, _ in chunk:
+                conn.execute(
+                    "UPDATE catalog_ingest_queue SET spapi_checked = 1, updated_at = ? WHERE id = ?",
+                    (now_iso, rid),
+                )
+            conn.commit()
+            checked += len(chunk)
             continue
 
         params = {
             "marketplaceIds": MARKETPLACE_ID,
-            "identifiers": ",".join(identifiers),
+            "identifiers": ",".join(dict.fromkeys(identifiers)),
             "identifiersType": "UPC",
             "includedData": "summaries,identifiers",
             "pageSize": 20,
         }
-        try:
-            resp = requests.get(
-                f"{SPAPI_HOST}/catalog/2022-04-01/items",
-                headers=headers,
-                params=params,
-                timeout=25,
-            )
-            if resp.status_code == 429:
-                logger.warning("SP-API 429 rate limit; sleeping 3s...")
-                time.sleep(3.0)
-                continue
-            if resp.status_code == 403:
-                token = get_spapi_access_token()
-                headers["x-amz-access-token"] = token
-                continue
-            if resp.status_code != 200:
-                logger.warning(f"SP-API HTTP {resp.status_code}: {resp.text[:160]}")
-                time.sleep(1.0)
-                continue
 
-            now_iso = datetime.now(timezone.utc).isoformat()
-            items = resp.json().get("items", [])
-            hit_rids = set()
+        resp = None
+        for attempt in range(1, 5):
+            try:
+                r = requests.get(
+                    f"{SPAPI_HOST}/catalog/2022-04-01/items",
+                    headers=headers,
+                    params=params,
+                    timeout=25,
+                )
+                if r.status_code == 429:
+                    wait_s = 2.5 * attempt
+                    logger.warning(f"SP-API 429 rate limit (attempt {attempt}/4); sleeping {wait_s:.1f}s...")
+                    time.sleep(wait_s)
+                    continue
+                if r.status_code == 403:
+                    logger.warning("SP-API 403; refreshing LWA token...")
+                    token = get_spapi_access_token()
+                    headers["x-amz-access-token"] = token
+                    time.sleep(1.0)
+                    continue
+                resp = r
+                break
+            except Exception as exc:
+                logger.warning(f"Batch request error (attempt {attempt}/4): {exc}")
+                time.sleep(2.0 * attempt)
 
-            for item in items:
-                asin = item.get("asin")
-                summaries = item.get("summaries") or [{}]
-                amz_title = (summaries[0] or {}).get("itemName", "") if summaries else ""
-                amz_tokens = title_tokens(amz_title)
+        if resp is None or resp.status_code != 200:
+            code = resp.status_code if resp is not None else "NO_RESPONSE"
+            logger.warning(f"Skipping batch after retries (HTTP {code}).")
+            time.sleep(1.0)
+            continue
 
-                item_ids = []
-                for id_block in item.get("identifiers", []):
-                    for ident in id_block.get("identifiers", []):
-                        val = re.sub(r"\D", "", str(ident.get("identifier", "")))
-                        if len(val) == 13 and val.startswith("0"):
-                            val = val[1:]
-                        if len(val) == 12:
-                            item_ids.append(val)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        items = resp.json().get("items", [])
+        hit_rids: Set[int] = set()
 
-                for upc in set(item_ids):
-                    if upc in upc_map:
-                        rid, dist_title = upc_map[upc]
-                        if rid in hit_rids:
-                            continue
-                        # Guardrail: require at least 1 shared meaningful token to block cross-brand UPC collisions
-                        dist_tokens = title_tokens(dist_title)
-                        if dist_tokens and amz_tokens and not (dist_tokens & amz_tokens):
-                            continue
-                        conn.execute(
-                            """
-                            UPDATE catalog_ingest_queue
-                            SET asin = ?, spapi_checked = 1, keepa_checked = 0, updated_at = ?
-                            WHERE id = ?
-                            """,
-                            (asin, now_iso, rid),
-                        )
-                        hit_rids.add(rid)
-                        matched += 1
+        for item in items:
+            asin = item.get("asin")
+            summaries = item.get("summaries") or [{}]
+            amz_title = (summaries[0] or {}).get("itemName", "") if summaries else ""
+            amz_tokens = title_tokens(amz_title)
 
-            # Mark misses as spapi_checked=1 so they aren't re-queried
-            for rid, _, _, _ in chunk:
-                if rid not in hit_rids:
+            item_ids: List[str] = []
+            for id_block in item.get("identifiers", []):
+                for ident in id_block.get("identifiers", []):
+                    val = normalize_upc12(ident.get("identifier", ""))
+                    if val:
+                        item_ids.append(val)
+
+            for upc in set(item_ids):
+                if upc in upc_map:
+                    rid, dist_title = upc_map[upc]
+                    if rid in hit_rids:
+                        continue
+                    dist_tokens = title_tokens(dist_title)
+                    if dist_tokens and amz_tokens and not (dist_tokens & amz_tokens):
+                        continue
                     conn.execute(
-                        "UPDATE catalog_ingest_queue SET spapi_checked = 1, updated_at = ? WHERE id = ?",
-                        (now_iso, rid),
+                        """
+                        UPDATE catalog_ingest_queue
+                        SET asin = ?, spapi_checked = 1, keepa_checked = 0, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (asin, now_iso, rid),
                     )
-            conn.commit()
-            checked += len(chunk)
-            if (i // batch_size + 1) % 5 == 0 or checked == len(rows):
-                logger.info(f"Progress: checked={checked}/{len(rows)} | matched={matched}")
-            time.sleep(0.55)
-        except Exception as exc:
-            logger.error(f"Batch error: {exc}")
-            time.sleep(2.0)
+                    hit_rids.add(rid)
+                    matched += 1
+
+        # Mark misses as spapi_checked=1 so they aren't re-queried
+        for rid, _, _, _ in chunk:
+            if rid not in hit_rids:
+                conn.execute(
+                    "UPDATE catalog_ingest_queue SET spapi_checked = 1, updated_at = ? WHERE id = ?",
+                    (now_iso, rid),
+                )
+        conn.commit()
+        checked += len(chunk)
+        if (i // batch_size + 1) % 5 == 0 or checked == len(rows):
+            logger.info(f"Progress: checked={checked}/{len(rows)} | matched={matched}")
+        time.sleep(0.55)
 
     conn.close()
-    logger.info(f"DONE: checked={checked} | matched={matched} Frontier Co-op ASINs.")
+    logger.info(f"DONE: checked={checked} | matched={matched} ASINs for {vendor_list}.")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Direct SP-API UPC batch matcher for Frontier Co-op")
+    parser = argparse.ArgumentParser(description="Direct SP-API UPC batch matcher (v1.1)")
+    parser.add_argument("--vendors", type=str, default="FRONTIER", help="Comma-separated vendor filter")
     parser.add_argument("--max-rows", type=int, default=8500, help="Max unchecked rows to scan (default: 8500)")
     parser.add_argument("--batch-size", type=int, default=20, help="UPCs per SP-API request (max 20)")
     args = parser.parse_args()
-    run_upc_matcher(max_rows=args.max_rows, batch_size=min(args.batch_size, 20))
+    run_upc_matcher(vendors=args.vendors, max_rows=args.max_rows, batch_size=min(args.batch_size, 20))
