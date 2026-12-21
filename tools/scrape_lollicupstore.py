@@ -1,23 +1,24 @@
 #!/usr/bin/env python3
 """
-tools/scrape_lollicupstore.py (v3.2 — Optional RESIDENTIAL_PROXY + Keepa 20/min Pacing)
--------------------------------------------------------------------------------------------------------------
+tools/scrape_lollicupstore.py (v3.6 — MPN-First + 15% COGS Guard + SQLite Enqueue + Smart SP-API Hook)
+-------------------------------------------------------------------------------------------------------
 - Authenticates to LollicupStore (`lollicupstore.com`) using universal `DISTRIBUTOR_USER` and
   `DISTRIBUTOR_PASS` environment variables (with optional `LOLLICUP_USER` / `LOLLICUP_PASS` fallback).
 - Routes `requests.Session` and Playwright through `RESIDENTIAL_PROXY` if set (runs directly from
   Railway when unset).
-- Harvests open-brand Karat, Tea Zone, and foodservice/janitorial SKUs via paginated Shopify
-  `/products.json` and `/collections/<handle>/products.json` endpoints + HTML fallback.
-- Merges new SKUs with existing indexed rows and exports canonical `LollicupStore_Catalog.csv`,
-  `lollicupstore_normalized.csv/.parquet`, and `lollicup_normalized.parquet` to `incoming/` and `indexed/`.
-- Runs Keepa Reverse-Discovery tuned for a 20 tokens/min bucket (`perPage=100`, `tokensLeft <= 5`,
-  `time.sleep(15)`) using inclusive distributor-tab thresholds (`>= 30 u/mo`, `>= $2.50/u` net,
-  `>= $100/mo` rotational pool) and triggers `auto_cross_catalog_matcher_daemon.py` +
-  `push_full_backlog_to_sheet.py`.
+- Policy aligned with v3.3 matcher & v20.86 sheet pusher:
+  * UPC is a BONUS (`[HAS UPC]`), NOT a requirement for LollicupStore — rows pass via MPN/SKU (`[ORDER BY MPN]`).
+  * Hard `COGS / Buy Box >= 15%` guard routes sub-15% anomalies to `QUARANTINED_PACK_CHECK`.
+- Ingest Hygiene: `clean_title()` (`html.unescape()` + shipping-warning strip) and 13->12 EAN->UPC normalization.
+- Exports canonical `LollicupStore_Catalog.csv` and `indexed/lollicupstore_normalized.csv/.parquet`
+  (no longer writes duplicate `lollicup_normalized.*`) and enqueues SKUs into SQLite `catalog_ingest_queue`.
+- Automatically chains `spapi_upc_matcher.py` ONLY when UPCs exist, then
+  `auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py`.
 """
 
 import argparse
 import fcntl
+import html
 import json
 import logging
 import os
@@ -43,9 +44,11 @@ if str(ROOT_DIR) not in sys.path:
 
 load_dotenv(ROOT_DIR / ".env", override=True)
 
+VENDOR_NAME = "LOLLICUPSTORE"
 MIN_VERIFIED_VELOCITY = 30
 MIN_VERIFIED_NET_PROFIT = 2.50
 MIN_VERIFIED_PROFIT_POOL = 100.00
+MIN_VERIFIED_COGS_RATIO = float(os.getenv("MIN_VERIFIED_COGS_RATIO", "0.15"))
 
 logging.basicConfig(
     level=logging.INFO,
@@ -131,6 +134,14 @@ HEADERS = {
 }
 
 
+def clean_title(text: Any) -> str:
+    """Ingest hygiene: unescape HTML entities and strip glued shipping warnings."""
+    t = html.unescape(str(text or ""))
+    t = re.sub(r"May melt during shipment.*$", "", t, flags=re.IGNORECASE)
+    t = re.sub(r"Ships? (?:in|from) (?:cool|cold|refrigerated).*$", "", t, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", t).strip()
+
+
 def get_playwright_proxy() -> Optional[Dict[str, str]]:
     """Parses RESIDENTIAL_PROXY (or PLAYWRIGHT_PROXY) into Playwright's dict format."""
     raw = (
@@ -201,7 +212,7 @@ def load_blocked_brands() -> Set[str]:
 def is_blocked(brand: str, title: str, blocked: Set[str]) -> bool:
     b_up = norm_brand(brand)
     t_up = norm_brand(title)
-    if not b_up or b_up in ("LOLLICUP", "LOLLICUPSTORE", "UNKNOWN", "GENERIC") or b_up in blocked:
+    if not b_up or b_up in ("LOLLICUP", VENDOR_NAME, "UNKNOWN", "GENERIC") or b_up in blocked:
         return True
     return any(b and len(b) >= 4 and (b == b_up or b in t_up) for b in blocked)
 
@@ -210,6 +221,8 @@ def normalize_upc(val: Any) -> str:
     d = re.sub(r"\D", "", str(val or ""))
     if len(d) == 11:
         d = "0" + d
+    elif len(d) == 13 and d.startswith("0"):
+        d = d[1:]
     return d if len(d) in (12, 13, 14) and len(set(d)) > 1 else ""
 
 
@@ -279,7 +292,7 @@ def build_sku_record(
     direct_url: str = "",
 ) -> Optional[Dict[str, Any]]:
     sku_clean = str(sku or "").strip().upper()
-    title_clean = re.sub(r"\s+", " ", str(title or "")).strip()
+    title_clean = clean_title(title)
     if len(sku_clean) < 2 or len(title_clean) < 4 or not (0.50 <= price <= 1500.0):
         return None
     case_qty = parse_pack_qty(title_clean)
@@ -287,7 +300,7 @@ def build_sku_record(
     mpn_alnum = re.sub(r"[^A-Z0-9]", "", sku_clean)
     upc_norm = normalize_upc(upc)
     return {
-        "vendor": "LOLLICUPSTORE",
+        "vendor": VENDOR_NAME,
         "brand": norm_brand(brand),
         "sku": sku_clean,
         "mpn": sku_clean,
@@ -296,6 +309,7 @@ def build_sku_record(
         "upc": upc_norm,
         "upc_gtin14": upc_norm.zfill(14) if upc_norm else "",
         "gtin14": upc_norm.zfill(14) if upc_norm else "",
+        "order_method": "HAS_UPC" if upc_norm else "ORDER_BY_MPN",
         "title": title_clean[:180],
         "unit_cost": unit_cost,
         "wholesale_cost": unit_cost,
@@ -327,12 +341,12 @@ def scrape_shopify_products_json(sess: requests.Session, max_items: int, blocked
                     break
                 for prod in products:
                     brand = str(prod.get("vendor") or "Karat").strip()
-                    base_title = str(prod.get("title") or "").strip()
+                    base_title = clean_title(prod.get("title") or "")
                     handle = str(prod.get("handle") or "").strip()
                     if not base_title or is_blocked(brand, base_title, blocked):
                         continue
                     for var in prod.get("variants") or []:
-                        v_title = str(var.get("title") or "").strip()
+                        v_title = clean_title(var.get("title") or "")
                         title = base_title if v_title in ("", "Default Title") else f"{base_title} - {v_title}"
                         try:
                             price = float(var.get("price") or 0)
@@ -396,7 +410,7 @@ def scrape_html_fallback(sess: requests.Session, max_items: int, max_pages: int,
                 continue
             soup = BeautifulSoup(r.text, "html.parser")
             h1 = soup.find("h1")
-            title = re.sub(r"\s+", " ", h1.get_text(" ", strip=True)) if h1 else ""
+            title = clean_title(h1.get_text(" ", strip=True)) if h1 else ""
             if not title:
                 continue
             full_text = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))
@@ -421,6 +435,77 @@ def scrape_html_fallback(sess: requests.Session, max_items: int, max_pages: int,
     return records
 
 
+def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
+    if not records or not os.path.exists(DB_PATH):
+        return 0
+    conn = sqlite3.connect(DB_PATH, timeout=60.0)
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 60000")
+    cur = conn.cursor()
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS catalog_ingest_queue (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            vendor TEXT NOT NULL,
+            gtin14 TEXT NOT NULL,
+            raw_upc TEXT,
+            mpn TEXT,
+            title TEXT,
+            wholesale_cost REAL DEFAULT 0,
+            pack_qty INTEGER DEFAULT 1,
+            direct_url TEXT,
+            asin TEXT DEFAULT '',
+            spapi_checked INTEGER DEFAULT 0,
+            keepa_checked INTEGER DEFAULT 0,
+            created_at TEXT,
+            updated_at TEXT,
+            UNIQUE(vendor, gtin14)
+        )
+    """)
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    inserted = 0
+    backfilled_upcs = 0
+    for r in records:
+        mpn = str(r.get("mpn") or r.get("sku") or "").strip().upper()
+        raw_upc = normalize_upc(r.get("upc"))
+        gtin14 = raw_upc.zfill(14) if raw_upc else (f"MPN:{mpn}" if mpn else "")
+        if not gtin14:
+            continue
+
+        cur.execute("""
+            INSERT OR IGNORE INTO catalog_ingest_queue
+            (vendor, gtin14, raw_upc, mpn, title, wholesale_cost, pack_qty, direct_url, asin, spapi_checked, keepa_checked, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 0, 0, ?, ?)
+        """, (
+            VENDOR_NAME,
+            gtin14,
+            raw_upc,
+            mpn,
+            clean_title(r.get("title"))[:180],
+            round(float(r["unit_cost"]), 4),
+            max(1, int(r.get("pack_qty") or 1)),
+            str(r.get("direct_url") or "").strip(),
+            now_iso,
+            now_iso,
+        ))
+        inserted += cur.rowcount
+
+        if cur.rowcount == 0 and raw_upc:
+            upd = cur.execute("""
+                UPDATE catalog_ingest_queue
+                SET raw_upc = ?, updated_at = ?
+                WHERE vendor = ? AND gtin14 = ? AND (raw_upc IS NULL OR LENGTH(TRIM(raw_upc)) < 11)
+            """, (raw_upc, now_iso, VENDOR_NAME, gtin14))
+            backfilled_upcs += upd.rowcount
+
+    conn.commit()
+    conn.close()
+    if backfilled_upcs:
+        logger.info("Backfilled %d missing raw_upc values into existing LollicupStore queue rows.", backfilled_upcs)
+    return inserted
+
+
 def save_catalog(rows: List[Dict[str, Any]]) -> None:
     if not rows:
         logger.warning("No LollicupStore rows scraped; skipping file overwrite.")
@@ -428,31 +513,26 @@ def save_catalog(rows: List[Dict[str, Any]]) -> None:
 
     df_new = pd.DataFrame(rows)
     dfs = [df_new]
-    for pq_name in ("lollicupstore_normalized.parquet", "lollicup_normalized.parquet"):
-        pq_path = INDEXED_DIR / pq_name
-        if pq_path.exists():
-            try:
-                dfs.append(pd.read_parquet(pq_path))
-            except Exception:
-                pass
+    pq_path = INDEXED_DIR / "lollicupstore_normalized.parquet"
+    if pq_path.exists():
+        try:
+            dfs.append(pd.read_parquet(pq_path))
+        except Exception:
+            pass
 
     df = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["sku", "title"], keep="first")
     for p in (
         INCOMING_DIR / "LollicupStore_Catalog.csv",
         INDEXED_DIR / "LollicupStore_Catalog.csv",
         INDEXED_DIR / "lollicupstore_normalized.csv",
-        INDEXED_DIR / "lollicup_normalized.csv",
     ):
         df.to_csv(p, index=False)
-    for pq in (
-        INDEXED_DIR / "lollicupstore_normalized.parquet",
-        INDEXED_DIR / "lollicup_normalized.parquet",
-    ):
-        try:
-            df.to_parquet(pq, index=False)
-        except Exception:
-            pass
-    logger.info("Saved %d normalized LollicupStore SKUs to incoming/ and indexed/.", len(df))
+    try:
+        df.to_parquet(pq_path, index=False)
+    except Exception:
+        pass
+    enq = enqueue_to_sqlite(rows)
+    logger.info("Saved %d normalized LollicupStore SKUs to incoming/ and indexed/ (enqueued %d into SQLite queue).", len(df), enq)
 
 
 def keepa_request_with_retry(
@@ -585,7 +665,7 @@ def run_lollicup_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float
         for prod in (payload.get("products") or []):
             asin = str(prod.get("asin") or "").strip().upper()
             brand = str(prod.get("brand") or "").strip()
-            title = str(prod.get("title") or "").strip()
+            title = clean_title(prod.get("title") or "")
             if len(asin) != 10 or not title or is_blocked(brand, title, blocked):
                 continue
             seen.add(asin)
@@ -620,6 +700,7 @@ def run_lollicup_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float
 
             pack_count = parse_pack_qty(title)
             landed_cogs = round(real_cost * pack_count, 2) if has_verified_cost else round(bb * 0.45, 2)
+            cogs_ratio = landed_cogs / bb if bb > 0 else 0.0
             ref_fee = round(bb * 0.15, 2)
             fba_c = (prod.get("fbaFees") or {}).get("pickAndPackFee") or 0
             base_fba = round(fba_c / 100.0, 2) if fba_c > 0 else round(min(6.75, max(3.68, bb * 0.15)), 2)
@@ -636,8 +717,15 @@ def run_lollicup_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float
 
             lookup = mpn or upc or title[:45]
             lc_url = f"{BASE_URL}/search?q={quote_plus(lookup)}"
-            lead_status = "ACTIVE" if (has_verified_cost and roi_pct <= 150.0) else "MANUAL_REVIEW"
-            conf_tier = "[VERIFIED WHOLESALE]" if has_verified_cost else "[KEEPA FOODSERVICE DISCOVERY]"
+            order_tag = "[HAS UPC]" if upc else "[ORDER BY MPN]"
+
+            if cogs_ratio < MIN_VERIFIED_COGS_RATIO:
+                lead_status = "QUARANTINED_PACK_CHECK"
+                conf_tier = "[QUARANTINED — SUB-15% COGS]"
+            else:
+                lead_status = "ACTIVE" if (has_verified_cost and roi_pct <= 150.0) else "MANUAL_REVIEW"
+                conf_tier = "[VERIFIED WHOLESALE]" if has_verified_cost else "[KEEPA FOODSERVICE DISCOVERY]"
+
             cost_label = (
                 f"Verified LollicupStore Catalog COGS ${landed_cogs:.2f}"
                 if has_verified_cost
@@ -659,13 +747,13 @@ def run_lollicup_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float
                 "net_profit": net_profit,
                 "roi_pct": roi_pct,
                 "monthly_profit_pool": monthly_pool,
-                "vendor": "LOLLICUPSTORE",
+                "vendor": VENDOR_NAME,
                 "confidence_tier": conf_tier,
                 "status": lead_status,
                 "mpn": mpn,
                 "upc": upc,
                 "direct_url": lc_url,
-                "notes": f"{cost_label} ({roi_pct:.1f}% ROI) | UPC: {upc or 'N/A'} | MPN: {mpn or 'N/A'} | {lc_url}",
+                "notes": f"{order_tag} {cost_label} ({roi_pct:.1f}% ROI) | UPC: {upc or 'N/A'} | MPN: {mpn or 'N/A'} | {lc_url}",
             })
         time.sleep(1.5)
 
@@ -685,7 +773,7 @@ def run_lollicup_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float
                 "asin": item["asin"],
                 "title": item["title"],
                 "brand": item["brand"],
-                "vendor": "LOLLICUPSTORE",
+                "vendor": VENDOR_NAME,
                 "confidence_tier": item["confidence_tier"],
                 "mpn": item["mpn"],
                 "upc": item["upc"],
@@ -713,16 +801,19 @@ def run_lollicup_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float
         conn.commit()
         conn.close()
 
-    post_leads_safe(qualified)
-    logger.info("Saved & synced %d LollicupStore leads.", len(qualified))
+    to_push = [item for item in qualified if item["status"] != "QUARANTINED_PACK_CHECK"]
+    if to_push:
+        post_leads_safe(to_push)
+    logger.info("Saved %d LollicupStore leads (%d pushed, %d quarantined).", len(qualified), len(to_push), len(qualified) - len(to_push))
     return len(qualified)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="LollicupStore Full B2B Catalog Scraper + Keepa Discovery (v3.2)")
+    parser = argparse.ArgumentParser(description="LollicupStore Full B2B Catalog Scraper + Keepa Discovery (v3.6)")
     parser.add_argument("--max-items", type=int, default=15000)
     parser.add_argument("--max-pages", type=int, default=6)
     parser.add_argument("--keepa-pages", type=int, default=3)
+    parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape/enqueue (skip Keepa/matcher/sheet sync)")
     args = parser.parse_args()
 
     lock_fp = open(SCRAPER_LOCK, "w")
@@ -747,17 +838,29 @@ def main() -> None:
             records = scrape_html_fallback(sess, max_items=args.max_items, max_pages=args.max_pages, blocked=blocked)
 
         save_catalog(records)
+        has_any_upc = any(bool(r.get("upc")) for r in records)
         catalog_lookup = {r["upc"]: float(r["unit_cost"]) for r in records if r.get("upc")}
         catalog_lookup.update({r["clean_mpn"]: float(r["unit_cost"]) for r in records if r.get("clean_mpn")})
 
-        keepa_leads = run_lollicup_keepa_finder(blocked, catalog_lookup, pages=args.keepa_pages)
-        logger.info("LollicupStore v3.2 complete: portal_skus=%d, keepa_leads=%d", len(records), keepa_leads)
+        keepa_leads = 0
+        if not args.skip_pipeline:
+            keepa_leads = run_lollicup_keepa_finder(blocked, catalog_lookup, pages=args.keepa_pages)
+        logger.info("LollicupStore v3.6 complete: portal_skus=%d, has_upcs=%s, keepa_leads=%d", len(records), has_any_upc, keepa_leads)
 
-        if len(records) > 0 or keepa_leads > 0:
-            for cmd in (
+        if not args.skip_pipeline and (len(records) > 0 or keepa_leads > 0):
+            pipeline_cmds: List[List[str]] = []
+            if has_any_upc:
+                pipeline_cmds.append([
+                    sys.executable,
+                    str(ROOT_DIR / "tools" / "spapi_upc_matcher.py"),
+                    "--vendors", VENDOR_NAME,
+                    "--max-rows", "15000",
+                ])
+            pipeline_cmds.extend([
                 [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
                 [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
-            ):
+            ])
+            for cmd in pipeline_cmds:
                 if Path(cmd[1]).exists():
                     subprocess.run(cmd, check=False)
     finally:
