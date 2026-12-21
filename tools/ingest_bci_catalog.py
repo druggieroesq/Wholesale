@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """
-tools/ingest_bci_catalog.py (v3.6 — Ingest Hygiene + Universal SP-API UPC Hook + Raw UPC Backfill + Unified IP Shield)
-----------------------------------------------------------------------------------------------------------------------
+tools/ingest_bci_catalog.py (v3.7 — Strict UPC-Only + Canonical Schema + Unified IP Shield)
+---------------------------------------------------------------------------------------------
 Dedicated BCI Full Inventory Parser & Normalizer ('Inven5Full' schema):
+- Strict UPC-required rule: skips rows without a valid normalized 12-digit UPC-A (`if not upc12: continue`).
+- Adds canonical `order_method: "HAS_UPC"` field matching the v3.6/v3.7 pipeline schema.
 - Reads `data/ip_blocklist.json` (`brands` with `status == "PERMANENT_BLOCK"` + `bci_restricted_vendor_numbers`).
 - Creates/seeds SQLite `distributor_restricted_brands` for BCI (ZYMOX, AQUEON, FOXFARM, FOX FARM, EARTHBATH,
   WEE-WEE, WEE WEE, FOUR PAWS) and merges any uploaded `Full List - E-Com Restricted*.xlsx` directly into
@@ -95,7 +97,7 @@ BCI_OOS_DISCONTINUED_MPNS: Set[str] = {"02720", "1PB-470BL12"}
 
 
 def clean_title(text: Any) -> str:
-    """v3.6 ingest hygiene: unescape HTML entities and collapse extra whitespace."""
+    """Ingest hygiene: unescape HTML entities and collapse extra whitespace."""
     t = html.unescape(str(text or ""))
     return re.sub(r"\s+", " ", t).strip()
 
@@ -409,10 +411,10 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
     backfilled_upcs = 0
     for r in records:
         raw_upc = str(r.get("upc") or "").strip()
-        mpn = str(r.get("mpn") or r.get("bci_item") or "").strip().upper()
-        gtin14 = raw_upc.zfill(14) if len(raw_upc) in (12, 13, 14) else (f"MPN:{mpn}" if mpn else "")
-        if not gtin14:
+        if not raw_upc or len(raw_upc) not in (12, 13, 14):
             continue
+        mpn = str(r.get("mpn") or r.get("bci_item") or "").strip().upper()
+        gtin14 = raw_upc.zfill(14)
 
         cur.execute("""
             INSERT OR IGNORE INTO catalog_ingest_queue
@@ -475,6 +477,7 @@ def ingest_bci_workbook(
     skipped_display = 0
     skipped_ip = 0
     skipped_heavy = 0
+    skipped_no_upc = 0
 
     for _, row in df.iterrows():
         active_code = str(row.get("ACTIVERECORDCODE", "A")).strip().upper()
@@ -511,11 +514,14 @@ def ingest_bci_workbook(
             skipped_heavy += 1
             continue
 
+        # Strict UPC-required rule for BCI
         upc12 = clean_upc12(row.get("UPC12")) or clean_upc12(row.get("UPC10"))
+        if not upc12:
+            skipped_no_upc += 1
+            continue
+
         mfg_num = str(row.get("MFGNUMBER", "")).strip().upper()
         bci_item = str(row.get("ITEM", "")).strip().upper()
-        if not upc12 and not mfg_num:
-            continue
 
         if mfg_num in BCI_OOS_DISCONTINUED_MPNS or bci_item in BCI_OOS_DISCONTINUED_MPNS:
             skipped_oos += 1
@@ -542,7 +548,7 @@ def ingest_bci_workbook(
 
         mpn_val = mfg_num or bci_item
         mpn_alnum = re.sub(r"[^A-Z0-9]", "", mpn_val)
-        gtin14 = upc12.zfill(14) if upc12 else ""
+        gtin14 = upc12.zfill(14)
         lookup_q = urllib.parse.quote_plus((bci_item or mfg_num or upc12).strip())
         direct_url = f"https://www.bcidist.com/search?q={lookup_q}"
 
@@ -556,6 +562,7 @@ def ingest_bci_workbook(
             "mpn": mpn_val,
             "mpn_clean": mpn_alnum,
             "clean_mpn": mpn_alnum,
+            "order_method": "HAS_UPC",
             "brand": norm_brand(brand),
             "title": desc50,
             "unit_cost": round(tier_price, 4),
@@ -589,9 +596,9 @@ def ingest_bci_workbook(
 
     enq = enqueue_to_sqlite(normalized_rows)
     logger.info(
-        f"BCI Normalization Complete: {len(out_df):,} open-brand in-stock SKUs saved to {out_csv.name} & {out_norm_pq.name} "
+        f"BCI Normalization Complete: {len(out_df):,} open-brand in-stock UPC SKUs saved to {out_csv.name} & {out_norm_pq.name} "
         f"(enqueued {enq:,} into SQLite queue | Skipped: {skipped_oos:,} OOS, {skipped_display:,} displays, "
-        f"{skipped_heavy:,} >{max_weight_lbs}lb, {skipped_ip:,} 3rd-party/IP-restricted)."
+        f"{skipped_heavy:,} >{max_weight_lbs}lb, {skipped_no_upc:,} missing UPC, {skipped_ip:,} 3rd-party/IP-restricted)."
     )
 
     if not skip_pipeline and len(out_df) > 0:
@@ -616,7 +623,7 @@ def ingest_bci_workbook(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="BCI Full Inventory ('Inven5Full') Normalizer v3.6")
+    parser = argparse.ArgumentParser(description="BCI Full Inventory ('Inven5Full') Normalizer v3.7")
     parser.add_argument("--feed", type=str, default="", help="Optional path to BCI .xlsx file")
     parser.add_argument("--min-qty", type=int, default=1, help="Minimum QTYONHAND required")
     parser.add_argument("--max-weight", type=float, default=10.0, help="Maximum unit weight in lbs")
