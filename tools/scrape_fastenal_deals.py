@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
 """
-tools/scrape_fastenal_deals.py (v2.5 — Optional RESIDENTIAL_PROXY + Clean Skip + Keepa 20/min Pacing)
+tools/scrape_fastenal_deals.py (v3.6 — MPN-First + 15% COGS Guard + Smart SP-API Hook + Keepa 20/min Pacing)
 -------------------------------------------------------------------------------------------------------------
 - Authenticates to Fastenal (`fastenal.com`) using universal `DISTRIBUTOR_USER` and `DISTRIBUTOR_PASS`
   environment variables (with optional `FASTENAL_USER` / `FASTENAL_PASS` fallback) in HTTP/1.1 Chromium.
 - Routes Playwright through `RESIDENTIAL_PROXY` (if set) to bypass Akamai datacenter blocks; if unset,
-  skips the blocked storefront crawl cleanly (unless `FORCE_NO_PROXY_SCRAPE=1`) so it never stalls
-  `weekly_catalog_refresh.py`.
-- Runs Keepa MRO brand discovery (`FASTENAL_MRO_BRANDS`) tuned for a 20 tokens/min bucket (`perPage=100`,
-  `tokensLeft <= 5` throttle).
+  skips the blocked storefront crawl cleanly (unless `FORCE_NO_PROXY_SCRAPE=1`).
+- Policy aligned with v3.3 matcher & v20.86 sheet pusher:
+  * UPC is a BONUS (`[HAS UPC]`), NOT a requirement for Fastenal — rows pass via MPN/SKU (`[ORDER BY MPN]`).
+  * Hard `COGS / Buy Box >= 15%` guard routes sub-15% anomalies to `QUARANTINED_PACK_CHECK`.
+- Ingest Hygiene: `clean_title()` (`html.unescape()` + shipping-warning strip), 13->12 EAN->UPC normalization,
+  and `raw_upc` backfill in SQLite `catalog_ingest_queue`.
+- Smart SP-API hook: only calls `spapi_upc_matcher.py --vendors FASTENAL` when UPCs actually exist.
 """
 
 import argparse
 import fcntl
+import html as html_lib
 import json
 import logging
 import os
@@ -40,9 +44,11 @@ if str(ROOT_DIR) not in sys.path:
 
 load_dotenv(ROOT_DIR / ".env", override=True)
 
+VENDOR_NAME = "FASTENAL"
 MIN_VERIFIED_VELOCITY = 30
 MIN_VERIFIED_NET_PROFIT = 2.50
 MIN_VERIFIED_PROFIT_POOL = 100.00
+MIN_VERIFIED_COGS_RATIO = float(os.getenv("MIN_VERIFIED_COGS_RATIO", "0.15"))
 
 logging.basicConfig(
     level=logging.INFO,
@@ -176,6 +182,14 @@ HEADERS = {
 }
 
 
+def clean_title(text: Any) -> str:
+    """Ingest hygiene: unescape HTML entities and strip glued shipping warnings."""
+    t = html_lib.unescape(str(text or ""))
+    t = re.sub(r"May melt during shipment.*$", "", t, flags=re.IGNORECASE)
+    t = re.sub(r"Ships? (?:in|from) (?:cool|cold|refrigerated).*$", "", t, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", t).strip()
+
+
 def get_playwright_proxy() -> Optional[Dict[str, str]]:
     """
     Parses RESIDENTIAL_PROXY (or PLAYWRIGHT_PROXY) into Playwright's
@@ -236,7 +250,7 @@ def load_blocked_brands() -> Set[str]:
 
 def is_blocked(brand: str, blocked: Set[str]) -> bool:
     b = norm_brand(brand)
-    if not b or b in ("FASTENAL", "UNKNOWN", "GENERIC", "NA") or b in blocked:
+    if not b or b in (VENDOR_NAME, "UNKNOWN", "GENERIC", "NA") or b in blocked:
         return True
     for blk in blocked:
         if len(blk) >= 5 and (b == blk or b.startswith(blk + " ") or (" " + blk) in b):
@@ -248,6 +262,8 @@ def normalize_upc(val: Any) -> str:
     digits = re.sub(r"\D", "", str(val or ""))
     if len(digits) == 11:
         digits = "0" + digits
+    elif len(digits) == 13 and digits.startswith("0"):
+        digits = digits[1:]
     return digits if len(digits) in (12, 13, 14) and len(set(digits)) > 1 else ""
 
 
@@ -307,13 +323,13 @@ def parse_product_item(
     if not brand or is_blocked(brand, blocked):
         return None
 
-    title = str(
+    title = clean_title(
         item.get("title")
         or item.get("description")
         or item.get("shortDescription")
         or item.get("name")
         or ""
-    ).strip()
+    )
     mpn = str(item.get("manufacturerPartNumber") or item.get("mpn") or sku).strip().upper()
     upc = normalize_upc(item.get("upc") or item.get("gtin") or item.get("ean") or "")
 
@@ -359,7 +375,7 @@ def parse_product_item(
 
     seen_skus.add(sku)
     return {
-        "vendor": "FASTENAL",
+        "vendor": VENDOR_NAME,
         "brand": norm_brand(brand),
         "sku": sku,
         "mpn": mpn,
@@ -369,6 +385,7 @@ def parse_product_item(
         "upc": upc,
         "upc_gtin14": upc.zfill(14) if upc else "",
         "gtin14": upc.zfill(14) if upc else "",
+        "order_method": "HAS_UPC" if upc else "ORDER_BY_MPN",
         "title": title[:180],
         "wholesale_cost": unit_cogs,
         "unit_cost": unit_cogs,
@@ -628,6 +645,7 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
 
     now_iso = datetime.now(timezone.utc).isoformat()
     inserted = 0
+    backfilled_upcs = 0
     for r in records:
         mpn = str(r.get("mpn") or r.get("fastenal_sku") or "").strip().upper()
         raw_upc = normalize_upc(r.get("upc"))
@@ -640,11 +658,11 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
             (vendor, gtin14, raw_upc, mpn, title, wholesale_cost, pack_qty, direct_url, asin, spapi_checked, keepa_checked, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 0, 0, ?, ?)
         """, (
-            "FASTENAL",
+            VENDOR_NAME,
             gtin14,
             raw_upc,
             mpn,
-            str(r.get("title") or "").strip()[:180],
+            clean_title(r.get("title"))[:180],
             round(float(r["wholesale_cost"]), 4),
             max(1, int(r.get("pack_qty") or 1)),
             str(r.get("direct_url") or "").strip(),
@@ -653,8 +671,18 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
         ))
         inserted += cur.rowcount
 
+        if cur.rowcount == 0 and raw_upc:
+            upd = cur.execute("""
+                UPDATE catalog_ingest_queue
+                SET raw_upc = ?, updated_at = ?
+                WHERE vendor = ? AND gtin14 = ? AND (raw_upc IS NULL OR LENGTH(TRIM(raw_upc)) < 11)
+            """, (raw_upc, now_iso, VENDOR_NAME, gtin14))
+            backfilled_upcs += upd.rowcount
+
     conn.commit()
     conn.close()
+    if backfilled_upcs:
+        logger.info("Backfilled %d missing raw_upc values into existing Fastenal queue rows.", backfilled_upcs)
     return inserted
 
 
@@ -803,7 +831,7 @@ def run_fastenal_keepa_finder(
         for prod in (payload.get("products") or []):
             asin = str(prod.get("asin") or "").strip().upper()
             brand = str(prod.get("brand") or "").strip()
-            title = str(prod.get("title") or "").strip()
+            title = clean_title(prod.get("title") or "")
             if len(asin) != 10 or not title or not brand or is_blocked(brand, blocked):
                 continue
 
@@ -858,6 +886,7 @@ def run_fastenal_keepa_finder(
 
             pack_count = extract_pack_count(title)
             landed_cogs = round(real_cost * pack_count, 2) if has_verified_cost else round(bb * 0.48, 2)
+            cogs_ratio = landed_cogs / bb if bb > 0 else 0.0
 
             ref_fee = round(bb * 0.12, 2)
             fba_fee_cents = (prod.get("fbaFees") or {}).get("pickAndPackFee") or 0
@@ -877,8 +906,15 @@ def run_fastenal_keepa_finder(
 
             lookup = mpn or upc or title[:45]
             fastenal_url = f"{BASE_URL}/product/all?term={urllib.parse.quote_plus(lookup)}"
-            lead_status = "ACTIVE" if (has_verified_cost and roi_pct <= 150.0) else "MANUAL_REVIEW"
-            conf_tier = "[VERIFIED WHOLESALE]" if has_verified_cost else "[KEEPA MRO DISCOVERY]"
+            order_tag = "[HAS UPC]" if upc else "[ORDER BY MPN]"
+
+            if cogs_ratio < MIN_VERIFIED_COGS_RATIO:
+                lead_status = "QUARANTINED_PACK_CHECK"
+                conf_tier = "[QUARANTINED — SUB-15% COGS]"
+            else:
+                lead_status = "ACTIVE" if (has_verified_cost and roi_pct <= 150.0) else "MANUAL_REVIEW"
+                conf_tier = "[VERIFIED WHOLESALE]" if has_verified_cost else "[KEEPA MRO DISCOVERY]"
+
             cost_label = (
                 f"Verified Fastenal Catalog COGS ${landed_cogs:.2f}"
                 if has_verified_cost
@@ -901,13 +937,13 @@ def run_fastenal_keepa_finder(
                 "net_profit": net_profit,
                 "roi_pct": roi_pct,
                 "monthly_profit_pool": monthly_pool,
-                "vendor": "FASTENAL",
+                "vendor": VENDOR_NAME,
                 "confidence_tier": conf_tier,
                 "status": lead_status,
                 "mpn": mpn,
                 "upc": upc,
                 "direct_url": fastenal_url,
-                "notes": f"{cost_label} ({roi_pct:.1f}% ROI) | UPC: {upc or 'N/A'} | MPN: {mpn or 'N/A'} | {fastenal_url}",
+                "notes": f"{order_tag} {cost_label} ({roi_pct:.1f}% ROI) | UPC: {upc or 'N/A'} | MPN: {mpn or 'N/A'} | {fastenal_url}",
             })
         time.sleep(2.0)
 
@@ -927,7 +963,7 @@ def run_fastenal_keepa_finder(
                 "asin": item["asin"],
                 "title": item["title"],
                 "brand": item["brand"],
-                "vendor": "FASTENAL",
+                "vendor": VENDOR_NAME,
                 "confidence_tier": item["confidence_tier"],
                 "mpn": item["mpn"],
                 "upc": item["upc"],
@@ -955,34 +991,48 @@ def run_fastenal_keepa_finder(
         conn.commit()
         conn.close()
 
-    post_leads_safe(qualified)
-    logger.info(f"Saved & synced {len(qualified)} Fastenal MRO leads.")
+    to_push = [item for item in qualified if item["status"] != "QUARANTINED_PACK_CHECK"]
+    if to_push:
+        post_leads_safe(to_push)
+    logger.info(
+        "Saved %d Fastenal MRO leads (%d pushed, %d quarantined).",
+        len(qualified), len(to_push), len(qualified) - len(to_push),
+    )
     return len(qualified)
 
 
-def trigger_downstream_match_and_sync():
+def trigger_downstream_match_and_sync(has_any_upc: bool = False):
     logger.info("Triggering cross-catalog matcher and Google Sheets sync for Fastenal...")
-    for cmd in (
+    pipeline_cmds: List[List[str]] = []
+    if has_any_upc:
+        pipeline_cmds.append([
+            sys.executable,
+            str(ROOT_DIR / "tools" / "spapi_upc_matcher.py"),
+            "--vendors", VENDOR_NAME,
+            "--max-rows", "15000",
+        ])
+    pipeline_cmds.extend([
         [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
         [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
-    ):
+    ])
+    for cmd in pipeline_cmds:
         script_path = Path(cmd[1])
         if script_path.exists():
             logger.info(f"Running {script_path.name}...")
             subprocess.run(cmd, check=False)
 
 
-def run_fastenal_ingestion(max_pages_per_term: int = 5, pages: int = 3) -> int:
+def run_fastenal_ingestion(max_pages_per_term: int = 5, pages: int = 3, skip_pipeline: bool = False) -> tuple[int, bool]:
     lock_fp = open(SCRAPER_LOCK, "w")
     try:
         fcntl.flock(lock_fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         logger.info("Another FastenalScraper instance is already active; skipping.")
         lock_fp.close()
-        return 0
+        return 0, False
 
     try:
-        logger.info("Starting Fastenal B2B Catalog & Keepa Reverse-MRO Sourcing Engine (v2.5)...")
+        logger.info("Starting Fastenal B2B Catalog & Keepa Reverse-MRO Sourcing Engine (v3.6)...")
         blocked = load_blocked_brands()
 
         cat_records = fetch_fastenal_catalog_records(
@@ -990,6 +1040,7 @@ def run_fastenal_ingestion(max_pages_per_term: int = 5, pages: int = 3) -> int:
             max_pages_per_term=max_pages_per_term,
         )
 
+        has_any_upc = any(bool(r.get("upc")) for r in cat_records)
         catalog_lookup: Dict[str, float] = {}
         if cat_records:
             df = pd.DataFrame(cat_records).drop_duplicates(subset=["fastenal_sku"], keep="last")
@@ -1001,7 +1052,10 @@ def run_fastenal_ingestion(max_pages_per_term: int = 5, pages: int = 3) -> int:
             except Exception:
                 pass
             enq = enqueue_to_sqlite(df.to_dict(orient="records"))
-            logger.info(f"Exported {len(df):,} Fastenal SKUs -> {OUT_CSV}, {INDEXED_CSV}, & {NORM_PQ} (enqueued {enq:,} into queue).")
+            logger.info(
+                f"Exported {len(df):,} Fastenal SKUs -> {OUT_CSV}, {INDEXED_CSV}, & {NORM_PQ} "
+                f"(enqueued {enq:,} into queue | has_upcs={has_any_upc})."
+            )
 
             for r in cat_records:
                 if r.get("upc"):
@@ -1012,8 +1066,10 @@ def run_fastenal_ingestion(max_pages_per_term: int = 5, pages: int = 3) -> int:
         else:
             logger.info("Fastenal storefront skipped/0 SKUs — proceeding directly to Fastenal Keepa-Finder MRO discovery...")
 
-        keepa_leads = run_fastenal_keepa_finder(blocked, catalog_lookup, per_page=100, pages=pages)
-        return len(cat_records) + keepa_leads
+        keepa_leads = 0
+        if not skip_pipeline:
+            keepa_leads = run_fastenal_keepa_finder(blocked, catalog_lookup, per_page=100, pages=pages)
+        return len(cat_records) + keepa_leads, has_any_upc
     finally:
         try:
             fcntl.flock(lock_fp, fcntl.LOCK_UN)
@@ -1023,12 +1079,17 @@ def run_fastenal_ingestion(max_pages_per_term: int = 5, pages: int = 3) -> int:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Fastenal B2B Catalog + Keepa Reverse-MRO Sourcing Engine v2.5")
+    parser = argparse.ArgumentParser(description="Fastenal B2B Catalog + Keepa Reverse-MRO Sourcing Engine v3.6")
     parser.add_argument("--max-pages", type=int, default=5, help="Max storefront search pages per MRO keyword")
     parser.add_argument("--keepa-pages", type=int, default=3, help="Max Keepa Finder pages (100 ASINs/page)")
     parser.add_argument("--run-pipeline", action="store_true", help="Run cross-catalog matcher and Google Sheets sync after scraping")
+    parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape/enqueue (skip Keepa/matcher/sheet sync)")
     args = parser.parse_args()
-    count = run_fastenal_ingestion(max_pages_per_term=args.max_pages, pages=args.keepa_pages)
-    if count > 0:
-        trigger_downstream_match_and_sync()
+    count, has_upcs = run_fastenal_ingestion(
+        max_pages_per_term=args.max_pages,
+        pages=args.keepa_pages,
+        skip_pipeline=args.skip_pipeline,
+    )
+    if count > 0 and not args.skip_pipeline:
+        trigger_downstream_match_and_sync(has_any_upc=has_upcs)
     sys.exit(0)
