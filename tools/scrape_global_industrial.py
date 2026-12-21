@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """
-tools/scrape_global_industrial.py (v3.5 — SQLite Queue Enqueue + Ingest Hygiene + Universal SP-API UPC Hook + Keepa 20/min Pacing)
----------------------------------------------------------------------------------------------------------------------------------
+tools/scrape_global_industrial.py (v3.6 — MPN-First + 15% COGS Guard + Smart SP-API Hook + No Dup Parquet)
+----------------------------------------------------------------------------------------------------------
 - Authenticates to Global Industrial (`globalindustrial.com`) using universal `DISTRIBUTOR_USER` and
   `DISTRIBUTOR_PASS` environment variables (with optional `GLOBAL_INDUSTRIAL_USER` / `GLOBAL_INDUSTRIAL_PASS` fallback).
 - Routes Playwright through `RESIDENTIAL_PROXY` (if set) to bypass HTTP 403 bot-walls; if unset, skips
   the blocked storefront crawl cleanly (unless `FORCE_NO_PROXY_SCRAPE=1`) and goes straight to Keepa MRO discovery.
-- v3.5 Fixes:
-  1) Adds `clean_title()` (`html.unescape()` + shipping-warning strip) and 13->12 EAN->UPC normalization.
-  2) Enqueues all harvested Global Industrial SKUs directly into SQLite `catalog_ingest_queue` (with `raw_upc` backfill).
-  3) Automatically chains zero-Gemini `tools/spapi_upc_matcher.py --vendors "GLOBAL INDUSTRIAL"` before
-     `auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py`.
-  4) Adds process lock (`/tmp/scrape_global_industrial.lock`) and `--skip-pipeline` flag.
+- Policy aligned with v3.3 matcher & v20.86 sheet pusher:
+  * UPC is a BONUS (`[HAS UPC]`), NOT a requirement for Global Industrial — rows pass via MPN/SKU (`[ORDER BY MPN]`).
+  * Hard `COGS / Buy Box >= 15%` guard routes sub-15% anomalies to `QUARANTINED_PACK_CHECK`.
+- Ingest Hygiene: `clean_title()` (`html.unescape()` + shipping-warning strip) and 13->12 EAN->UPC normalization.
+- Exports canonical `Global_Industrial_Catalog.csv` and `indexed/global_industrial_normalized.csv/.parquet`
+  (no longer writes duplicate `global_normalized.*`).
+- Automatically chains `spapi_upc_matcher.py` ONLY when UPCs exist, then
+  `auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py`.
 """
 
 import argparse
@@ -45,6 +47,7 @@ VENDOR_NAME = "GLOBAL INDUSTRIAL"
 MIN_VERIFIED_VELOCITY = 30
 MIN_VERIFIED_NET_PROFIT = 2.50
 MIN_VERIFIED_PROFIT_POOL = 100.00
+MIN_VERIFIED_COGS_RATIO = float(os.getenv("MIN_VERIFIED_COGS_RATIO", "0.15"))
 
 logging.basicConfig(
     level=logging.INFO,
@@ -152,7 +155,7 @@ USER_AGENT = (
 
 
 def clean_title(text: Any) -> str:
-    """v3.5 ingest hygiene: unescape HTML entities and strip glued shipping warnings."""
+    """Ingest hygiene: unescape HTML entities and strip glued shipping warnings."""
     t = html.unescape(str(text or ""))
     t = re.sub(r"May melt during shipment.*$", "", t, flags=re.IGNORECASE)
     t = re.sub(r"Ships? (?:in|from) (?:cool|cold|refrigerated).*$", "", t, flags=re.IGNORECASE)
@@ -284,6 +287,7 @@ def build_sku_record(
         "upc": upc_norm,
         "upc_gtin14": upc_norm.zfill(14) if upc_norm else "",
         "gtin14": upc_norm.zfill(14) if upc_norm else "",
+        "order_method": "HAS_UPC" if upc_norm else "ORDER_BY_MPN",
         "title": title_clean[:180],
         "unit_cost": unit_cost,
         "wholesale_cost": unit_cost,
@@ -530,18 +534,13 @@ def save_catalog(rows: List[Dict[str, Any]]) -> None:
     for p in (
         INCOMING_DIR / "Global_Industrial_Catalog.csv",
         INDEXED_DIR / "Global_Industrial_Catalog.csv",
-        INDEXED_DIR / "global_normalized.csv",
         INDEXED_DIR / "global_industrial_normalized.csv",
     ):
         df.to_csv(p, index=False)
-    for pq in (
-        INDEXED_DIR / "global_normalized.parquet",
-        INDEXED_DIR / "global_industrial_normalized.parquet",
-    ):
-        try:
-            df.to_parquet(pq, index=False)
-        except Exception:
-            pass
+    try:
+        df.to_parquet(INDEXED_DIR / "global_industrial_normalized.parquet", index=False)
+    except Exception:
+        pass
     enq = enqueue_to_sqlite(rows)
     logger.info("Saved %d normalized Global Industrial SKUs to incoming/ and indexed/ (enqueued %d into SQLite queue).", len(df), enq)
 
@@ -711,6 +710,7 @@ def run_global_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float],
 
             pack_count = parse_pack_qty(title)
             landed_cogs = round(real_cost * pack_count, 2) if has_verified_cost else round(bb * 0.48, 2)
+            cogs_ratio = landed_cogs / bb if bb > 0 else 0.0
             ref_fee = round(bb * 0.12, 2)
             fba_c = (prod.get("fbaFees") or {}).get("pickAndPackFee") or 0
             base_fba = round(fba_c / 100.0, 2) if fba_c > 0 else round(min(6.75, max(3.68, bb * 0.15)), 2)
@@ -727,8 +727,15 @@ def run_global_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float],
 
             lookup = mpn or upc or title[:45]
             gi_url = f"{BASE_URL}/searchResult?q={quote_plus(lookup)}"
-            lead_status = "ACTIVE" if (has_verified_cost and roi_pct <= 150.0) else "MANUAL_REVIEW"
-            conf_tier = "[VERIFIED WHOLESALE]" if has_verified_cost else "[KEEPA MRO DISCOVERY]"
+            order_tag = "[HAS UPC]" if upc else "[ORDER BY MPN]"
+
+            if cogs_ratio < MIN_VERIFIED_COGS_RATIO:
+                lead_status = "QUARANTINED_PACK_CHECK"
+                conf_tier = "[QUARANTINED — SUB-15% COGS]"
+            else:
+                lead_status = "ACTIVE" if (has_verified_cost and roi_pct <= 150.0) else "MANUAL_REVIEW"
+                conf_tier = "[VERIFIED WHOLESALE]" if has_verified_cost else "[KEEPA MRO DISCOVERY]"
+
             cost_label = (
                 f"Verified Global Industrial Catalog COGS ${landed_cogs:.2f}"
                 if has_verified_cost
@@ -756,7 +763,7 @@ def run_global_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float],
                 "mpn": mpn,
                 "upc": upc,
                 "direct_url": gi_url,
-                "notes": f"{cost_label} ({roi_pct:.1f}% ROI) | UPC: {upc or 'N/A'} | MPN: {mpn or 'N/A'} | {gi_url}",
+                "notes": f"{order_tag} {cost_label} ({roi_pct:.1f}% ROI) | UPC: {upc or 'N/A'} | MPN: {mpn or 'N/A'} | {gi_url}",
             })
         time.sleep(1.5)
 
@@ -804,18 +811,20 @@ def run_global_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float],
         conn.commit()
         conn.close()
 
-    post_leads_safe(qualified)
-    logger.info("Saved & synced %d Global Industrial MRO leads.", len(qualified))
+    to_push = [item for item in qualified if item["status"] != "QUARANTINED_PACK_CHECK"]
+    if to_push:
+        post_leads_safe(to_push)
+    logger.info("Saved %d Global Industrial MRO leads (%d pushed, %d quarantined).", len(qualified), len(to_push), len(qualified) - len(to_push))
     return len(qualified)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Global Industrial Full B2B Scraper + Keepa MRO Discovery (v3.5)")
+    parser = argparse.ArgumentParser(description="Global Industrial Full B2B Scraper + Keepa MRO Discovery (v3.6)")
     parser.add_argument("--max-items", type=int, default=15000)
     parser.add_argument("--max-pages", type=int, default=8)
     parser.add_argument("--keepa-pages", type=int, default=3)
     parser.add_argument("--run-pipeline", action="store_true")
-    parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape/enqueue (skip matcher & sheet sync)")
+    parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape/enqueue (skip Keepa/matcher/sheet sync)")
     args = parser.parse_args()
 
     lock_fp = open(SCRAPER_LOCK, "w")
@@ -953,28 +962,31 @@ def main() -> None:
 
         rows = list(records_by_key.values())[: args.max_items]
         save_catalog(rows)
+        has_any_upc = any(bool(r.get("upc")) for r in rows)
         catalog_lookup = {r["upc"]: float(r["unit_cost"]) for r in rows if r.get("upc")}
         catalog_lookup.update({r["clean_mpn"]: float(r["unit_cost"]) for r in rows if r.get("clean_mpn")})
 
-        if not rows:
-            logger.info("Global Industrial portal skipped/0 SKUs — running Global Industrial Keepa-Finder MRO discovery...")
-        keepa_leads = run_global_keepa_finder(blocked, catalog_lookup, pages=args.keepa_pages)
-        logger.info("Global Industrial v3.5 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
+        keepa_leads = 0
+        if not args.skip_pipeline:
+            if not rows:
+                logger.info("Global Industrial portal skipped/0 SKUs — running Global Industrial Keepa-Finder MRO discovery...")
+            keepa_leads = run_global_keepa_finder(blocked, catalog_lookup, pages=args.keepa_pages)
+        logger.info("Global Industrial v3.6 complete: portal_skus=%d, has_upcs=%s, keepa_leads=%d", len(rows), has_any_upc, keepa_leads)
 
         if not args.skip_pipeline and (len(rows) > 0 or keepa_leads > 0):
-            for cmd in (
-                # 1. Zero-Gemini universal SP-API UPC batch matcher scoped to GLOBAL INDUSTRIAL
-                [
+            pipeline_cmds: List[List[str]] = []
+            if has_any_upc:
+                pipeline_cmds.append([
                     sys.executable,
                     str(ROOT_DIR / "tools" / "spapi_upc_matcher.py"),
                     "--vendors", VENDOR_NAME,
                     "--max-rows", "15000",
-                ],
-                # 2. Cross-catalog matcher daemon fallback
+                ])
+            pipeline_cmds.extend([
                 [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
-                # 3. Sheet sync
                 [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
-            ):
+            ])
+            for cmd in pipeline_cmds:
                 if Path(cmd[1]).exists():
                     subprocess.run(cmd, check=False)
     finally:
