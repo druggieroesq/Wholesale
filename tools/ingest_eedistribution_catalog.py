@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-tools/ingest_eedistribution_catalog.py (v3.2 — Universal Credentials + Parquet Index + 5-Layer Marketplace Gate)
+tools/ingest_eedistribution_catalog.py (v3.6 — MPN-First + Ingest Hygiene + raw_upc Backfill + Smart SP-API Hook)
 -----------------------------------------------------------------------------------------------------------------
 Full-Catalog Authenticated EE Distribution All-Brand & Strict Marketplace-Restriction Scraper:
 - Authenticates via POST https://www.eedistribution.com/Account/Login with `__RequestVerificationToken`
@@ -9,14 +9,19 @@ Full-Catalog Authenticated EE Distribution All-Brand & Strict Marketplace-Restri
 - Auto-discovers ALL sellable brand slugs on eedistribution.com when `--all-brands` is passed
   (or no `--brands` restriction is specified), filtered by NFD-normalized IP blocklist.
 - Enforces the 5-Layer 3rd-Party / Amazon / eBay Restriction Detector on both listing cards and PDPs.
+- Policy aligned with v3.3 matcher & v20.86 sheet pusher:
+  * UPC is a BONUS (`HAS_UPC`), NOT a requirement — rows pass cleanly via MPN/SKU (`ORDER_BY_MPN`).
+  * Ingest hygiene: `clean_title()` (`html.unescape()` + shipping-warning strip) and 13->12 EAN->UPC normalization.
 - Exports canonical `incoming/EEDistribution_Catalog.csv`, `indexed/EEDistribution_Catalog.csv`, and
-  `indexed/eedistribution_normalized.csv/.parquet` with `mpn_clean`, `upc_gtin14`, `unit_cost`, and `pack_qty`.
-- Inserts verified `ALLOWED_3RD_PARTY` SKUs into SQLite `catalog_ingest_queue` and automatically triggers
-  `auto_cross_catalog_matcher_daemon.py --run-once` + `push_full_backlog_to_sheet.py --batch-size 75`.
+  `indexed/eedistribution_normalized.csv/.parquet`, and registers SKUs in SQLite `catalog_ingest_queue`
+  with `raw_upc` backfill.
+- Smart SP-API hook: only calls `spapi_upc_matcher.py --vendors EEDISTRIBUTION` when UPCs actually exist,
+  then `auto_cross_catalog_matcher_daemon.py --run-once` and `push_full_backlog_to_sheet.py --batch-size 75`.
 """
 
 import argparse
 import fcntl
+import html as html_lib
 import json
 import logging
 import os
@@ -42,6 +47,8 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 load_dotenv(ROOT_DIR / ".env", override=True)
+
+VENDOR_NAME = "EEDISTRIBUTION"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -139,6 +146,14 @@ DEFAULT_SEED_BRAND_SLUGS = [
 ]
 
 
+def clean_title(text: Any) -> str:
+    """Ingest hygiene: unescape HTML entities and strip glued shipping warnings."""
+    t = html_lib.unescape(str(text or ""))
+    t = re.sub(r"May melt during shipment.*$", "", t, flags=re.IGNORECASE)
+    t = re.sub(r"Ships? (?:in|from) (?:cool|cold|refrigerated).*$", "", t, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", t).strip()
+
+
 def norm_brand(b: Any) -> str:
     s = unicodedata.normalize("NFKD", str(b or ""))
     s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
@@ -151,6 +166,8 @@ def normalize_upc(val: Any) -> str:
     digits = re.sub(r"\D", "", str(val or ""))
     if len(digits) == 11:
         digits = "0" + digits
+    elif len(digits) == 13 and digits.startswith("0"):
+        digits = digits[1:]
     return digits if len(digits) in (12, 13, 14) and len(set(digits)) > 1 else ""
 
 
@@ -453,7 +470,7 @@ def parse_ee_product_page(
             items = data if isinstance(data, list) else [data]
             for it in items:
                 if isinstance(it, dict) and it.get("@type") == "Product":
-                    title = str(it.get("name", "")).strip()
+                    title = clean_title(it.get("name", ""))
                     b_val = it.get("brand", "")
                     brand = str(b_val.get("name") if isinstance(b_val, dict) else b_val or "").strip()
                     mpn = str(it.get("sku") or it.get("mpn") or sku_from_url).strip()
@@ -470,7 +487,7 @@ def parse_ee_product_page(
 
     if not title:
         h1 = soup.find("h1")
-        title = h1.get_text(strip=True) if h1 else ""
+        title = clean_title(h1.get_text(strip=True)) if h1 else ""
 
     if not brand:
         b_el = soup.select_one(".brand-name, [itemprop='brand'], .manufacturer")
@@ -543,6 +560,7 @@ def parse_ee_product_page(
         "upc": upc,
         "upc_gtin14": gtin14,
         "gtin14": gtin14,
+        "order_method": "HAS_UPC" if upc else "ORDER_BY_MPN",
         "title": title[:180],
         "wholesale_cost": unit_cogs,
         "unit_cost": unit_cogs,
@@ -586,6 +604,7 @@ def enqueue_records_to_sqlite(records: List[Dict[str, Any]]) -> int:
 
     now_iso = datetime.now(timezone.utc).isoformat()
     inserted = 0
+    backfilled_upcs = 0
 
     for r in records:
         if str(r.get("marketplace_status", "")).upper() not in ("", "ALLOWED_3RD_PARTY"):
@@ -613,11 +632,11 @@ def enqueue_records_to_sqlite(records: List[Dict[str, Any]]) -> int:
             (vendor, gtin14, raw_upc, mpn, title, wholesale_cost, pack_qty, direct_url, asin, spapi_checked, keepa_checked, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 0, 0, ?, ?)
         """, (
-            "EEDISTRIBUTION",
+            VENDOR_NAME,
             gtin14,
             raw_upc,
             mpn,
-            str(r.get("title") or "").strip()[:180],
+            clean_title(r.get("title"))[:180],
             round(cost, 4),
             pack_qty,
             str(r.get("direct_url") or "").strip(),
@@ -626,8 +645,18 @@ def enqueue_records_to_sqlite(records: List[Dict[str, Any]]) -> int:
         ))
         inserted += cur.rowcount
 
+        if cur.rowcount == 0 and raw_upc:
+            upd = cur.execute("""
+                UPDATE catalog_ingest_queue
+                SET raw_upc = ?, updated_at = ?
+                WHERE vendor = ? AND gtin14 = ? AND (raw_upc IS NULL OR LENGTH(TRIM(raw_upc)) < 11)
+            """, (raw_upc, now_iso, VENDOR_NAME, gtin14))
+            backfilled_upcs += upd.rowcount
+
     conn.commit()
     conn.close()
+    if backfilled_upcs:
+        logger.info(f"Backfilled {backfilled_upcs:,} missing raw_upc values into existing EE Distribution queue rows.")
     return inserted
 
 
@@ -672,7 +701,7 @@ def run_ee_ingestion(
     freight_per_unit: float = 0.85,
     in_stock_only: bool = True,
     pdp_delay: float = 2.2,
-) -> int:
+) -> Tuple[int, bool]:
     session = create_authenticated_session()
     blocked_brands, blocked_multi = load_blocked_brands()
 
@@ -719,15 +748,25 @@ def run_ee_ingestion(
         if final_cnt > 0:
             logger.info(f"Saved {final_cnt:,} verified 3rd-party-eligible EE Distribution SKUs -> {OUT_CSV}, {INDEXED_CSV}, & {NORM_PQ}")
 
-    return len(approved_records)
+    has_any_upc = any(bool(normalize_upc(r.get("upc"))) for r in approved_records)
+    return len(approved_records), has_any_upc
 
 
-def trigger_downstream_match_and_sync():
-    logger.info("Triggering Cross-Catalog Matcher and Google Sheets backlog sync for EE Distribution...")
-    for cmd in (
+def trigger_downstream_match_and_sync(has_any_upc: bool = False):
+    logger.info("Triggering downstream matchers and Google Sheets backlog sync for EE Distribution...")
+    pipeline_cmds: List[List[str]] = []
+    if has_any_upc:
+        pipeline_cmds.append([
+            sys.executable,
+            str(ROOT_DIR / "tools" / "spapi_upc_matcher.py"),
+            "--vendors", VENDOR_NAME,
+            "--max-rows", "15000",
+        ])
+    pipeline_cmds.extend([
         [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
         [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
-    ):
+    ])
+    for cmd in pipeline_cmds:
         script_path = Path(cmd[1])
         if script_path.exists():
             logger.info(f"Running {script_path.name}...")
@@ -735,7 +774,7 @@ def trigger_downstream_match_and_sync():
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Authenticated EE Distribution Full-Catalog Scraper v3.2 with 5-Layer Marketplace Gate")
+    parser = argparse.ArgumentParser(description="Authenticated EE Distribution Full-Catalog Scraper v3.6 with 5-Layer Marketplace Gate")
     parser.add_argument(
         "--brands",
         nargs="+",
@@ -750,6 +789,7 @@ if __name__ == "__main__":
     parser.add_argument("--include-preorders", action="store_true", help="Include pre-order items as well as In Stock Now")
     parser.add_argument("--enqueue-existing", action="store_true", help="Immediately enqueue existing EEDistribution_Catalog.csv into catalog_ingest_queue without re-scraping")
     parser.add_argument("--run-pipeline", action="store_true", help="Run Cross-Catalog Matcher and Google Sheets sync after scraping")
+    parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape/enqueue (skip SP-API/matcher/sheet sync)")
     args = parser.parse_args()
 
     lock_fp = open(INGEST_LOCK, "w")
@@ -768,7 +808,7 @@ if __name__ == "__main__":
             sys.exit(0)
 
         use_all = args.all_brands or (not args.brands)
-        count = run_ee_ingestion(
+        count, has_upcs = run_ee_ingestion(
             brands=args.brands,
             all_brands=use_all,
             max_pages=args.max_pages,
@@ -777,8 +817,8 @@ if __name__ == "__main__":
             in_stock_only=(not args.include_preorders),
             pdp_delay=args.pdp_delay,
         )
-        if count > 0:
-            trigger_downstream_match_and_sync()
+        if not args.skip_pipeline and count > 0:
+            trigger_downstream_match_and_sync(has_any_upc=has_upcs)
         sys.exit(0)
     finally:
         try:
