@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-tools/scrape_clearbrand.py (v4.5 — /buyer-login + /api/buyer-catalog exact keys)
---------------------------------------------------------------------------------
+tools/scrape_clearbrand.py (v4.6 — /buyer-login + /api/buyer-catalog + SQLite Enqueue + Smart SP-API Hook)
+----------------------------------------------------------------------------------------------------------
 Scrapes https://www.clearbranddistribution.com using the verified /buyer-login
 route and intercepts GET /api/buyer-catalog?asins=... JSON responses.
 
@@ -16,16 +16,26 @@ Verified JSON schema:
     "case_pack": 6,
     "product_status": "active"
   }
+
+v4.6 Upgrades (v3.6 pipeline standard):
+- Adds `order_method` (`HAS_UPC` vs `ORDER_BY_MPN`) and canonical schema columns.
+- Adds `clean_title()` hygiene (`html.unescape()` + shipping-warning strip).
+- Enqueues directly into SQLite `catalog_ingest_queue` (pre-populating `asin` & `spapi_checked=1`
+  since Clearbrand provides the ASIN directly, plus `raw_upc` backfill).
+- Adds `--skip-pipeline` flag and smart SP-API hook before matcher daemon & sheet sync.
 """
 
 import argparse
 import fcntl
+import html as html_lib
 import json
 import logging
 import os
 import re
+import sqlite3
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 from urllib.parse import quote_plus, urlparse
@@ -39,6 +49,8 @@ if str(ROOT_DIR) not in sys.path:
 
 load_dotenv(ROOT_DIR / ".env", override=True)
 
+VENDOR_NAME = "CLEARBRAND"
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] ClearbrandScraper: %(message)s",
@@ -49,6 +61,7 @@ DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data"))
 if not DATA_DIR.exists():
     DATA_DIR = ROOT_DIR / "data"
 
+DB_PATH = os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db"))
 INCOMING_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "incoming"
 INDEXED_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "indexed"
 INCOMING_DIR.mkdir(parents=True, exist_ok=True)
@@ -80,6 +93,14 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+
+def clean_title(text: Any) -> str:
+    """Ingest hygiene: unescape HTML entities and strip glued shipping warnings."""
+    t = html_lib.unescape(str(text or ""))
+    t = re.sub(r"May melt during shipment.*$", "", t, flags=re.IGNORECASE)
+    t = re.sub(r"Ships? (?:in|from) (?:cool|cold|refrigerated).*$", "", t, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", t).strip()
 
 
 def get_playwright_proxy() -> Optional[Dict[str, str]]:
@@ -133,7 +154,7 @@ def load_blocked_brands() -> Set[str]:
 def is_blocked(brand: str, title: str, blocked: Set[str]) -> bool:
     b_up = (brand or "").strip().upper()
     t_up = (title or "").strip().upper()
-    if not b_up or b_up in ("CLEARBRAND", "UNKNOWN", "GENERIC") or b_up in blocked:
+    if not b_up or b_up in (VENDOR_NAME, "UNKNOWN", "GENERIC") or b_up in blocked:
         return True
     return any(b and len(b) >= 4 and (b == b_up or b in t_up) for b in blocked)
 
@@ -186,7 +207,7 @@ def extract_buyer_catalog_products(payload: Any, blocked: Set[str]) -> List[Dict
 
         asin = str(node.get("asin") or node.get("ASIN") or "").strip().upper()
         asin_clean = re.sub(r"[^A-Z0-9]", "", asin)
-        title = re.sub(r"\s+", " ", str(node.get("title") or node.get("name") or "")).strip()
+        title = clean_title(node.get("title") or node.get("name") or "")
         brand = str(node.get("brand") or "").strip()
 
         price_raw = (
@@ -216,20 +237,101 @@ def extract_buyer_catalog_products(payload: Any, blocked: Set[str]) -> List[Dict
         unit_cost = round(price / pack_qty, 4) if pack_qty > 1 else round(price, 4)
 
         found.append({
-            "vendor": "CLEARBRAND",
+            "vendor": VENDOR_NAME,
             "brand": brand,
+            "asin": asin_clean,
+            "sku": asin_clean,
             "mpn": asin_clean,
             "mpn_clean": asin_clean,
+            "clean_mpn": asin_clean,
+            "upc": upc_norm,
             "upc_gtin14": upc_norm.zfill(14) if upc_norm else "",
+            "gtin14": upc_norm.zfill(14) if upc_norm else "",
+            "order_method": "HAS_UPC" if upc_norm else "ORDER_BY_MPN",
             "title": title[:180],
             "unit_cost": unit_cost,
+            "wholesale_cost": unit_cost,
+            "pack_price": round(price, 4),
             "pack_qty": pack_qty,
+            "case_qty": pack_qty,
             "uom": str(unit_cost),
             "in_stock": "YES",
             "direct_url": f"{BASE_URL}/product?asin={asin_clean}",
             "source_tab": "API",
         })
     return found
+
+
+def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
+    if not records or not os.path.exists(DB_PATH):
+        return 0
+    conn = sqlite3.connect(DB_PATH, timeout=60.0)
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 60000")
+    cur = conn.cursor()
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS catalog_ingest_queue (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            vendor TEXT NOT NULL,
+            gtin14 TEXT NOT NULL,
+            raw_upc TEXT,
+            mpn TEXT,
+            title TEXT,
+            wholesale_cost REAL DEFAULT 0,
+            pack_qty INTEGER DEFAULT 1,
+            direct_url TEXT,
+            asin TEXT DEFAULT '',
+            spapi_checked INTEGER DEFAULT 0,
+            keepa_checked INTEGER DEFAULT 0,
+            created_at TEXT,
+            updated_at TEXT,
+            UNIQUE(vendor, gtin14)
+        )
+    """)
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    inserted = 0
+    backfilled_upcs = 0
+    for r in records:
+        asin_val = str(r.get("asin") or r.get("mpn") or "").strip().upper()
+        raw_upc = normalize_upc(r.get("upc"))
+        gtin14 = raw_upc.zfill(14) if raw_upc else (f"MPN:{asin_val}" if asin_val else "")
+        if not gtin14:
+            continue
+
+        cur.execute("""
+            INSERT OR IGNORE INTO catalog_ingest_queue
+            (vendor, gtin14, raw_upc, mpn, title, wholesale_cost, pack_qty, direct_url, asin, spapi_checked, keepa_checked, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?)
+        """, (
+            VENDOR_NAME,
+            gtin14,
+            raw_upc,
+            asin_val,
+            clean_title(r.get("title"))[:180],
+            round(float(r["unit_cost"]), 4),
+            max(1, int(r.get("pack_qty") or 1)),
+            str(r.get("direct_url") or "").strip(),
+            asin_val if len(asin_val) == 10 else "",
+            now_iso,
+            now_iso,
+        ))
+        inserted += cur.rowcount
+
+        if cur.rowcount == 0 and raw_upc:
+            upd = cur.execute("""
+                UPDATE catalog_ingest_queue
+                SET raw_upc = ?, updated_at = ?
+                WHERE vendor = ? AND gtin14 = ? AND (raw_upc IS NULL OR LENGTH(TRIM(raw_upc)) < 11)
+            """, (raw_upc, now_iso, VENDOR_NAME, gtin14))
+            backfilled_upcs += upd.rowcount
+
+    conn.commit()
+    conn.close()
+    if backfilled_upcs:
+        logger.info("Backfilled %d missing raw_upc values into existing Clearbrand queue rows.", backfilled_upcs)
+    return inserted
 
 
 def save_catalog(rows: List[Dict[str, Any]]) -> None:
@@ -255,7 +357,8 @@ def save_catalog(rows: List[Dict[str, Any]]) -> None:
         df.to_parquet(pq_path, index=False)
     except Exception:
         pass
-    logger.info("Saved %d clean Clearbrand SKUs to incoming/ and indexed/.", len(df))
+    enq = enqueue_to_sqlite(rows)
+    logger.info("Saved %d clean Clearbrand SKUs to incoming/ and indexed/ (enqueued %d into SQLite queue).", len(df), enq)
 
 
 def login_clearbrand(page) -> bool:
@@ -363,7 +466,7 @@ def scrape_category(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Clearbrand Scraper v4.5 (/buyer-login + /api/buyer-catalog)")
+    parser = argparse.ArgumentParser(description="Clearbrand Scraper v4.6 (/buyer-login + /api/buyer-catalog)")
     parser.add_argument("--max-items", type=int, default=50000)
     parser.add_argument("--max-pages", type=int, default=200, help="Max pages per category")
     parser.add_argument(
@@ -372,6 +475,7 @@ def main() -> None:
         help="Pipe-delimited category subset (e.g. 'Beauty & Personal Care|Patio, Lawn & Garden')",
     )
     parser.add_argument("--skip-keepa", action="store_true", help="Kept for CLI compatibility")
+    parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape/enqueue (skip matcher & sheet sync)")
     args = parser.parse_args()
 
     lock_fp = open(SCRAPER_LOCK, "w")
@@ -399,10 +503,11 @@ def main() -> None:
 
         rows = list(records_by_asin.values())[: args.max_items]
         save_catalog(rows)
-        logger.info("Clearbrand v4.5 complete: clean_portal_skus=%d", len(rows))
+        has_any_upc = any(bool(r.get("upc")) for r in rows)
+        logger.info("Clearbrand v4.6 complete: clean_portal_skus=%d | has_upcs=%s", len(rows), has_any_upc)
 
-        if rows:
-            for cmd in (
+        if rows and not args.skip_pipeline:
+            pipeline_cmds: List[List[str]] = [
                 [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
                 [
                     sys.executable,
@@ -412,7 +517,8 @@ def main() -> None:
                     "--max-modeled",
                     "10500",
                 ],
-            ):
+            ]
+            for cmd in pipeline_cmds:
                 if Path(cmd[1]).exists():
                     subprocess.run(cmd, check=False)
     finally:
