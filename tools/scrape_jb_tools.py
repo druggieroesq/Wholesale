@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """
-tools/scrape_jb_tools.py (v3.3 — Ingest Hygiene + MPN Prefix Strip + Universal SP-API UPC Hook)
-------------------------------------------------------------------------------------------------
+tools/scrape_jb_tools.py (v3.6 — MPN-First + 15% COGS Guard + Smart SP-API Hook + No Dup Parquet)
+---------------------------------------------------------------------------------------------------
 - Authenticates into JB Tools (`jbtools.com`) using universal `DISTRIBUTOR_USER` and `DISTRIBUTOR_PASS`
   environment variables (with optional `JB_USER` / `JB_PASS` fallback) so wholesale pricing unlocks.
 - Routes `requests.Session` through `RESIDENTIAL_PROXY` (if set) to bypass Cloudflare HTTP 403; if unset,
-  skips the blocked storefront crawl cleanly (unless `FORCE_NO_PROXY_SCRAPE=1`) and goes straight to
-  Keepa Reverse-Discovery using the existing indexed catalog lookup.
-- v3.3 Ingest Hygiene: runs `html.unescape()`, strips shipping warnings, normalizes 11/12/13/14-digit
-  UPCs, and strips common JB Tools internal SKU prefixes from `mpn_clean`.
-- Runs Keepa Reverse-Discovery tuned for a 20 tokens/min bucket (`perPage=100`, `tokensLeft <= 5` throttle)
-  and automatically triggers zero-Gemini `tools/spapi_upc_matcher.py --vendors "JB TOOLS"` before the
-  cross-catalog daemon and 75-row sheet sync.
+  skips the blocked storefront crawl cleanly (unless `FORCE_NO_PROXY_SCRAPE=1`).
+- Policy aligned with v3.3 matcher & v20.86 sheet pusher:
+  * UPC is a BONUS (`[HAS UPC]`), NOT a requirement for JB Tools — rows pass via MPN/SKU (`[ORDER BY MPN]`).
+  * Hard `COGS / Buy Box >= 15%` guard routes sub-15% anomalies to `QUARANTINED_PACK_CHECK`.
+- Ingest Hygiene: `html.unescape()`, shipping-warning strip, 11/12/13/14-digit UPC normalization,
+  internal SKU prefix stripping (`AH`, `ALC`, `JBT`), and `raw_upc` backfill in SQLite `catalog_ingest_queue`.
+- Exports canonical `Jb_Tools_Catalog.csv` and `indexed/jb_tools_normalized.csv/.parquet`
+  (no longer writes duplicate `jb_normalized.parquet`).
+- Smart SP-API hook: only triggers `spapi_upc_matcher.py` when UPCs actually exist, then
+  `auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py`.
 """
 
 import argparse
@@ -48,6 +51,7 @@ VENDOR_NAME = "JB TOOLS"
 MIN_VERIFIED_VELOCITY = 30
 MIN_VERIFIED_NET_PROFIT = 2.50
 MIN_VERIFIED_PROFIT_POOL = 100.00
+MIN_VERIFIED_COGS_RATIO = float(os.getenv("MIN_VERIFIED_COGS_RATIO", "0.15"))
 
 # Common internal distributor prefixes JB Tools prepends to MPNs (stripped only if len > prefix + 3)
 STRIP_MPN_PREFIXES: Tuple[str, ...] = ("AH", "ALC", "JBT")
@@ -76,7 +80,6 @@ OUT_CSV = INCOMING_DIR / "Jb_Tools_Catalog.csv"
 INDEXED_CSV = INDEXED_DIR / "Jb_Tools_Catalog.csv"
 NORM_CSV = INDEXED_DIR / "jb_tools_normalized.csv"
 NORM_PQ = INDEXED_DIR / "jb_tools_normalized.parquet"
-ALT_NORM_PQ = INDEXED_DIR / "jb_normalized.parquet"
 BLOCKLIST_PATH = DATA_DIR / "ip_blocklist.json"
 SEEN_ASINS_FILE = DATA_DIR / "jb_tools_keepa_seen_asins.json"
 SCRAPER_LOCK = Path("/tmp/scrape_jb_tools.lock")
@@ -164,7 +167,7 @@ def get_requests_proxies() -> Optional[Dict[str, str]]:
 
 
 def clean_title(text: Any) -> str:
-    """v3.3 ingest hygiene: unescape HTML entities and strip glued shipping warnings."""
+    """Ingest hygiene: unescape HTML entities and strip glued shipping warnings."""
     t = html.unescape(str(text or ""))
     t = re.sub(r"May melt during shipment.*$", "", t, flags=re.IGNORECASE)
     t = re.sub(r"Ships? (?:in|from) (?:cool|cold|refrigerated).*$", "", t, flags=re.IGNORECASE)
@@ -379,6 +382,7 @@ def fetch_jb_searchspring_catalog(
                     "upc": upc,
                     "upc_gtin14": upc.zfill(14) if upc else "",
                     "gtin14": upc.zfill(14) if upc else "",
+                    "order_method": "HAS_UPC" if upc else "ORDER_BY_MPN",
                     "title": title[:180],
                     "wholesale_cost": unit_cogs,
                     "unit_cost": unit_cogs,
@@ -463,6 +467,7 @@ def fetch_jb_sitemap_fallback(
                                     "upc": upc,
                                     "upc_gtin14": upc.zfill(14) if upc else "",
                                     "gtin14": upc.zfill(14) if upc else "",
+                                    "order_method": "HAS_UPC" if upc else "ORDER_BY_MPN",
                                     "title": title[:180],
                                     "wholesale_cost": unit_cogs,
                                     "unit_cost": unit_cogs,
@@ -511,6 +516,7 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
 
     now_iso = datetime.now(timezone.utc).isoformat()
     inserted = 0
+    backfilled_upcs = 0
     for r in records:
         mpn = clean_mpn(r.get("mpn") or "")
         raw_upc = normalize_upc(r.get("upc"))
@@ -536,8 +542,18 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
         ))
         inserted += cur.rowcount
 
+        if cur.rowcount == 0 and raw_upc:
+            upd = cur.execute("""
+                UPDATE catalog_ingest_queue
+                SET raw_upc = ?, updated_at = ?
+                WHERE vendor = ? AND gtin14 = ? AND (raw_upc IS NULL OR LENGTH(TRIM(raw_upc)) < 11)
+            """, (raw_upc, now_iso, VENDOR_NAME, gtin14))
+            backfilled_upcs += upd.rowcount
+
     conn.commit()
     conn.close()
+    if backfilled_upcs:
+        logger.info("Backfilled %d missing raw_upc values into existing JB Tools queue rows.", backfilled_upcs)
     return inserted
 
 
@@ -753,9 +769,11 @@ def run_jb_keepa_finder(
             has_verified_cost = real_unit_cost > 0.25
             lookup = mpn or upc or title[:45]
             jb_url = f"{BASE_URL}/search?search_query={urllib.parse.quote_plus(lookup)}"
+            order_tag = "[HAS UPC]" if upc else "[ORDER BY MPN]"
             seen.add(asin)
 
             landed = round(real_unit_cost * pack_cnt, 2) if has_verified_cost else round(bb * 0.48, 2)
+            cogs_ratio = landed / bb if bb > 0 else 0.0
             net_profit = round(net_payout - landed, 2)
             roi_pct = round((net_profit / max(0.01, landed)) * 100.0, 1)
             your_pool = round(our_share * net_profit, 2)
@@ -784,8 +802,13 @@ def run_jb_keepa_finder(
                 and your_pool >= float(MIN_VERIFIED_PROFIT_POOL)
                 and roi_pct >= 25.0
             ):
-                lead_status = "ACTIVE" if (has_verified_cost and roi_pct <= 150.0) else "MANUAL_REVIEW"
-                conf_tier = "[VERIFIED WHOLESALE]" if has_verified_cost else "[KEEPA TOOL DISCOVERY]"
+                if cogs_ratio < MIN_VERIFIED_COGS_RATIO:
+                    lead_status = "QUARANTINED_PACK_CHECK"
+                    conf_tier = "[QUARANTINED — SUB-15% COGS]"
+                else:
+                    lead_status = "ACTIVE" if (has_verified_cost and roi_pct <= 150.0) else "MANUAL_REVIEW"
+                    conf_tier = "[VERIFIED WHOLESALE]" if has_verified_cost else "[KEEPA TOOL DISCOVERY]"
+
                 cost_note = (
                     f"Verified JB Tools Catalog COGS ${landed:.2f}"
                     if has_verified_cost
@@ -800,7 +823,7 @@ def run_jb_keepa_finder(
                     "net_profit": net_profit,
                     "roi_pct": roi_pct,
                     "monthly_profit_pool": round(vel * net_profit, 2),
-                    "notes": f"{cost_note} | ROI {roi_pct:.1f}% | Your Pool ${your_pool:.2f}/mo | {jb_url}",
+                    "notes": f"{order_tag} {cost_note} | ROI {roi_pct:.1f}% | Your Pool ${your_pool:.2f}/mo | {jb_url}",
                 })
             else:
                 unmapped_candidates.append({
@@ -881,9 +904,13 @@ def run_jb_keepa_finder(
         conn.commit()
         conn.close()
 
-    if promoted_leads:
-        post_leads_safe(promoted_leads)
-        logger.info(f"Saved & synced {len(promoted_leads)} JB Tools leads.")
+    to_push = [item for item in promoted_leads if item["status"] != "QUARANTINED_PACK_CHECK"]
+    if to_push:
+        post_leads_safe(to_push)
+    logger.info(
+        "Saved %d JB Tools leads (%d pushed, %d quarantined).",
+        len(promoted_leads), len(to_push), len(promoted_leads) - len(to_push),
+    )
     return len(promoted_leads)
 
 
@@ -897,7 +924,7 @@ def run_jb_tools_ingestion(max_items: int = 0, skip_pipeline: bool = False) -> i
         return 0
 
     try:
-        logger.info("Starting full-catalog hybrid JB Tools & Keepa sourcing ingestion (v3.3)...")
+        logger.info("Starting full-catalog hybrid JB Tools & Keepa sourcing ingestion (v3.6)...")
         blocked = load_blocked_brands()
 
         proxies = get_requests_proxies()
@@ -916,26 +943,28 @@ def run_jb_tools_ingestion(max_items: int = 0, skip_pipeline: bool = False) -> i
                 max_items=max_items,
             )
 
+        has_any_upc = False
         catalog_lookup: Dict[str, float] = {}
-        for pq_path in (NORM_PQ, ALT_NORM_PQ):
-            if pq_path.exists():
-                try:
-                    old_pq = pd.read_parquet(pq_path)
-                    for _, row in old_pq.iterrows():
-                        u = normalize_upc(row.get("upc"))
-                        m = re.sub(r"[^A-Z0-9]", "", clean_mpn(row.get("clean_mpn") or row.get("mpn") or ""))
-                        c = float(row.get("unit_cost") or row.get("wholesale_cost") or 0)
-                        if c > 0.25:
-                            if u:
-                                catalog_lookup[u] = c
-                            if m:
-                                catalog_lookup[m] = c
-                except Exception:
-                    pass
+        if NORM_PQ.exists():
+            try:
+                old_pq = pd.read_parquet(NORM_PQ)
+                for _, row in old_pq.iterrows():
+                    u = normalize_upc(row.get("upc"))
+                    m = re.sub(r"[^A-Z0-9]", "", clean_mpn(row.get("clean_mpn") or row.get("mpn") or ""))
+                    c = float(row.get("unit_cost") or row.get("wholesale_cost") or 0)
+                    if c > 0.25:
+                        if u:
+                            catalog_lookup[u] = c
+                            has_any_upc = True
+                        if m:
+                            catalog_lookup[m] = c
+            except Exception:
+                pass
 
         for r in ss_records:
             if r.get("upc"):
                 catalog_lookup[r["upc"]] = float(r["unit_cost"])
+                has_any_upc = True
             m_clean = re.sub(r"[^A-Z0-9]", "", clean_mpn(r.get("mpn") or ""))
             if m_clean:
                 catalog_lookup[m_clean] = float(r["unit_cost"])
@@ -952,30 +981,33 @@ def run_jb_tools_ingestion(max_items: int = 0, skip_pipeline: bool = False) -> i
             df.to_csv(OUT_CSV, index=False)
             shutil.copy2(OUT_CSV, INDEXED_CSV)
             df.to_csv(NORM_CSV, index=False)
-            for pq_out in (NORM_PQ, ALT_NORM_PQ):
-                try:
-                    df.to_parquet(pq_out, index=False)
-                except Exception:
-                    pass
+            try:
+                df.to_parquet(NORM_PQ, index=False)
+            except Exception:
+                pass
             enq = enqueue_to_sqlite(df.to_dict(orient="records"))
-            logger.info(f"Exported {len(df):,} JB Tools SKUs -> {OUT_CSV}, {INDEXED_CSV}, & {NORM_PQ} (enqueued {enq:,} into queue).")
+            logger.info(
+                f"Exported {len(df):,} JB Tools SKUs -> {OUT_CSV}, {INDEXED_CSV}, & {NORM_PQ} "
+                f"(enqueued {enq:,} into queue | has_upcs={has_any_upc})."
+            )
 
-        keepa_leads = run_jb_keepa_finder(blocked, catalog_lookup=catalog_lookup, per_page=100, pages=3)
+        keepa_leads = 0
+        if not skip_pipeline:
+            keepa_leads = run_jb_keepa_finder(blocked, catalog_lookup=catalog_lookup, per_page=100, pages=3)
 
         if not skip_pipeline and (len(ss_records) > 0 or keepa_leads > 0):
-            pipeline_cmds = [
-                # 1. Zero-Gemini universal SP-API UPC batch matcher scoped to JB TOOLS
-                [
+            pipeline_cmds: List[List[str]] = []
+            if has_any_upc:
+                pipeline_cmds.append([
                     sys.executable,
                     str(ROOT_DIR / "tools" / "spapi_upc_matcher.py"),
                     "--vendors", VENDOR_NAME,
                     "--max-rows", "9500",
-                ],
-                # 2. Cross-catalog matcher daemon fallback
+                ])
+            pipeline_cmds.extend([
                 [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
-                # 3. Sheet sync
                 [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
-            ]
+            ])
             for cmd in pipeline_cmds:
                 if Path(cmd[1]).exists():
                     subprocess.run(cmd, check=False)
@@ -990,14 +1022,14 @@ def run_jb_tools_ingestion(max_items: int = 0, skip_pipeline: bool = False) -> i
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="JB Tools Full-Catalog Storefront + Keepa Sourcing Engine v3.3")
+    parser = argparse.ArgumentParser(description="JB Tools Full-Catalog Storefront + Keepa Sourcing Engine v3.6")
     parser.add_argument("--max-items", "--max-urls", dest="max_items", type=int, default=0, help="Max catalog items to fetch (0 = all)")
     parser.add_argument("--workers", type=int, default=8, help="Compatibility flag")
-    parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape/enqueue (skip matcher & sheet sync)")
+    parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape/enqueue (skip Keepa/matcher/sheet sync)")
     parser.add_argument("--run-upc-hunter", action="store_true", help="Chain multipack_reverse_upc_hunter.py --vendors 'JB Tools'")
     args = parser.parse_args()
     count = run_jb_tools_ingestion(max_items=args.max_items, skip_pipeline=args.skip_pipeline)
-    if args.run_upc_hunter and count > 0:
+    if args.run_upc_hunter and count > 0 and not args.skip_pipeline:
         hunter_script = ROOT_DIR / "tools" / "multipack_reverse_upc_hunter.py"
         if hunter_script.exists():
             subprocess.run([sys.executable, str(hunter_script), "--vendors", "JB Tools"], check=False)
