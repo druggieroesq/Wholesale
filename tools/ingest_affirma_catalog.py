@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
 """
-tools/ingest_affirma_catalog.py (v3.2 — Ingest Hygiene + Universal SP-API UPC Hook + Direct ASIN Pre-Scoring)
--------------------------------------------------------------------------------------------------------------
+tools/ingest_affirma_catalog.py (v3.6 — MPN-First + 15% COGS Guard + raw_upc Backfill + Smart SP-API Hook)
+-----------------------------------------------------------------------------------------------------------
 Fetches the latest Affirma Distributors Stock Sheet directly from Google Sheets CSV export,
 normalizes UPCs (including 13-digit EAN -> 12-digit UPC), HTML-unescaped titles, OEM MPNs, brands,
 wholesale prices, MOQs, direct Affirma search URLs, and Amazon ASINs.
+
 Applies Affirma's volume discount tiers plus their $1.00/unit direct FBA prep & ship fee:
 - $3,000+  -> 3% off + $1.00/unit FBA prep/ship
 - $5,000+  -> 4% off + $1.00/unit FBA prep/ship
 - $10,000+ -> 5% off + $1.00/unit FBA prep/ship
 - $15,000+ -> 7% off + $1.00/unit FBA prep/ship
 - $20,000+ -> 9% off + $1.00/unit FBA prep/ship
-Filters restricted brands via NFD-normalized `ip_blocklist.json`, merges with existing indexed
-records, writes `incoming/Affirma_Catalog.csv`, `indexed/Affirma_Catalog.csv`, and
-`indexed/affirma_normalized.csv/.parquet`, registers SKUs into SQLite `catalog_ingest_queue`,
-and automatically triggers zero-Gemini `tools/spapi_upc_matcher.py --vendors AFFIRMA` before
-`auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py --batch-size 75`.
+
+v3.6 Upgrades:
+- Adds `order_method` (`HAS_UPC` vs `ORDER_BY_MPN`) — UPC is a bonus, NOT a requirement.
+- Enforces hard `COGS / Buy Box >= 15%` guard in `score_direct_asins_from_cache()`
+  (routes sub-15% anomalies to `QUARANTINED_PACK_CHECK`).
+- Adds `raw_upc` backfill alongside direct-ASIN backfill in `catalog_ingest_queue`.
+- Smart SP-API hook: only calls `spapi_upc_matcher.py --vendors AFFIRMA` when UPCs exist.
 """
 
 import argparse
@@ -51,6 +54,7 @@ VENDOR_NAME = "AFFIRMA"
 MIN_VERIFIED_VELOCITY = 30
 MIN_VERIFIED_NET_PROFIT = 2.50
 MIN_VERIFIED_PROFIT_POOL = 100.00
+MIN_VERIFIED_COGS_RATIO = float(os.getenv("MIN_VERIFIED_COGS_RATIO", "0.15"))
 
 _env_data_dir = os.getenv("DATA_DIR", "").strip()
 if _env_data_dir and Path(_env_data_dir).exists():
@@ -108,7 +112,7 @@ logger = logging.getLogger("AffirmaIngest")
 
 
 def clean_title(text: Any) -> str:
-    """v3.2 ingest hygiene: unescape HTML entities and collapse extra whitespace."""
+    """Ingest hygiene: unescape HTML entities and collapse extra whitespace."""
     t = html.unescape(str(text or ""))
     t = re.sub(r"May melt during shipment.*$", "", t, flags=re.IGNORECASE)
     return re.sub(r"\s+", " ", t).strip()
@@ -239,6 +243,7 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
     now_iso = datetime.now(timezone.utc).isoformat()
     inserted = 0
     backfilled_asins = 0
+    backfilled_upcs = 0
     for r in records:
         raw_upc = normalize_upc(r.get("upc_raw"))
         mpn = str(r.get("clean_mpn") or "").strip().upper()
@@ -266,19 +271,31 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
         ))
         inserted += cur.rowcount
 
-        # Preserve direct Amazon ASIN from the stock sheet if the queue row existed with an empty ASIN
-        if cur.rowcount == 0 and len(asin_val) == 10:
-            upd = cur.execute("""
-                UPDATE catalog_ingest_queue
-                SET asin = ?, updated_at = ?
-                WHERE vendor = ? AND gtin14 = ? AND (asin IS NULL OR TRIM(asin) = '')
-            """, (asin_val, now_iso, VENDOR_NAME, gtin14))
-            backfilled_asins += upd.rowcount
+        if cur.rowcount == 0:
+            # Preserve direct Amazon ASIN from the stock sheet if the queue row existed with an empty ASIN
+            if len(asin_val) == 10:
+                upd = cur.execute("""
+                    UPDATE catalog_ingest_queue
+                    SET asin = ?, updated_at = ?
+                    WHERE vendor = ? AND gtin14 = ? AND (asin IS NULL OR TRIM(asin) = '')
+                """, (asin_val, now_iso, VENDOR_NAME, gtin14))
+                backfilled_asins += upd.rowcount
+
+            # Backfill missing raw_upc
+            if raw_upc:
+                upd_u = cur.execute("""
+                    UPDATE catalog_ingest_queue
+                    SET raw_upc = ?, updated_at = ?
+                    WHERE vendor = ? AND gtin14 = ? AND (raw_upc IS NULL OR LENGTH(TRIM(raw_upc)) < 11)
+                """, (raw_upc, now_iso, VENDOR_NAME, gtin14))
+                backfilled_upcs += upd_u.rowcount
 
     conn.commit()
     conn.close()
-    if backfilled_asins:
-        logger.info(f"Backfilled {backfilled_asins} direct ASINs into existing Affirma queue rows.")
+    if backfilled_asins or backfilled_upcs:
+        logger.info(
+            f"Backfilled {backfilled_asins} direct ASINs and {backfilled_upcs} raw_upc values into existing Affirma queue rows."
+        )
     return inserted
 
 
@@ -300,6 +317,7 @@ def score_direct_asins_from_cache(records: List[Dict[str, Any]], blocked_brands:
 
     now_iso = datetime.now(timezone.utc).isoformat()
     promoted = 0
+    quarantined = 0
 
     for rec in asin_records:
         asin = rec["asin"]
@@ -331,6 +349,7 @@ def score_direct_asins_from_cache(records: List[Dict[str, Any]], blocked_brands:
 
         pack_mult = max(1, int(amz_pack or 1))
         landed = round(float(rec["unit_cost"]) * pack_mult, 2)
+        cogs_ratio = landed / bb_val if bb_val > 0 else 0.0
         r_pct = float(ref_pct or 0.15)
         if r_pct > 1.0:
             r_pct /= 100.0
@@ -344,12 +363,22 @@ def score_direct_asins_from_cache(records: List[Dict[str, Any]], blocked_brands:
         if net_profit < float(MIN_VERIFIED_NET_PROFIT) or roi_pct < 25.0 or your_pool < float(MIN_VERIFIED_PROFIT_POOL):
             continue
 
+        order_tag = "[HAS UPC]" if rec.get("upc_raw") else "[ORDER BY MPN]"
+        if cogs_ratio < MIN_VERIFIED_COGS_RATIO:
+            lead_status = "QUARANTINED_PACK_CHECK"
+            conf_tier = "[QUARANTINED — SUB-15% COGS]"
+            quarantined += 1
+        else:
+            lead_status = "ACTIVE" if roi_pct <= 150.0 else "MANUAL_REVIEW"
+            conf_tier = "[VERIFIED WHOLESALE]"
+            promoted += 1
+
         row_map = {
             "asin": asin,
             "title": clean_title(amz_title or rec["title"])[:180],
             "brand": norm_upper(brand),
             "vendor": VENDOR_NAME,
-            "confidence_tier": "[VERIFIED WHOLESALE]",
+            "confidence_tier": conf_tier,
             "mpn": rec["clean_mpn"],
             "upc": rec["upc_raw"],
             "wholesale_cost": landed,
@@ -360,9 +389,9 @@ def score_direct_asins_from_cache(records: List[Dict[str, Any]], blocked_brands:
             "monthly_velocity": vel,
             "monthly_profit_pool": round(vel * net_profit, 2),
             "sales_rank": int(bsr or 0),
-            "notes": f"Affirma Stock Sheet COGS ${landed:.2f} ({roi_pct:.1f}% ROI) | Your Pool ${your_pool:.2f}/mo | {rec['direct_url']}",
+            "notes": f"{order_tag} Affirma Stock Sheet COGS ${landed:.2f} ({roi_pct:.1f}% ROI) | Your Pool ${your_pool:.2f}/mo | {rec['direct_url']}",
             "direct_url": rec["direct_url"],
-            "status": "ACTIVE" if roi_pct <= 150.0 else "MANUAL_REVIEW",
+            "status": lead_status,
             "created_at": now_iso,
             "updated_at": now_iso,
         }
@@ -371,17 +400,18 @@ def score_direct_asins_from_cache(records: List[Dict[str, Any]], blocked_brands:
             f"INSERT OR REPLACE INTO verified_deals ({','.join(use_cols)}) VALUES ({','.join('?' for _ in use_cols)})",
             [row_map[c] for c in use_cols],
         )
-        promoted += 1
 
     conn.commit()
     conn.close()
-    if promoted:
-        logger.info(f"Promoted {promoted} direct-ASIN Affirma stock sheet rows into verified_deals.")
+    if promoted or quarantined:
+        logger.info(
+            f"Direct-ASIN Affirma scoring: promoted={promoted} into verified_deals | quarantined={quarantined} (sub-15% COGS)."
+        )
     return promoted
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Affirma Distributors Stock Sheet Ingestor v3.2")
+    parser = argparse.ArgumentParser(description="Affirma Distributors Stock Sheet Ingestor v3.6")
     parser.add_argument("--skip-pipeline", action="store_true", help="Only ingest/enqueue (skip matcher & sheet sync)")
     parser.add_argument("--run-upc-hunter", action="store_true", help="Chain multipack_reverse_upc_hunter.py --vendors Affirma")
     args = parser.parse_args()
@@ -472,6 +502,7 @@ def main() -> None:
                 "upc_gtin14": gtin14,
                 "upc": upc_raw,
                 "upc_raw": upc_raw,
+                "order_method": "HAS_UPC" if upc_raw else "ORDER_BY_MPN",
                 "asin": asin,
                 "title": title,
                 "unit_cost": landed_unit_cost,
@@ -515,29 +546,31 @@ def main() -> None:
 
             enq = enqueue_to_sqlite(out_rows)
             promoted = score_direct_asins_from_cache(out_rows, blocked_brands)
+            has_any_upc = any(bool(r.get("upc_raw")) for r in out_rows)
             logger.info(
                 f"Saved {len(df)} open-brand Affirma SKUs to {OUTPUT_CSV}, {INDEXED_CSV}, & {NORM_PQ} "
-                f"(enqueued {enq:,} into SQLite queue | promoted {promoted} direct ASINs | filtered {skipped_ip} restricted-brand rows)."
+                f"(enqueued {enq:,} into SQLite queue | promoted {promoted} direct ASINs | "
+                f"has_upcs={has_any_upc} | filtered {skipped_ip} restricted-brand rows)."
             )
 
             if not args.skip_pipeline:
-                for cmd in (
-                    # 1. Zero-Gemini universal SP-API UPC batch matcher scoped to AFFIRMA
-                    [
+                pipeline_cmds: List[List[str]] = []
+                if has_any_upc:
+                    pipeline_cmds.append([
                         sys.executable,
                         str(ROOT_DIR / "tools" / "spapi_upc_matcher.py"),
                         "--vendors", VENDOR_NAME,
                         "--max-rows", "5000",
-                    ],
-                    # 2. Cross-catalog matcher daemon fallback
+                    ])
+                pipeline_cmds.extend([
                     [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
-                    # 3. Sheet sync
                     [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
-                ):
+                ])
+                for cmd in pipeline_cmds:
                     if Path(cmd[1]).exists():
                         subprocess.run(cmd, check=False)
 
-        if args.run_upc_hunter and out_rows:
+        if args.run_upc_hunter and out_rows and not args.skip_pipeline:
             hunter_script = ROOT_DIR / "tools" / "multipack_reverse_upc_hunter.py"
             if hunter_script.exists():
                 subprocess.run([sys.executable, str(hunter_script), "--vendors", "Affirma"], check=False)
