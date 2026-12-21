@@ -1,17 +1,24 @@
 #!/usr/bin/env python3
 """
-tools/scrape_motion_industries.py (v3.6 — Optional RESIDENTIAL_PROXY + Clean Skip + Keepa 20/min Pacing)
+tools/scrape_motion_industries.py (v3.7 — MPN-First + 15% COGS Guard + SQLite Enqueue + Smart SP-API Hook)
 -----------------------------------------------------------------------------------------------------------
 - Authenticates to Motion Industries (`motion.com`) using universal `DISTRIBUTOR_USER` and
   `DISTRIBUTOR_PASS` environment variables (with optional `MOTION_USER` / `MOTION_PASS` fallback).
 - Routes Playwright through `RESIDENTIAL_PROXY` (if set) to bypass Cloudflare HTTP 403; if unset, skips
   the blocked storefront crawl cleanly (unless `FORCE_NO_PROXY_SCRAPE=1`) and goes straight to Keepa MRO discovery.
-- Runs Keepa Reverse-MRO discovery tuned for a 20 tokens/min bucket (`perPage=100`, `tokensLeft <= 5` throttle)
-  and triggers `auto_cross_catalog_matcher_daemon.py` + `push_full_backlog_to_sheet.py`.
+- Policy aligned with v3.3 matcher & v20.86 sheet pusher:
+  * UPC is a BONUS (`[HAS UPC]`), NOT a requirement for Motion Industries — rows pass via MPN/SKU (`[ORDER BY MPN]`).
+  * Hard `COGS / Buy Box >= 15%` guard routes sub-15% anomalies to `QUARANTINED_PACK_CHECK`.
+- Ingest Hygiene: `clean_title()` (`html.unescape()` + shipping-warning strip) and 13->12 EAN->UPC normalization.
+- Exports canonical `Motion_Industries_Catalog.csv` and `indexed/motion_industries_normalized.csv/.parquet`
+  (no longer writes duplicate `motion_normalized.*`) and enqueues SKUs into SQLite `catalog_ingest_queue`.
+- Automatically chains `spapi_upc_matcher.py` ONLY when UPCs exist, then
+  `auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py`.
 """
 
 import argparse
 import fcntl
+import html
 import json
 import logging
 import os
@@ -36,9 +43,11 @@ if str(ROOT_DIR) not in sys.path:
 
 load_dotenv(ROOT_DIR / ".env", override=True)
 
+VENDOR_NAME = "MOTION INDUSTRIES"
 MIN_VERIFIED_VELOCITY = 30
 MIN_VERIFIED_NET_PROFIT = 2.50
 MIN_VERIFIED_PROFIT_POOL = 100.00
+MIN_VERIFIED_COGS_RATIO = float(os.getenv("MIN_VERIFIED_COGS_RATIO", "0.15"))
 
 logging.basicConfig(
     level=logging.INFO,
@@ -61,6 +70,7 @@ DISTRIBUTOR_USER = (os.getenv("DISTRIBUTOR_USER") or os.getenv("MOTION_USER") or
 DISTRIBUTOR_PASS = (os.getenv("DISTRIBUTOR_PASS") or os.getenv("MOTION_PASS") or "").strip()
 KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "").strip()
 SEEN_ASINS_FILE = DATA_DIR / "motion_industries_keepa_seen_asins.json"
+SCRAPER_LOCK = Path("/tmp/scrape_motion_industries.lock")
 WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
 
 WEBHOOK_URL = os.getenv(
@@ -129,6 +139,14 @@ USER_AGENT = (
 )
 
 
+def clean_title(text: Any) -> str:
+    """Ingest hygiene: unescape HTML entities and strip glued shipping warnings."""
+    t = html.unescape(str(text or ""))
+    t = re.sub(r"May melt during shipment.*$", "", t, flags=re.IGNORECASE)
+    t = re.sub(r"Ships? (?:in|from) (?:cool|cold|refrigerated).*$", "", t, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", t).strip()
+
+
 def get_playwright_proxy() -> Optional[Dict[str, str]]:
     """Parses RESIDENTIAL_PROXY (or PLAYWRIGHT_PROXY) into Playwright's dict format."""
     raw = (
@@ -181,7 +199,7 @@ def load_blocked_brands() -> Set[str]:
 def is_blocked(brand: str, title: str, blocked: Set[str]) -> bool:
     b_up = (brand or "").strip().upper()
     t_up = (title or "").strip().upper()
-    if not b_up or b_up in ("MOTION", "MOTION INDUSTRIES", "UNKNOWN", "GENERIC") or b_up in blocked:
+    if not b_up or b_up in ("MOTION", VENDOR_NAME, "UNKNOWN", "GENERIC") or b_up in blocked:
         return True
     return any(b and len(b) >= 4 and (b == b_up or b in t_up) for b in blocked)
 
@@ -190,6 +208,8 @@ def normalize_upc(val: Any) -> str:
     d = re.sub(r"\D", "", str(val or ""))
     if len(d) == 11:
         d = "0" + d
+    elif len(d) == 13 and d.startswith("0"):
+        d = d[1:]
     return d if len(d) in (12, 13, 14) and len(set(d)) > 1 else ""
 
 
@@ -269,7 +289,7 @@ def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[D
         if sku_raw and title_raw and price_raw is not None:
             sku = str(sku_raw).strip().upper()
             mpn = str(mpn_raw or sku).strip().upper()
-            title = re.sub(r"\s+", " ", str(title_raw)).strip()
+            title = clean_title(title_raw)
             brand = str(
                 node.get("manufacturerName")
                 or node.get("brandName")
@@ -294,7 +314,7 @@ def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[D
                 direct_url = pdp_slug if pdp_slug.startswith("http") else urljoin(BASE_URL, pdp_slug)
 
                 found.append({
-                    "vendor": "MOTION INDUSTRIES",
+                    "vendor": VENDOR_NAME,
                     "brand": brand,
                     "sku": sku,
                     "mpn": mpn,
@@ -303,6 +323,7 @@ def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[D
                     "upc": upc,
                     "upc_gtin14": upc.zfill(14) if upc else "",
                     "gtin14": upc.zfill(14) if upc else "",
+                    "order_method": "HAS_UPC" if upc else "ORDER_BY_MPN",
                     "title": title[:180],
                     "unit_cost": unit_cost,
                     "wholesale_cost": unit_cost,
@@ -321,8 +342,8 @@ def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[D
     return found
 
 
-def harvest_rendered_cards(html: str, blocked: Set[str]) -> tuple[List[Dict[str, Any]], List[str]]:
-    soup = BeautifulSoup(html, "html.parser")
+def harvest_rendered_cards(html_doc: str, blocked: Set[str]) -> tuple[List[Dict[str, Any]], List[str]]:
+    soup = BeautifulSoup(html_doc, "html.parser")
     cards_found: List[Dict[str, Any]] = []
     pdp_urls: List[str] = []
 
@@ -344,7 +365,7 @@ def harvest_rendered_cards(html: str, blocked: Set[str]) -> tuple[List[Dict[str,
             continue
 
         title_el = card.find(["h2", "h3", "h4"]) or link
-        title = re.sub(r"\s+", " ", title_el.get_text(" ", strip=True))
+        title = clean_title(title_el.get_text(" ", strip=True))
         if len(title) < 5:
             continue
 
@@ -361,7 +382,7 @@ def harvest_rendered_cards(html: str, blocked: Set[str]) -> tuple[List[Dict[str,
         unit_cost = round(price / case_qty, 4) if case_qty > 1 else round(price, 4)
 
         cards_found.append({
-            "vendor": "MOTION INDUSTRIES",
+            "vendor": VENDOR_NAME,
             "brand": brand,
             "sku": sku,
             "mpn": mpn,
@@ -370,6 +391,7 @@ def harvest_rendered_cards(html: str, blocked: Set[str]) -> tuple[List[Dict[str,
             "upc": "",
             "upc_gtin14": "",
             "gtin14": "",
+            "order_method": "ORDER_BY_MPN",
             "title": title[:180],
             "unit_cost": unit_cost,
             "wholesale_cost": unit_cost,
@@ -383,6 +405,77 @@ def harvest_rendered_cards(html: str, blocked: Set[str]) -> tuple[List[Dict[str,
     return cards_found, pdp_urls
 
 
+def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
+    if not records or not os.path.exists(DB_PATH):
+        return 0
+    conn = sqlite3.connect(DB_PATH, timeout=60.0)
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 60000")
+    cur = conn.cursor()
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS catalog_ingest_queue (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            vendor TEXT NOT NULL,
+            gtin14 TEXT NOT NULL,
+            raw_upc TEXT,
+            mpn TEXT,
+            title TEXT,
+            wholesale_cost REAL DEFAULT 0,
+            pack_qty INTEGER DEFAULT 1,
+            direct_url TEXT,
+            asin TEXT DEFAULT '',
+            spapi_checked INTEGER DEFAULT 0,
+            keepa_checked INTEGER DEFAULT 0,
+            created_at TEXT,
+            updated_at TEXT,
+            UNIQUE(vendor, gtin14)
+        )
+    """)
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    inserted = 0
+    backfilled_upcs = 0
+    for r in records:
+        mpn = str(r.get("mpn") or r.get("sku") or "").strip().upper()
+        raw_upc = normalize_upc(r.get("upc"))
+        gtin14 = raw_upc.zfill(14) if raw_upc else (f"MPN:{mpn}" if mpn else "")
+        if not gtin14:
+            continue
+
+        cur.execute("""
+            INSERT OR IGNORE INTO catalog_ingest_queue
+            (vendor, gtin14, raw_upc, mpn, title, wholesale_cost, pack_qty, direct_url, asin, spapi_checked, keepa_checked, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 0, 0, ?, ?)
+        """, (
+            VENDOR_NAME,
+            gtin14,
+            raw_upc,
+            mpn,
+            clean_title(r.get("title"))[:180],
+            round(float(r["unit_cost"]), 4),
+            max(1, int(r.get("pack_qty") or 1)),
+            str(r.get("direct_url") or "").strip(),
+            now_iso,
+            now_iso,
+        ))
+        inserted += cur.rowcount
+
+        if cur.rowcount == 0 and raw_upc:
+            upd = cur.execute("""
+                UPDATE catalog_ingest_queue
+                SET raw_upc = ?, updated_at = ?
+                WHERE vendor = ? AND gtin14 = ? AND (raw_upc IS NULL OR LENGTH(TRIM(raw_upc)) < 11)
+            """, (raw_upc, now_iso, VENDOR_NAME, gtin14))
+            backfilled_upcs += upd.rowcount
+
+    conn.commit()
+    conn.close()
+    if backfilled_upcs:
+        logger.info("Backfilled %d missing raw_upc values into existing Motion Industries queue rows.", backfilled_upcs)
+    return inserted
+
+
 def save_catalog(rows: List[Dict[str, Any]]) -> None:
     if not rows:
         logger.warning("No new Motion Industries portal rows scraped; keeping existing catalog files intact.")
@@ -390,31 +483,26 @@ def save_catalog(rows: List[Dict[str, Any]]) -> None:
 
     df_new = pd.DataFrame(rows)
     existing_dfs = [df_new]
-    for pq_name in ("motion_normalized.parquet", "motion_industries_normalized.parquet"):
-        pq_path = INDEXED_DIR / pq_name
-        if pq_path.exists():
-            try:
-                existing_dfs.append(pd.read_parquet(pq_path))
-            except Exception:
-                pass
+    pq_path = INDEXED_DIR / "motion_industries_normalized.parquet"
+    if pq_path.exists():
+        try:
+            existing_dfs.append(pd.read_parquet(pq_path))
+        except Exception:
+            pass
 
     df = pd.concat(existing_dfs, ignore_index=True).drop_duplicates(subset=["mpn_clean", "title"], keep="first")
     for p in (
         INCOMING_DIR / "Motion_Industries_Catalog.csv",
         INDEXED_DIR / "Motion_Industries_Catalog.csv",
         INDEXED_DIR / "motion_industries_normalized.csv",
-        INDEXED_DIR / "motion_normalized.csv",
     ):
         df.to_csv(p, index=False)
-    for pq in (
-        INDEXED_DIR / "motion_industries_normalized.parquet",
-        INDEXED_DIR / "motion_normalized.parquet",
-    ):
-        try:
-            df.to_parquet(pq, index=False)
-        except Exception:
-            pass
-    logger.info("Saved %d normalized Motion Industries SKUs to incoming/ and indexed/.", len(df))
+    try:
+        df.to_parquet(pq_path, index=False)
+    except Exception:
+        pass
+    enq = enqueue_to_sqlite(rows)
+    logger.info("Saved %d normalized Motion Industries SKUs to incoming/ and indexed/ (enqueued %d into SQLite queue).", len(df), enq)
 
 
 def keepa_request_with_retry(
@@ -547,7 +635,7 @@ def run_motion_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float],
         for prod in (payload.get("products") or []):
             asin = str(prod.get("asin") or "").strip().upper()
             brand = str(prod.get("brand") or "").strip()
-            title = str(prod.get("title") or "").strip()
+            title = clean_title(prod.get("title") or "")
             if len(asin) != 10 or not title or is_blocked(brand, title, blocked):
                 continue
             seen.add(asin)
@@ -582,6 +670,7 @@ def run_motion_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float],
 
             pack_count = parse_pack_qty(title)
             landed_cogs = round(real_cost * pack_count, 2) if has_verified_cost else round(bb * 0.48, 2)
+            cogs_ratio = landed_cogs / bb if bb > 0 else 0.0
             ref_fee = round(bb * 0.12, 2)
             fba_c = (prod.get("fbaFees") or {}).get("pickAndPackFee") or 0
             base_fba = round(fba_c / 100.0, 2) if fba_c > 0 else round(min(6.75, max(3.68, bb * 0.15)), 2)
@@ -598,8 +687,15 @@ def run_motion_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float],
 
             lookup = mpn or upc or title[:45]
             mi_url = f"{BASE_URL}/products/search;q={quote_plus(lookup)}"
-            lead_status = "ACTIVE" if (has_verified_cost and roi_pct <= 150.0) else "MANUAL_REVIEW"
-            conf_tier = "[VERIFIED WHOLESALE]" if has_verified_cost else "[KEEPA MRO DISCOVERY]"
+            order_tag = "[HAS UPC]" if upc else "[ORDER BY MPN]"
+
+            if cogs_ratio < MIN_VERIFIED_COGS_RATIO:
+                lead_status = "QUARANTINED_PACK_CHECK"
+                conf_tier = "[QUARANTINED — SUB-15% COGS]"
+            else:
+                lead_status = "ACTIVE" if (has_verified_cost and roi_pct <= 150.0) else "MANUAL_REVIEW"
+                conf_tier = "[VERIFIED WHOLESALE]" if has_verified_cost else "[KEEPA MRO DISCOVERY]"
+
             cost_label = (
                 f"Verified Motion Industries Catalog COGS ${landed_cogs:.2f}"
                 if has_verified_cost
@@ -621,13 +717,13 @@ def run_motion_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float],
                 "net_profit": net_profit,
                 "roi_pct": roi_pct,
                 "monthly_profit_pool": monthly_pool,
-                "vendor": "MOTION INDUSTRIES",
+                "vendor": VENDOR_NAME,
                 "confidence_tier": conf_tier,
                 "status": lead_status,
                 "mpn": mpn,
                 "upc": upc,
                 "direct_url": mi_url,
-                "notes": f"{cost_label} ({roi_pct:.1f}% ROI) | UPC: {upc or 'N/A'} | MPN: {mpn or 'N/A'} | {mi_url}",
+                "notes": f"{order_tag} {cost_label} ({roi_pct:.1f}% ROI) | UPC: {upc or 'N/A'} | MPN: {mpn or 'N/A'} | {mi_url}",
             })
         time.sleep(1.5)
 
@@ -647,7 +743,7 @@ def run_motion_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float],
                 "asin": item["asin"],
                 "title": item["title"],
                 "brand": item["brand"],
-                "vendor": "MOTION INDUSTRIES",
+                "vendor": VENDOR_NAME,
                 "confidence_tier": item["confidence_tier"],
                 "mpn": item["mpn"],
                 "upc": item["upc"],
@@ -675,164 +771,198 @@ def run_motion_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float],
         conn.commit()
         conn.close()
 
-    post_leads_safe(qualified)
-    logger.info("Saved & synced %d Motion Industries MRO leads.", len(qualified))
+    to_push = [item for item in qualified if item["status"] != "QUARANTINED_PACK_CHECK"]
+    if to_push:
+        post_leads_safe(to_push)
+    logger.info("Saved %d Motion Industries MRO leads (%d pushed, %d quarantined).", len(qualified), len(to_push), len(qualified) - len(to_push))
     return len(qualified)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Motion Industries Full B2B Scraper + Keepa MRO Discovery (v3.6)")
+    parser = argparse.ArgumentParser(description="Motion Industries Full B2B Scraper + Keepa MRO Discovery (v3.7)")
     parser.add_argument("--max-items", type=int, default=15000)
     parser.add_argument("--max-pages", type=int, default=6)
     parser.add_argument("--keepa-pages", type=int, default=3)
     parser.add_argument("--run-pipeline", action="store_true")
+    parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape/enqueue (skip Keepa/matcher/sheet sync)")
     args = parser.parse_args()
 
-    blocked = load_blocked_brands()
-    records_by_key: Dict[str, Dict[str, Any]] = {}
+    lock_fp = open(SCRAPER_LOCK, "w")
+    try:
+        fcntl.flock(lock_fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        logger.info("Another MotionScraper instance is already active; skipping.")
+        lock_fp.close()
+        return
 
-    def _add_records(items: List[Dict[str, Any]]) -> int:
-        added = 0
-        for rec in items:
-            if len(records_by_key) >= args.max_items:
-                break
-            k = f"{rec['sku']}::{rec['title'][:60]}"
-            if k not in records_by_key:
-                records_by_key[k] = rec
-                added += 1
-        return added
+    try:
+        blocked = load_blocked_brands()
+        records_by_key: Dict[str, Dict[str, Any]] = {}
 
-    proxy_cfg = get_playwright_proxy()
-    if not proxy_cfg and os.getenv("FORCE_NO_PROXY_SCRAPE", "0") != "1":
-        logger.info(
-            "Skipping Motion Industries Playwright portal crawl: RESIDENTIAL_PROXY is not set "
-            "(Cloudflare blocks Railway IP with HTTP 403). Proceeding straight to Keepa MRO discovery."
-        )
-    else:
-        try:
-            from playwright.sync_api import sync_playwright
-            with sync_playwright() as p:
-                launch_kwargs: Dict[str, Any] = {
-                    "headless": True,
-                    "args": [
-                        "--no-sandbox",
-                        "--disable-dev-shm-usage",
-                        "--disable-http2",
-                        "--disable-blink-features=AutomationControlled",
-                    ],
-                }
-                if proxy_cfg:
-                    launch_kwargs["proxy"] = proxy_cfg
-                    logger.info("Routing Motion Industries Chromium through RESIDENTIAL_PROXY (%s)", proxy_cfg["server"])
+        def _add_records(items: List[Dict[str, Any]]) -> int:
+            added = 0
+            for rec in items:
+                if len(records_by_key) >= args.max_items:
+                    break
+                k = f"{rec['sku']}::{rec['title'][:60]}"
+                if k not in records_by_key:
+                    records_by_key[k] = rec
+                    added += 1
+            return added
 
-                browser = p.chromium.launch(**launch_kwargs)
-                ctx = browser.new_context(
-                    user_agent=USER_AGENT,
-                    viewport={"width": 1366, "height": 900},
-                    locale="en-US",
-                    ignore_https_errors=True,
-                )
-                ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
-                page = ctx.new_page()
+        proxy_cfg = get_playwright_proxy()
+        if not proxy_cfg and os.getenv("FORCE_NO_PROXY_SCRAPE", "0") != "1":
+            logger.info(
+                "Skipping Motion Industries Playwright portal crawl: RESIDENTIAL_PROXY is not set "
+                "(Cloudflare blocks Railway IP with HTTP 403). Proceeding straight to Keepa MRO discovery."
+            )
+        else:
+            try:
+                from playwright.sync_api import sync_playwright
+                with sync_playwright() as p:
+                    launch_kwargs: Dict[str, Any] = {
+                        "headless": True,
+                        "args": [
+                            "--no-sandbox",
+                            "--disable-dev-shm-usage",
+                            "--disable-http2",
+                            "--disable-blink-features=AutomationControlled",
+                        ],
+                    }
+                    if proxy_cfg:
+                        launch_kwargs["proxy"] = proxy_cfg
+                        logger.info("Routing Motion Industries Chromium through RESIDENTIAL_PROXY (%s)", proxy_cfg["server"])
 
-                def _on_response(resp) -> None:
-                    try:
-                        ct = (resp.headers.get("content-type") or "").lower()
-                        if "json" not in ct or resp.status >= 400:
-                            return
-                        if any(k in resp.url.lower() for k in ("trpc", "product", "search", "catalog", "sku", "price", "graphql", "query")):
-                            added = _add_records(extract_records_from_json_payload(resp.json(), blocked))
-                            if added > 0:
-                                logger.info("Intercepted +%d SKUs from Motion JSON | total=%d", added, len(records_by_key))
-                    except Exception:
-                        pass
+                    browser = p.chromium.launch(**launch_kwargs)
+                    ctx = browser.new_context(
+                        user_agent=USER_AGENT,
+                        viewport={"width": 1366, "height": 900},
+                        locale="en-US",
+                        ignore_https_errors=True,
+                    )
+                    ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
+                    page = ctx.new_page()
 
-                page.on("response", _on_response)
+                    def _on_response(resp) -> None:
+                        try:
+                            ct = (resp.headers.get("content-type") or "").lower()
+                            if "json" not in ct or resp.status >= 400:
+                                return
+                            if any(k in resp.url.lower() for k in ("trpc", "product", "search", "catalog", "sku", "price", "graphql", "query")):
+                                added = _add_records(extract_records_from_json_payload(resp.json(), blocked))
+                                if added > 0:
+                                    logger.info("Intercepted +%d SKUs from Motion JSON | total=%d", added, len(records_by_key))
+                        except Exception:
+                            pass
 
-                if DISTRIBUTOR_USER and DISTRIBUTOR_PASS:
-                    try:
-                        logger.info("Authenticating to Motion Industries portal as %s...", DISTRIBUTOR_USER)
-                        page.goto(f"{BASE_URL}/login", timeout=30000, wait_until="domcontentloaded")
-                        page.wait_for_timeout(1500)
-                        user_el = page.locator("input[type='text'], input[type='email'], input[name*='user' i], input[name*='email' i]").first
-                        pass_el = page.locator("input[type='password']").first
-                        if user_el.count() > 0 and pass_el.count() > 0:
-                            user_el.fill(DISTRIBUTOR_USER)
-                            pass_el.fill(DISTRIBUTOR_PASS)
-                            pass_el.press("Enter")
-                            page.wait_for_timeout(3000)
-                            logger.info("Motion Industries login submitted; current URL: %s", page.url)
-                    except Exception as login_err:
-                        logger.warning("Motion Industries login notice: %s", login_err)
+                    page.on("response", _on_response)
 
-                for term in SEARCH_TERMS:
-                    if len(records_by_key) >= args.max_items:
-                        break
-                    for pg in range(1, args.max_pages + 1):
+                    if DISTRIBUTOR_USER and DISTRIBUTOR_PASS:
+                        try:
+                            logger.info("Authenticating to Motion Industries portal as %s...", DISTRIBUTOR_USER)
+                            page.goto(f"{BASE_URL}/login", timeout=30000, wait_until="domcontentloaded")
+                            page.wait_for_timeout(1500)
+                            user_el = page.locator("input[type='text'], input[type='email'], input[name*='user' i], input[name*='email' i]").first
+                            pass_el = page.locator("input[type='password']").first
+                            if user_el.count() > 0 and pass_el.count() > 0:
+                                user_el.fill(DISTRIBUTOR_USER)
+                                pass_el.fill(DISTRIBUTOR_PASS)
+                                pass_el.press("Enter")
+                                page.wait_for_timeout(3000)
+                                logger.info("Motion Industries login submitted; current URL: %s", page.url)
+                        except Exception as login_err:
+                            logger.warning("Motion Industries login notice: %s", login_err)
+
+                    for term in SEARCH_TERMS:
                         if len(records_by_key) >= args.max_items:
                             break
-                        search_url = f"{BASE_URL}/products/search;q={quote_plus(term)};page={pg}"
-                        try:
-                            resp = page.goto(search_url, timeout=25000, wait_until="domcontentloaded")
-                            page.wait_for_timeout(2200)
-                            cards, _ = harvest_rendered_cards(page.content(), blocked)
-                            added = _add_records(cards)
-
-                            if added == 0 and pg == 1:
-                                search_box = page.locator(
-                                    "input[type='search']:visible, input[placeholder*='Search' i]:visible, input[aria-label*='Search' i]:visible"
-                                ).first
-                                if search_box.count() > 0:
-                                    search_box.click(timeout=5000)
-                                    search_box.fill(term, timeout=5000)
-                                    page.keyboard.press("Enter")
-                                    page.wait_for_timeout(2500)
-                                    cards, _ = harvest_rendered_cards(page.content(), blocked)
-                                    added = _add_records(cards)
-
-                            if (not resp or resp.status >= 400) or (added == 0 and pg > 1):
+                        for pg in range(1, args.max_pages + 1):
+                            if len(records_by_key) >= args.max_items:
                                 break
-                        except Exception as nav_err:
-                            logger.warning("Navigation error on %s page %d: %s", search_url, pg, nav_err)
-                            break
+                            search_url = f"{BASE_URL}/products/search;q={quote_plus(term)};page={pg}"
+                            try:
+                                resp = page.goto(search_url, timeout=25000, wait_until="domcontentloaded")
+                                page.wait_for_timeout(2200)
+                                cards, _ = harvest_rendered_cards(page.content(), blocked)
+                                added = _add_records(cards)
 
-                browser.close()
-        except Exception as exc:
-            logger.warning("Playwright notice: %s", exc)
+                                if added == 0 and pg == 1:
+                                    search_box = page.locator(
+                                        "input[type='search']:visible, input[placeholder*='Search' i]:visible, input[aria-label*='Search' i]:visible"
+                                    ).first
+                                    if search_box.count() > 0:
+                                        search_box.click(timeout=5000)
+                                        search_box.fill(term, timeout=5000)
+                                        page.keyboard.press("Enter")
+                                        page.wait_for_timeout(2500)
+                                        cards, _ = harvest_rendered_cards(page.content(), blocked)
+                                        added = _add_records(cards)
 
-    rows = list(records_by_key.values())[: args.max_items]
-    save_catalog(rows)
+                                if (not resp or resp.status >= 400) or (added == 0 and pg > 1):
+                                    break
+                            except Exception as nav_err:
+                                logger.warning("Navigation error on %s page %d: %s", search_url, pg, nav_err)
+                                break
 
-    catalog_lookup: Dict[str, float] = {}
-    for pq_name in ("motion_normalized.parquet", "motion_industries_normalized.parquet"):
-        pq_path = INDEXED_DIR / pq_name
+                    browser.close()
+            except Exception as exc:
+                logger.warning("Playwright notice: %s", exc)
+
+        rows = list(records_by_key.values())[: args.max_items]
+        save_catalog(rows)
+        has_any_upc = any(bool(r.get("upc")) for r in rows)
+
+        catalog_lookup: Dict[str, float] = {}
+        pq_path = INDEXED_DIR / "motion_industries_normalized.parquet"
         if pq_path.exists():
             try:
                 df_ex = pd.read_parquet(pq_path)
                 for _, r in df_ex.iterrows():
                     c = float(r.get("unit_cost") or 0.0)
                     if c > 0.25:
+                        u = normalize_upc(r.get("upc"))
                         mpn_c = re.sub(r"[^A-Z0-9]", "", str(r.get("clean_mpn") or r.get("mpn") or "").upper())
+                        if u:
+                            catalog_lookup[u] = c
+                            has_any_upc = True
                         if mpn_c:
                             catalog_lookup[mpn_c] = c
             except Exception:
                 pass
-    for r in rows:
-        if r.get("upc"):
-            catalog_lookup[r["upc"]] = float(r["unit_cost"])
-        if r.get("clean_mpn"):
-            catalog_lookup[r["clean_mpn"]] = float(r["unit_cost"])
+        for r in rows:
+            if r.get("upc"):
+                catalog_lookup[r["upc"]] = float(r["unit_cost"])
+                has_any_upc = True
+            if r.get("clean_mpn"):
+                catalog_lookup[r["clean_mpn"]] = float(r["unit_cost"])
 
-    keepa_leads = run_motion_keepa_finder(blocked, catalog_lookup, pages=args.keepa_pages)
-    logger.info("Motion Industries v3.6 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
+        keepa_leads = 0
+        if not args.skip_pipeline:
+            keepa_leads = run_motion_keepa_finder(blocked, catalog_lookup, pages=args.keepa_pages)
+        logger.info("Motion Industries v3.7 complete: portal_skus=%d, has_upcs=%s, keepa_leads=%d", len(rows), has_any_upc, keepa_leads)
 
-    if len(rows) > 0 or keepa_leads > 0:
-        for cmd in (
-            [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
-            [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
-        ):
-            if Path(cmd[1]).exists():
-                subprocess.run(cmd, check=False)
+        if not args.skip_pipeline and (len(rows) > 0 or keepa_leads > 0):
+            pipeline_cmds: List[List[str]] = []
+            if has_any_upc:
+                pipeline_cmds.append([
+                    sys.executable,
+                    str(ROOT_DIR / "tools" / "spapi_upc_matcher.py"),
+                    "--vendors", VENDOR_NAME,
+                    "--max-rows", "15000",
+                ])
+            pipeline_cmds.extend([
+                [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
+                [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
+            ])
+            for cmd in pipeline_cmds:
+                if Path(cmd[1]).exists():
+                    subprocess.run(cmd, check=False)
+    finally:
+        try:
+            fcntl.flock(lock_fp, fcntl.LOCK_UN)
+            lock_fp.close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
