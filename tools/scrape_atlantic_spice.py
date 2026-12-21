@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """
-tools/scrape_atlantic_spice.py (v3.4 — Ingest Hygiene + Universal SP-API UPC Hook + Keepa 20/min Pacing)
----------------------------------------------------------------------------------------------------------
+tools/scrape_atlantic_spice.py (v3.6 — MPN-First + 15% COGS Guard + Smart SP-API Hook + Keepa 20/min Pacing)
+-------------------------------------------------------------------------------------------------------------
 - Authenticates to Atlantic Spice Co. (`atlanticspice.com`) using universal `DISTRIBUTOR_USER` and
   `DISTRIBUTOR_PASS` environment variables (with optional `ATLANTIC_USER` / `ATLANTIC_PASS` fallback).
+- Policy aligned with v3.3 matcher & v20.86 sheet pusher:
+  * UPC is a BONUS (`[HAS UPC]`), NOT a requirement for Atlantic Spice — rows pass via MPN/SKU (`[ORDER BY MPN]`).
+  * Hard `COGS / Buy Box >= 15%` guard routes sub-15% anomalies to `QUARANTINED_PACK_CHECK`.
 - Harvests product URLs from `atlanticspice.com/sitemap.xml` with 3rd-party marketplace restriction
   filtering, runs `clean_title()` (`html.unescape()` + shipping-warning stripping), merges with
   existing indexed records, and writes canonical CSV/Parquet files.
-- Routes `requests.Session` through `RESIDENTIAL_PROXY` if set (runs directly from Railway when unset,
-  since `atlanticspice.com` returns HTTP 200).
-- Runs Keepa Reverse-Discovery tuned for a 20 tokens/min bucket (`perPage=100`, `tokensLeft <= 5`,
-  `time.sleep(15)`) and automatically triggers zero-Gemini `tools/spapi_upc_matcher.py --vendors "ATLANTIC SPICE"`
-  before `auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py`.
+- Routes `requests.Session` through `RESIDENTIAL_PROXY` if set (runs directly from Railway when unset).
+- Smart SP-API hook: only triggers `spapi_upc_matcher.py` when UPCs actually exist, then
+  `auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py`.
 """
 
 import argparse
@@ -50,6 +51,7 @@ VENDOR_NAME = "ATLANTIC SPICE"
 MIN_VERIFIED_VELOCITY = 30
 MIN_VERIFIED_NET_PROFIT = 2.50
 MIN_VERIFIED_PROFIT_POOL = 100.00
+MIN_VERIFIED_COGS_RATIO = float(os.getenv("MIN_VERIFIED_COGS_RATIO", "0.15"))
 
 logging.basicConfig(
     level=logging.INFO,
@@ -171,7 +173,7 @@ def get_requests_proxies() -> Optional[Dict[str, str]]:
 
 
 def clean_title(text: Any) -> str:
-    """v3.4 ingest hygiene: unescape HTML entities and strip glued shipping warnings."""
+    """Ingest hygiene: unescape HTML entities and strip glued shipping warnings."""
     t = html.unescape(str(text or ""))
     t = re.sub(r"May melt during shipment.*$", "", t, flags=re.IGNORECASE)
     t = re.sub(r"Ships? (?:in|from) (?:cool|cold|refrigerated).*$", "", t, flags=re.IGNORECASE)
@@ -411,6 +413,7 @@ def parse_product_page(
         "upc": clean_upc,
         "upc_gtin14": gtin14,
         "gtin14": gtin14,
+        "order_method": "HAS_UPC" if clean_upc else "ORDER_BY_MPN",
         "title": title[:180],
         "wholesale_cost": unit_cogs,
         "unit_cost": unit_cogs,
@@ -493,6 +496,7 @@ def match_catalog_against_candidate_cache(
 
         pack_mult = max(1, int(amz_pack or 1))
         landed_cogs = round(float(rec["wholesale_cost"]) * pack_mult, 2)
+        cogs_ratio = landed_cogs / bb if bb > 0 else 0.0
         r_pct = float(ref_pct or 0.15)
         f_fee = float(fba_fee or 4.50)
         net_profit = round(bb - (bb * r_pct) - f_fee - landed_cogs, 2)
@@ -505,9 +509,16 @@ def match_catalog_against_candidate_cache(
             continue
 
         seen_asins.add(asin)
+        final_upc = u or normalize_upc(amz_upc)
+        order_tag = "[HAS UPC]" if final_upc else "[ORDER BY MPN]"
         is_exact = bool(u and u in by_upc)
-        status = "ACTIVE" if (is_exact and roi_pct <= 150.0) else "MANUAL_REVIEW"
-        tier = "[VERIFIED WHOLESALE]" if is_exact else "[CATALOG TITLE MATCH]"
+
+        if cogs_ratio < MIN_VERIFIED_COGS_RATIO:
+            status = "QUARANTINED_PACK_CHECK"
+            tier = "[QUARANTINED — SUB-15% COGS]"
+        else:
+            status = "ACTIVE" if (is_exact and roi_pct <= 150.0) else "MANUAL_REVIEW"
+            tier = "[VERIFIED WHOLESALE]" if is_exact else "[CATALOG TITLE MATCH]"
 
         lead = {
             "asin": asin,
@@ -516,7 +527,7 @@ def match_catalog_against_candidate_cache(
             "vendor": VENDOR_NAME,
             "confidence_tier": tier,
             "mpn": rec["mpn"],
-            "upc": u or amz_upc or "",
+            "upc": final_upc,
             "wholesale_cost": landed_cogs,
             "buy_box_price": bb,
             "net_profit": net_profit,
@@ -526,7 +537,7 @@ def match_catalog_against_candidate_cache(
             "sales_rank": int(bsr or 0),
             "direct_url": rec["direct_url"],
             "status": status,
-            "notes": f"Atlantic Spice COGS ${landed_cogs:.2f} ({roi_pct:.1f}% ROI) | Your Pool ${your_pool:.2f}/mo | {rec['direct_url']}",
+            "notes": f"{order_tag} Atlantic Spice COGS ${landed_cogs:.2f} ({roi_pct:.1f}% ROI) | Your Pool ${your_pool:.2f}/mo | {rec['direct_url']}",
         }
         matched_leads.append(lead)
 
@@ -714,6 +725,7 @@ def run_atlantic_keepa_finder(blocked: Set[str], blocked_multi: List[str], pages
                 continue
 
             landed_cogs = round(bb * 0.45, 2)
+            cogs_ratio = landed_cogs / bb if bb > 0 else 0.0
             ref_fee = round(bb * 0.15, 2)
             fba_c = (prod.get("fbaFees") or {}).get("pickAndPackFee") or 0
             base_fba = round(fba_c / 100.0, 2) if fba_c > 0 else round(min(6.75, max(3.68, bb * 0.15)), 2)
@@ -730,6 +742,14 @@ def run_atlantic_keepa_finder(blocked: Set[str], blocked_multi: List[str], pages
 
             lookup = mpn or upc or title[:45]
             as_url = f"{BASE_URL}/search.asp?keyword={urllib.parse.quote_plus(lookup)}"
+            order_tag = "[HAS UPC]" if upc else "[ORDER BY MPN]"
+            if cogs_ratio < MIN_VERIFIED_COGS_RATIO:
+                lead_status = "QUARANTINED_PACK_CHECK"
+                conf_tier = "[QUARANTINED — SUB-15% COGS]"
+            else:
+                lead_status = "MANUAL_REVIEW"
+                conf_tier = "[KEEPA BULK DISCOVERY]"
+
             qualified.append({
                 "asin": asin,
                 "title": title,
@@ -742,12 +762,12 @@ def run_atlantic_keepa_finder(blocked: Set[str], blocked_multi: List[str], pages
                 "roi_pct": roi_pct,
                 "monthly_profit_pool": monthly_pool,
                 "vendor": VENDOR_NAME,
-                "confidence_tier": "[KEEPA BULK DISCOVERY]",
-                "status": "MANUAL_REVIEW",
+                "confidence_tier": conf_tier,
+                "status": lead_status,
                 "mpn": mpn,
                 "upc": upc,
                 "direct_url": as_url,
-                "notes": f"Est. Wholesale COGS ${landed_cogs:.2f} (Verify Atlantic Spice Bulk Quote) | UPC: {upc or 'N/A'} | {as_url}",
+                "notes": f"{order_tag} Est. Wholesale COGS ${landed_cogs:.2f} (Verify Atlantic Spice Bulk Quote) | UPC: {upc or 'N/A'} | {as_url}",
             })
         time.sleep(1.5)
 
@@ -805,6 +825,7 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
 
         now_iso = datetime.now(timezone.utc).isoformat()
         inserted = 0
+        backfilled_upcs = 0
         for r in records:
             mpn = str(r.get("mpn") or "").strip().upper()
             raw_upc = normalize_upc(r.get("upc"))
@@ -830,8 +851,18 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
             ))
             inserted += cur.rowcount
 
+            if cur.rowcount == 0 and raw_upc:
+                upd = cur.execute("""
+                    UPDATE catalog_ingest_queue
+                    SET raw_upc = ?, updated_at = ?
+                    WHERE vendor = ? AND gtin14 = ? AND (raw_upc IS NULL OR LENGTH(TRIM(raw_upc)) < 11)
+                """, (raw_upc, now_iso, VENDOR_NAME, gtin14))
+                backfilled_upcs += upd.rowcount
+
         conn.commit()
         conn.close()
+        if backfilled_upcs:
+            logger.info("Backfilled %d missing raw_upc values into existing Atlantic Spice queue rows.", backfilled_upcs)
         return inserted
     except Exception as exc:
         logger.warning(f"SQLite catalog_ingest_queue registration skipped: {exc}")
@@ -867,17 +898,18 @@ def run_atlantic_spice_ingestion(
     freight_per_unit: float = 0.65,
     delay_sec: float = 0.4,
     keepa_pages: int = 3,
-) -> int:
+    skip_pipeline: bool = False,
+) -> Tuple[int, bool]:
     lock_fp = open(SCRAPER_LOCK, "w")
     try:
         fcntl.flock(lock_fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         logger.info("Another AtlanticSpiceScraper instance is already active; skipping.")
         lock_fp.close()
-        return 0
+        return 0, False
 
     try:
-        logger.info(f"Fetching Atlantic Spice sitemap (v3.4): {SITEMAP_URL}")
+        logger.info(f"Fetching Atlantic Spice sitemap (v3.6): {SITEMAP_URL}")
         session = create_atlantic_session()
         blocked_brands, blocked_multi = load_blocked_brands()
 
@@ -923,14 +955,24 @@ def run_atlantic_spice_ingestion(
             except Exception:
                 pass
 
+        has_any_upc = any(bool(normalize_upc(r.get("upc"))) for r in approved_records)
+        if skip_pipeline:
+            logger.info("--skip-pipeline enabled; exiting after enqueue.")
+            return len(approved_records), has_any_upc
+
         cache_leads = match_catalog_against_candidate_cache(approved_records, blocked_brands, blocked_multi)
         keepa_leads = run_atlantic_keepa_finder(blocked_brands, blocked_multi, pages=keepa_pages)
         all_leads = cache_leads + keepa_leads
-        if all_leads:
-            post_leads_safe(all_leads)
-            logger.info(f"Saved & synced {len(all_leads)} Atlantic Spice leads ({len(cache_leads)} catalog matches + {len(keepa_leads)} Keepa discoveries).")
+        to_push = [l for l in all_leads if l.get("status") != "QUARANTINED_PACK_CHECK"]
+        if to_push:
+            post_leads_safe(to_push)
+            logger.info(
+                f"Saved & synced {len(to_push)} Atlantic Spice leads "
+                f"({len(cache_leads)} catalog matches + {len(keepa_leads)} Keepa discoveries | "
+                f"{len(all_leads) - len(to_push)} quarantined)."
+            )
 
-        return len(approved_records) + len(all_leads)
+        return len(approved_records) + len(all_leads), has_any_upc
     finally:
         try:
             fcntl.flock(lock_fp, fcntl.LOCK_UN)
@@ -939,21 +981,21 @@ def run_atlantic_spice_ingestion(
             pass
 
 
-def trigger_downstream_match_and_sync():
-    logger.info("Triggering universal SP-API UPC matcher, cross-catalog daemon, and Google Sheets sync for Atlantic Spice...")
-    for cmd in (
-        # 1. Zero-Gemini universal SP-API UPC batch matcher scoped to ATLANTIC SPICE
-        [
+def trigger_downstream_match_and_sync(has_any_upc: bool = False):
+    logger.info("Triggering downstream matchers and Google Sheets sync for Atlantic Spice...")
+    pipeline_cmds: List[List[str]] = []
+    if has_any_upc:
+        pipeline_cmds.append([
             sys.executable,
             str(ROOT_DIR / "tools" / "spapi_upc_matcher.py"),
             "--vendors", VENDOR_NAME,
             "--max-rows", "5000",
-        ],
-        # 2. Cross-catalog matcher daemon fallback
+        ])
+    pipeline_cmds.extend([
         [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
-        # 3. Sheet sync
         [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
-    ):
+    ])
+    for cmd in pipeline_cmds:
         script_path = Path(cmd[1])
         if script_path.exists():
             logger.info(f"Running {script_path.name}...")
@@ -961,21 +1003,22 @@ def trigger_downstream_match_and_sync():
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Atlantic Spice Live Product Scraper + Title/Keepa Matcher v3.4")
+    parser = argparse.ArgumentParser(description="Atlantic Spice Live Product Scraper + Title/Keepa Matcher v3.6")
     parser.add_argument("--max-items", type=int, default=0, help="Max product pages to crawl (0 = all)")
     parser.add_argument("--freight-per-unit", type=float, default=0.65, help="Estimated inbound freight per unit")
     parser.add_argument("--delay", type=float, default=0.4, help="Delay in seconds between requests")
     parser.add_argument("--keepa-pages", type=int, default=3, help="Keepa Finder discovery pages")
     parser.add_argument("--run-pipeline", action="store_true", help="Run SP-API UPC matcher, daemon, and Google Sheets sync")
-    parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape/enqueue (skip matcher & sheet sync)")
+    parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape/enqueue (skip Keepa/matcher/sheet sync)")
     args = parser.parse_args()
 
-    count = run_atlantic_spice_ingestion(
+    count, has_upcs = run_atlantic_spice_ingestion(
         max_items=args.max_items,
         freight_per_unit=args.freight_per_unit,
         delay_sec=args.delay,
         keepa_pages=args.keepa_pages,
+        skip_pipeline=args.skip_pipeline,
     )
     if not args.skip_pipeline and (args.run_pipeline or count > 0):
-        trigger_downstream_match_and_sync()
+        trigger_downstream_match_and_sync(has_any_upc=has_upcs)
     sys.exit(0)
