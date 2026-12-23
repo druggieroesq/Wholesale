@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
-tools/auto_cross_catalog_matcher_daemon.py (v3.3 — Deduped Catalogs + MPN-First Non-BCI + Keepa 429 Guard)
------------------------------------------------------------------------------------------------------------
+tools/auto_cross_catalog_matcher_daemon.py (v3.4 — Wawak/WeinersLtd Aliases + Full Preserved Statuses)
+---------------------------------------------------------------------------------------------------------
 Universal Cross-Catalog Matcher & Keepa Hydration Daemon:
 - Dynamically loads normalized distributor catalogs from data/catalogs/wholesale_catalogs/indexed/
   (*.parquet / *.csv), skipping Zoro, Midland Metal, and older short-name duplicate Parquet files.
+- Adds WAWAK and WEINERS LTD to VENDOR_ALIASES and LOW_VELOCITY_PRUNED to PRESERVED_STATUSES.
 - Policy split:
-  * BCI: requires valid UPC/GTIN + COGS/Buy Box >= 15% to promote to ACTIVE (otherwise QUARANTINED_MISSING_UPC).
-  * All other distributors (JB Tools, Atlantic Spice, LollicupStore, Ferguson, Marlo, Frontier, etc.):
+  - BCI: requires valid UPC/GTIN + COGS/Buy Box >= 15% to promote to ACTIVE (otherwise QUARANTINED_MISSING_UPC).
+  - All other distributors (JB Tools, Atlantic Spice, LollicupStore, Ferguson, Marlo, Frontier, Wawak, WeinersLtd, etc.):
     UPC is a BONUS (`[HAS UPC]`), NOT a requirement — rows pass via MPN/SKU (`[ORDER BY MPN]`)
     as long as COGS/Buy Box >= 15% and profit/velocity floors are met.
 - Hydrates staged `NEEDS_KEEPA_HYDRATION` rows in batches of 100 via Keepa API with clean 429 early-exit.
@@ -99,6 +100,10 @@ VENDOR_ALIASES: Dict[str, str] = {
     "FERGUSON": "FERGUSON",
     "GRAINGER": "GRAINGER",
     "BCI": "BCI",
+    "WAWAK": "WAWAK",
+    "WEINERS": "WEINERS LTD",
+    "WEINERSLTD": "WEINERS LTD",
+    "WEINERS LTD": "WEINERS LTD",
 }
 
 EXCLUDED_VENDORS = ("ZORO", "MIDLAND")
@@ -120,6 +125,7 @@ PRESERVED_STATUSES: Tuple[str, ...] = (
     "PAUSED_VENDOR",
     "BCI_RESTRICTED",
     "BCI_OOS_DISCONTINUED",
+    "LOW_VELOCITY_PRUNED",
     "QUARANTINED_PACK_CHECK",
     "QUARANTINED_MISSING_UPC",
     "DISMISSED",
@@ -903,7 +909,7 @@ def run_cross_catalog_match() -> int:
 
 
 def run_daemon(interval_seconds: int = 1800) -> None:
-    logger.info(f"Auto Cross-Catalog Matcher & Hydrator Daemon v3.3 ACTIVE (interval: {interval_seconds}s)...")
+    logger.info(f"Auto Cross-Catalog Matcher & Hydrator Daemon v3.4 ACTIVE (interval: {interval_seconds}s)...")
     while True:
         try:
             run_cross_catalog_match()
@@ -916,7 +922,7 @@ def run_daemon(interval_seconds: int = 1800) -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Universal Cross-Catalog Matcher & Keepa Hydrator Daemon v3.3")
+    parser = argparse.ArgumentParser(description="Universal Cross-Catalog Matcher & Keepa Hydrator Daemon v3.4")
     parser.add_argument("--run-once", action="store_true", help="Run a single match + hydration pass and exit")
     parser.add_argument("--interval", type=int, default=1800, help="Loop interval in seconds")
     args = parser.parse_args()
