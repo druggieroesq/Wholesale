@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Universal Direct SP-API UPC Batch Matcher (v1.1)
+Universal Direct SP-API UPC Batch Matcher (v1.2)
 GitHub path: tools/spapi_upc_matcher.py
 
 Zero Gemini API calls — bypasses the 500/day Free Tier quota completely by
@@ -8,15 +8,11 @@ batching up to 20 normalized 12-digit UPCs per SP-API Catalog Items v2022-04-01
 request, applying a title-token sanity guardrail to block cross-brand UPC
 collisions, and writing verified ASINs straight to catalog_ingest_queue.
 
-v1.1:
-- Accepts both space-separated and comma-separated --vendors lists.
-- Permanently excludes Zoro rows from matching.
-
-Usage:
-    python3 -u tools/spapi_upc_matcher.py --vendors "FRONTIER CO-OP" --max-rows 8500
-    python3 -u tools/spapi_upc_matcher.py --vendors "JB TOOLS" "ATLANTIC SPICE" --max-rows 5000
-    python3 -u tools/spapi_upc_matcher.py --vendors "JB TOOLS,ATLANTIC SPICE" --max-rows 5000
-    python3 -u tools/spapi_upc_matcher.py --all-vendors --max-rows 10000
+v1.2 Fixes:
+- Makes --vendors / --all-vendors optional (defaults to all vendors when omitted),
+  so orchestrated calls like `spapi_upc_matcher.py --max-rows 15000` succeed cleanly.
+- Retries HTTP 429 / 403 on the same batch (up to 4 attempts) instead of skipping 20 UPCs.
+- Keeps Zoro permanently excluded and supports space- or comma-separated --vendors.
 """
 
 import argparse
@@ -167,7 +163,7 @@ def run_upc_matcher(
         return 0, 0
 
     token = get_spapi_access_token()
-    headers = {"x-amz-access-token": token, "User-Agent": "UniversalSpapiUPCMatcher/1.1"}
+    headers = {"x-amz-access-token": token, "User-Agent": "UniversalSpapiUPCMatcher/1.2"}
 
     matched_total = 0
     checked_total = 0
@@ -211,26 +207,39 @@ def run_upc_matcher(
             "pageSize": 20,
         }
 
-        try:
-            resp = requests.get(
-                f"{SPAPI_HOST}/catalog/2022-04-01/items",
-                headers=headers,
-                params=params,
-                timeout=25,
-            )
-            if resp.status_code == 429:
-                logger.warning("SP-API 429 rate limit; sleeping 3s...")
-                time.sleep(3.0)
-                continue
-            if resp.status_code == 403:
-                token = get_spapi_access_token()
-                headers["x-amz-access-token"] = token
-                continue
-            if resp.status_code != 200:
-                logger.warning(f"SP-API HTTP {resp.status_code}: {resp.text[:160]}")
-                time.sleep(1.0)
-                continue
+        resp = None
+        for attempt in range(1, 5):
+            try:
+                r = requests.get(
+                    f"{SPAPI_HOST}/catalog/2022-04-01/items",
+                    headers=headers,
+                    params=params,
+                    timeout=25,
+                )
+                if r.status_code == 429:
+                    wait_s = 2.5 * attempt
+                    logger.warning(f"SP-API 429 rate limit (attempt {attempt}/4); sleeping {wait_s:.1f}s...")
+                    time.sleep(wait_s)
+                    continue
+                if r.status_code == 403:
+                    logger.warning("SP-API 403; refreshing LWA token...")
+                    token = get_spapi_access_token()
+                    headers["x-amz-access-token"] = token
+                    time.sleep(1.0)
+                    continue
+                resp = r
+                break
+            except Exception as exc:
+                logger.warning(f"Batch request error (attempt {attempt}/4): {exc}")
+                time.sleep(2.0 * attempt)
 
+        if resp is None or resp.status_code != 200:
+            code = resp.status_code if resp is not None else "NO_RESPONSE"
+            logger.warning(f"Skipping batch after retries (HTTP {code}).")
+            time.sleep(1.0)
+            continue
+
+        try:
             items = resp.json().get("items", [])
             hit_rids: Set[int] = set()
 
@@ -290,7 +299,7 @@ def run_upc_matcher(
                 logger.info(f"Progress: checked={checked_total}/{len(rows)} | matched={matched_total}")
             time.sleep(sleep_sec)
         except Exception as exc:
-            logger.error(f"Batch error: {exc}")
+            logger.error(f"Batch parse/write error: {exc}")
             time.sleep(2.0)
 
     conn.close()
@@ -301,8 +310,8 @@ def run_upc_matcher(
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Universal Direct SP-API UPC Batch Matcher v1.1")
-    group = parser.add_mutually_exclusive_group(required=True)
+    parser = argparse.ArgumentParser(description="Universal Direct SP-API UPC Batch Matcher v1.2")
+    group = parser.add_mutually_exclusive_group(required=False)
     group.add_argument(
         "--vendors",
         nargs="+",
@@ -311,7 +320,7 @@ def parse_args() -> argparse.Namespace:
     group.add_argument(
         "--all-vendors",
         action="store_true",
-        help="Scan unchecked UPCs across all vendors in catalog_ingest_queue",
+        help="Scan unchecked UPCs across all vendors in catalog_ingest_queue (default if omitted)",
     )
     parser.add_argument("--max-rows", type=int, default=8500, help="Max unchecked rows to scan (default: 8500)")
     parser.add_argument("--batch-size", type=int, default=20, help="UPCs per SP-API request (max 20)")
@@ -323,7 +332,7 @@ def parse_args() -> argparse.Namespace:
 if __name__ == "__main__":
     args = parse_args()
     run_upc_matcher(
-        vendors=None if args.all_vendors else args.vendors,
+        vendors=None if (args.all_vendors or not args.vendors) else args.vendors,
         max_rows=args.max_rows,
         batch_size=args.batch_size,
         sleep_sec=args.sleep_sec,
