@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
-tools/multipack_reverse_upc_hunter.py (v3.2 — Zero-Zoro + Pack-Check Guard + Status Preservation + Ingest Hygiene)
---------------------------------------------------------------------------------------------------------------------
+tools/multipack_reverse_upc_hunter.py (v3.3 — Wawak/WeinersLtd + Zero-Zoro/Midland + 30 u/mo Fallback + Status Preservation)
+-------------------------------------------------------------------------------------------------------------------------------
 Reverse-queries Keepa for verified catalog UPCs/GTINs AND hydrates staged real-catalog ASIN
 matches (`verified_deals.status = 'NEEDS_KEEPA_HYDRATION'`) across all active distributors:
-1. Permanently excludes Zoro from vendor mapping and catalog scanning.
-2. Hard-quarantines Sub-15% COGS / Pack-Check mismatches as `QUARANTINED_PACK_CHECK` instead of `ACTIVE`.
-3. Preserves terminal/audit statuses (`REJECTED`, `ZORO_PAUSED`, `BLOCKED_IP_BRAND`, `BCI_RESTRICTED`,
-   `BCI_OOS_DISCONTINUED`) on `ON CONFLICT(asin) DO UPDATE`.
-4. Queries SQLite `catalog_ingest_queue` (`keepa_checked = 0` rows) and indexed `.parquet` / `.csv` / `.xlsx`
-   catalogs in `data/catalogs/wholesale_catalogs/indexed/`.
+1. Permanently excludes Zoro and parked Midland Metal from vendor mapping and catalog scanning.
+2. Adds Wawak and WeinersLtd to `VENDOR_CANONICAL_MAP` and `detect_vendor()`.
+3. Aligns fallback thresholds to `30 u/mo`, `$2.50/u`, `$100.00/mo` pool (matching v3.6 scrapers).
+4. Hard-quarantines Sub-15% COGS / Pack-Check mismatches as `QUARANTINED_PACK_CHECK` instead of `ACTIVE`.
+5. Preserves terminal/audit statuses (`REJECTED`, `ZORO_PAUSED`, `BLOCKED_IP_BRAND`, `BCI_RESTRICTED`,
+   `BCI_OOS_DISCONTINUED`, `LOW_VELOCITY_PRUNED`, `DISMISSED`) on `ON CONFLICT(asin) DO UPDATE`.
 """
 
 import argparse
@@ -41,9 +41,9 @@ load_dotenv(ROOT_DIR / ".env", override=True)
 try:
     from config import MIN_MONTHLY_VELOCITY, MIN_MONTHLY_PROFIT_POOL, MIN_UNIT_NET_PROFIT
 except Exception:
-    MIN_MONTHLY_VELOCITY = 60
-    MIN_MONTHLY_PROFIT_POOL = 500.00
-    MIN_UNIT_NET_PROFIT = 3.00
+    MIN_MONTHLY_VELOCITY = 30
+    MIN_MONTHLY_PROFIT_POOL = 100.00
+    MIN_UNIT_NET_PROFIT = 2.50
 
 MIN_VERIFIED_COGS_RATIO = float(os.getenv("MIN_VERIFIED_COGS_RATIO", "0.15"))
 
@@ -117,8 +117,6 @@ VENDOR_CANONICAL_MAP = {
     "FRONTIER CO-OP": "Frontier Co-op",
     "FRONTIER": "Frontier Co-op",
     "GRAINGER": "Grainger",
-    "MIDLAND METAL": "Midland Metal",
-    "MIDLAND": "Midland Metal",
     "GLOBAL INDUSTRIAL": "Global Industrial",
     "GLOBAL": "Global Industrial",
     "MSC DIRECT": "MSC Direct",
@@ -128,6 +126,10 @@ VENDOR_CANONICAL_MAP = {
     "IMPERIAL DADE": "Imperial Dade",
     "CLEARBRAND": "Clearbrand",
     "LOLLICUPSTORE": "LollicupStore",
+    "WAWAK": "Wawak",
+    "WEINERS": "WeinersLtd",
+    "WEINERSLTD": "WeinersLtd",
+    "WEINERS LTD": "WeinersLtd",
 }
 
 PRESERVED_STATUSES = (
@@ -136,6 +138,7 @@ PRESERVED_STATUSES = (
     "BLOCKED_IP_BRAND",
     "BCI_RESTRICTED",
     "BCI_OOS_DISCONTINUED",
+    "LOW_VELOCITY_PRUNED",
     "DISMISSED",
 )
 
@@ -148,7 +151,7 @@ def clean_title(text: Any) -> str:
 
 def canonical_vendor_name(raw_v: str) -> str:
     key = re.sub(r"\s+", " ", str(raw_v or "").upper().replace("_", " ")).strip()
-    if "ZORO" in key:
+    if "ZORO" in key or "MIDLAND" in key:
         return ""
     return VENDOR_CANONICAL_MAP.get(key, str(raw_v or "").strip())
 
@@ -230,7 +233,7 @@ def extract_pack_qty(title: str) -> int:
 def detect_vendor(filepath: Path) -> str:
     fn = filepath.name.lower()
     full = str(filepath).lower()
-    if "zoro" in fn:
+    if "zoro" in fn or "midland" in fn:
         return ""
     if "atlantic" in fn:
         return "Atlantic Spice"
@@ -248,8 +251,6 @@ def detect_vendor(filepath: Path) -> str:
         return "Motion Industries"
     if "msc" in fn:
         return "MSC Direct"
-    if "midland" in fn:
-        return "Midland Metal"
     if "global" in fn:
         return "Global Industrial"
     if "imperial" in fn:
@@ -258,6 +259,10 @@ def detect_vendor(filepath: Path) -> str:
         return "Clearbrand"
     if "lollicup" in fn:
         return "LollicupStore"
+    if "wawak" in fn:
+        return "Wawak"
+    if "weiners" in fn:
+        return "WeinersLtd"
     if fn.startswith("jb_") or "jb_tool" in fn or "jbtool" in fn or "/jb/" in full:
         return "JB Tools"
     if "petedge" in fn or "pet_edge" in fn:
@@ -316,6 +321,7 @@ def hydrate_staged_verified_deals(conn: sqlite3.Connection, max_asins: int = 250
         WHERE status = 'NEEDS_KEEPA_HYDRATION'
           AND COALESCE(wholesale_cost, 0) > 0.25
           AND UPPER(COALESCE(vendor, '')) NOT LIKE '%ZORO%'
+          AND UPPER(COALESCE(vendor, '')) NOT LIKE '%MIDLAND%'
         LIMIT ?
     """, (max_asins,)).fetchall()
     if not rows:
@@ -405,6 +411,7 @@ def load_queue_upcs(
                 WHERE COALESCE(keepa_checked, 0) = 0
                   AND wholesale_cost > 0.15
                   AND UPPER(COALESCE(vendor, '')) NOT LIKE '%ZORO%'
+                  AND UPPER(COALESCE(vendor, '')) NOT LIKE '%MIDLAND%'
                 ORDER BY id DESC
             """).fetchall()
 
@@ -457,7 +464,7 @@ def load_target_catalog_upcs(
 
         for f in files:
             fn_low = str(f).lower()
-            if any(skip in fn_low for skip in ("contour", "restricted_skipped", "zoro")):
+            if any(skip in fn_low for skip in ("contour", "restricted_skipped", "zoro", "midland")):
                 continue
             vendor = detect_vendor(f)
             if not vendor or vendor not in allowed_vendors or vendor_counts.get(vendor, 0) >= max_per_vendor:
@@ -809,7 +816,7 @@ def run_multipack_reverse_hunt(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Reverse UPC Keepa Hydrator for Indexed Distributor Catalogs v3.2")
+    parser = argparse.ArgumentParser(description="Reverse UPC Keepa Hydrator for Indexed Distributor Catalogs v3.3")
     parser.add_argument("--vendors", type=str, default="", help="Comma-separated vendors")
     parser.add_argument("--max-per-vendor", type=int, default=25000, help="Max UPCs per vendor to query")
     parser.add_argument("--include-speculative-brands", action="store_true")
