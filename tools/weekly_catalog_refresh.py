@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
 """
-tools/weekly_catalog_refresh.py (v3.5 — 2026.12.17 Dict Schema Preservation + BCI Vendor # Shield + distributor_restricted_brands + Single-Instance Guards)
-----------------------------------------------------------------------------------------------------------
+tools/weekly_catalog_refresh.py (v3.6 — Serialized Pipeline + Wawak/WeinersLtd + Midland Parked + 30 u/mo Fallback)
+--------------------------------------------------------------------------------------------------------------------
 Weekly Catalog Refresh Scheduler & Overnight Automation Bootstrapper.
 Runs alongside master_orchestrator.py via:
   python3 -u tools/weekly_catalog_refresh.py & python -u master_orchestrator.py
 
-Upgrades in v3.5:
-- Preserves the full `2026.12.17` dictionary schema of `ip_blocklist.json` (version, matching_mode,
-  all 217 `bci_restricted_vendor_numbers`, and structured `{brand, reason, status}` entries).
-- Safely normalizes mixed str/dict entries and ensures the 8 BCI-restricted brand aliases
-  (`AQUEON`, `EARTHBATH`, `FOUR PAWS`, `FOX FARM`, `FOXFARM`, `WEE WEE`, `WEE-WEE`, `ZYMOX`)
-  remain permanently blocked on every 30-minute sync cycle.
-- Seeds `distributor_restricted_brands` and enforces `BCI_RESTRICTED` / `BCI_OOS_DISCONTINUED`
-  in SQLite `verified_deals` inside `run_startup_db_hygiene()`.
-- Keeps MIN_MONTHLY_VELOCITY (60 u/mo), MIN_UNIT_NET_PROFIT ($3.00/u), MIN_MONTHLY_PROFIT_POOL
-  ($500.00/mo), and `/proc` single-instance guards from v3.4.
+Upgrades in v3.6:
+- Passes `--skip-pipeline` to individual scrapers/ingestors and runs ONE clean serialized
+  downstream chain (`spapi_upc_matcher.py` -> `auto_cross_catalog_matcher_daemon.py --run-once`
+  -> `multipack_reverse_upc_hunter.py` -> `verify_catalog_match_integrity.py`
+  -> `push_full_backlog_to_sheet.py`) after the sweep completes.
+- Adds `scrape_wawak.py` and `scrape_weinersltd.py` to `SCRIPT_ARGS_MAP` and UPC hunter list.
+- Parks `scrape_midland_metal.py` in `SKIP_SCRIPTS` (pending approval) and drops legacy `Zoro`.
+- Aligns fallback thresholds to `30 u/mo`, `$2.50/u`, `$100.00/mo` pool so startup DB hygiene
+  doesn't prune valid v3.6 leads.
+- Preserves the full `2026.12.17` dict schema of `ip_blocklist.json`, all 217 BCI vendor IDs,
+  and `/proc` single-instance guards from v3.5.
 """
 import fcntl
 import glob
@@ -44,9 +45,9 @@ if str(ROOT_DIR) not in sys.path:
 try:
     from config import MIN_MONTHLY_VELOCITY, MIN_MONTHLY_PROFIT_POOL, MIN_UNIT_NET_PROFIT
 except Exception:
-    MIN_MONTHLY_VELOCITY = 60
-    MIN_MONTHLY_PROFIT_POOL = 500.00
-    MIN_UNIT_NET_PROFIT = 3.00
+    MIN_MONTHLY_VELOCITY = 30
+    MIN_MONTHLY_PROFIT_POOL = 100.00
+    MIN_UNIT_NET_PROFIT = 2.50
 
 DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data"))
 if not DATA_DIR.exists():
@@ -98,26 +99,31 @@ BCI_MISSING_BRANDS: List[Tuple[str, str]] = [
 
 SKIP_SCRIPTS = {
     "scrape_template.py",
-    "scrape_contarmarket_deals.py",  # superseded by import_contarmarket_catalog.py unless explicitly run
+    "scrape_midland_metal.py",       # Parked pending distributor approval
+    "scrape_contarmarket_deals.py",  # Superseded by import_contarmarket_catalog.py unless explicitly run
 }
 
-# Custom CLI arguments for v3.0+ scrapers so each run chains UPC/MPN hydration cleanly
+# Custom CLI arguments for v3.6+ scrapers (`--skip-pipeline` prevents redundant per-vendor sync storms)
 SCRIPT_ARGS_MAP: Dict[str, List[str]] = {
-    "scrape_petedge.py": ["--max-items", "4000"],
-    "scrape_fastenal_deals.py": ["--max-pages", "4", "--keepa-pages", "2"],
-    "scrape_ferguson_deals.py": ["--max-pages", "3", "--pages", "2", "--run-upc-hunter"],
-    "scrape_marlo_beauty.py": ["--max-items", "3000"],
-    "scrape_atlantic_spice.py": ["--max-items", "3000"],
-    "scrape_jb_tools.py": ["--max-items", "15000", "--run-upc-hunter"],
-    "scrape_prime_national.py": ["--max-pages", "3", "--pages", "2", "--run-upc-hunter"],
-    "scrape_zoro_deals.py": ["--pages", "2", "--verify-live"],
-    "scrape_midland_metal.py": ["--max-items", "3000", "--max-pages", "8"],
-    "scrape_global_industrial.py": ["--max-items", "3000", "--max-pages", "4"],
-    "scrape_msc_direct.py": ["--max-items", "3000", "--max-pages", "4"],
-    "scrape_motion_industries.py": ["--max-items", "3000", "--max-pages", "4"],
-    "scrape_imperial_dade.py": ["--max-items", "3000", "--max-pages", "4"],
-    "scrape_clearbrand.py": ["--max-items", "3000", "--max-pages", "4"],
-    "scrape_lollicupstore.py": ["--max-items", "4000"],
+    "scrape_petedge.py": ["--max-items", "4000", "--skip-pipeline"],
+    "scrape_fastenal_deals.py": ["--max-pages", "4", "--keepa-pages", "2", "--skip-pipeline"],
+    "scrape_ferguson_deals.py": ["--max-pages", "3", "--pages", "2", "--skip-pipeline"],
+    "scrape_marlo_beauty.py": ["--max-items", "3000", "--skip-pipeline"],
+    "scrape_atlantic_spice.py": ["--max-items", "3000", "--skip-pipeline"],
+    "scrape_jb_tools.py": ["--max-items", "15000", "--skip-pipeline"],
+    "scrape_prime_national.py": ["--max-pages", "3", "--pages", "2", "--skip-pipeline"],
+    "scrape_global_industrial.py": ["--max-items", "3000", "--max-pages", "4", "--skip-pipeline"],
+    "scrape_msc_direct.py": ["--max-items", "3000", "--max-pages", "4", "--skip-pipeline"],
+    "scrape_motion_industries.py": ["--max-items", "3000", "--max-pages", "4", "--skip-pipeline"],
+    "scrape_imperial_dade.py": ["--max-items", "3000", "--max-pages", "4", "--skip-pipeline"],
+    "scrape_clearbrand.py": ["--max-items", "3000", "--max-pages", "4", "--skip-pipeline"],
+    "scrape_lollicupstore.py": ["--max-items", "4000", "--skip-pipeline"],
+    "scrape_wawak.py": ["--max-items", "4000", "--skip-pipeline"],
+    "scrape_weinersltd.py": ["--max-items", "4000", "--skip-pipeline"],
+    "ingest_frontier_catalog.py": ["--skip-pipeline"],
+    "ingest_affirma_catalog.py": ["--skip-pipeline"],
+    "ingest_bci_catalog.py": ["--skip-pipeline"],
+    "ingest_eedistribution_catalog.py": ["--skip-pipeline"],
 }
 
 
@@ -171,11 +177,10 @@ def run_startup_db_hygiene() -> None:
     One-time startup cleanup:
     - Ensures `distributor_restricted_brands` exists and seeds BCI-restricted brand names/aliases.
     - Marks matching active BCI deals as `BCI_RESTRICTED` and dead SKUs as `BCI_OOS_DISCONTINUED`.
-    - Preserves `UNMAPPED (NEEDS CATALOG MATCH)` leads so `Brand Opportunity Matrix` retains full
-      demand visibility, as well as all active catalog-backed distributors.
-    - Purges legacy speculative/modeled vendor estimates (`Est. MRO`, `Est. Tier COGS`, etc.).
-    - Prunes any active lead below MIN_MONTHLY_VELOCITY (60 u/mo), MIN_UNIT_NET_PROFIT ($3.00/u),
-      or MIN_MONTHLY_PROFIT_POOL ($500.00/mo on our competitive share) to `LOW_VELOCITY_PRUNED`.
+    - Preserves `UNMAPPED (NEEDS CATALOG MATCH)` leads and all active catalog-backed distributors.
+    - Purges legacy speculative/modeled vendor estimates.
+    - Prunes any active lead below MIN_MONTHLY_VELOCITY (30 u/mo), MIN_UNIT_NET_PROFIT ($2.50/u),
+      or MIN_MONTHLY_PROFIT_POOL ($100.00/mo on our competitive share) to `LOW_VELOCITY_PRUNED`.
     - Backfills direct_url search links across all B2B distributor portals.
     """
     db_file = Path(os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db")))
@@ -261,11 +266,10 @@ def run_startup_db_hygiene() -> None:
         url_backfills = [
             ("BCI", "https://www.bcidist.com/search?q=", "COALESCE(direct_url, '') = '' OR direct_url LIKE '%bci-distributors.com%'"),
             ("MSC DIRECT", "https://www.mscdirect.com/browse/tn?searchterm=", "COALESCE(direct_url, '') = ''"),
-            ("MIDLAND METAL", "https://www.midlandindustries.com/search?q=", "COALESCE(direct_url, '') = ''"),
             ("MOTION INDUSTRIES", "https://www.motion.com/products/search?q=", "COALESCE(direct_url, '') = ''"),
             ("IMPERIAL DADE", "https://www.imperialdade.com/search?q=", "COALESCE(direct_url, '') = ''"),
             ("GLOBAL INDUSTRIAL", "https://www.globalindustrial.com/searchResult?q=", "COALESCE(direct_url, '') = ''"),
-            ("CLEARBRAND", "https://www.clearbrand.com/search?q=", "COALESCE(direct_url, '') = ''"),
+            ("CLEARBRAND", "https://www.clearbranddistribution.com/product?asin=", "COALESCE(direct_url, '') = ''"),
             ("LOLLICUPSTORE", "https://lollicupstore.com/search?q=", "COALESCE(direct_url, '') = ''"),
         ]
         updated_counts: Dict[str, int] = {}
@@ -367,7 +371,6 @@ def sync_ip_blocklist() -> int:
                         b = norm_brand(entry["brand"])
                         if b:
                             existing = brands_by_name.get(b)
-                            # Preserve richer dict metadata (reason/status) if already present
                             if not existing or existing.get("reason") == "IP Blocklist":
                                 brands_by_name[b] = {
                                     "brand": b,
@@ -527,7 +530,8 @@ def start_background_daemons() -> None:
 def run_due_catalog_scripts() -> None:
     """
     Runs any scraper/ingestor script that has never run yet OR whose last run was >= 7 days ago.
-    Chains cross-catalog matching, UPC hydration, integrity check, and 75-row sheet push.
+    Passes `--skip-pipeline` to workers, then chains ONE clean serialized pipeline:
+    SP-API UPC Matcher -> Cross-Catalog Matcher -> UPC Hunter -> Integrity Check -> 75-row Sheet Push.
     """
     scripts = discover_catalog_scripts()
     if not scripts:
@@ -547,7 +551,7 @@ def run_due_catalog_scripts() -> None:
 
     logger.info("Executing %d due catalog scripts: %s", len(due_scripts), [s.name for s in due_scripts])
     for script in due_scripts:
-        extra_args = SCRIPT_ARGS_MAP.get(script.name, [])
+        extra_args = SCRIPT_ARGS_MAP.get(script.name, ["--skip-pipeline"])
         logger.info("Running catalog script: %s %s", script.name, " ".join(extra_args))
         try:
             subprocess.run(
@@ -563,7 +567,20 @@ def run_due_catalog_scripts() -> None:
 
     sync_incoming_catalogs()
 
-    # Run cross-catalog matcher immediately against all newly harvested catalogs
+    # 1. Universal SP-API UPC batch matcher across all queued UPC rows
+    spapi_matcher = TOOLS_DIR / "spapi_upc_matcher.py"
+    if spapi_matcher.exists() and not is_script_running("spapi_upc_matcher.py"):
+        logger.info("Running spapi_upc_matcher.py --max-rows 15000 after scraper sweep...")
+        try:
+            subprocess.run(
+                [sys.executable, "-u", str(spapi_matcher), "--max-rows", "15000"],
+                check=False,
+                timeout=1800,
+            )
+        except Exception as exc:
+            logger.error("spapi_upc_matcher.py error: %s", exc)
+
+    # 2. Cross-catalog matcher immediately against all newly harvested catalogs
     matcher = TOOLS_DIR / "auto_cross_catalog_matcher_daemon.py"
     if matcher.exists():
         logger.info("Running auto_cross_catalog_matcher_daemon.py --run-once after scraper sweep...")
@@ -572,6 +589,7 @@ def run_due_catalog_scripts() -> None:
         except Exception as exc:
             logger.error("auto_cross_catalog_matcher_daemon.py error: %s", exc)
 
+    # 3. Multipack reverse UPC hunter
     upc_hunter = TOOLS_DIR / "multipack_reverse_upc_hunter.py"
     if upc_hunter.exists():
         logger.info("Running multipack_reverse_upc_hunter.py across newly refreshed catalogs...")
@@ -582,7 +600,7 @@ def run_due_catalog_scripts() -> None:
                     "-u",
                     str(upc_hunter),
                     "--vendors",
-                    "PetEdge,Fastenal,Ferguson,Marlo Beauty Supply,Atlantic Spice,JB Tools,Prime National,Zoro,Contarmarket,BCI,Affirma,Midland Metal,Global Industrial,MSC Direct,Motion Industries,Imperial Dade,Clearbrand,LollicupStore",
+                    "PetEdge,Fastenal,Ferguson,Marlo Beauty Supply,Atlantic Spice,JB Tools,Prime National,Contarmarket,BCI,Affirma,Frontier Co-op,EE Distribution,Global Industrial,MSC Direct,Motion Industries,Imperial Dade,Clearbrand,LollicupStore,Wawak,WeinersLtd",
                 ],
                 check=False,
                 timeout=5400,
@@ -590,6 +608,7 @@ def run_due_catalog_scripts() -> None:
         except Exception as exc:
             logger.error("multipack_reverse_upc_hunter.py error: %s", exc)
 
+    # 4. Integrity check + 5. Sheet push
     run_match_integrity_verifier()
 
     backlog_script = TOOLS_DIR / "push_full_backlog_to_sheet.py"
@@ -619,8 +638,8 @@ def main() -> None:
 
     try:
         logger.info(
-            "Weekly Catalog Refresh Scheduler v3.5 active (2026.12.17 dict schema + BCI shield + "
-            "hard-coded >=%d u/mo & >=$%.0f/mo pool gate + single-instance guards).",
+            "Weekly Catalog Refresh Scheduler v3.6 active (2026.12.17 dict schema + BCI shield + "
+            ">=%.0f u/mo & >=$%.0f/mo pool gate + Wawak/WeinersLtd + --skip-pipeline workers).",
             int(MIN_MONTHLY_VELOCITY),
             float(MIN_MONTHLY_PROFIT_POOL),
         )
