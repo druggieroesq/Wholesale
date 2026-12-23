@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
-tools/push_full_backlog_to_sheet.py (v20.86 — Zero-Zoro/Midland + MPN-First Non-BCI + Ungated Normalization)
--------------------------------------------------------------------------------------------------------------
+tools/push_full_backlog_to_sheet.py (v20.87 — Wawak/WeinersLtd Tokens + Full Excluded Statuses)
+-------------------------------------------------------------------------------------------------
 Streams verified_deals and modeled candidate_cache leads to Google Sheets via Code.gs v20.83+:
 - Permanently excludes ZORO and MIDLAND METAL from VERIFIED_VENDOR_TOKENS and sheet pushes.
+- Adds WAWAK and WEINERS to VERIFIED_VENDOR_TOKENS & unmapped vendor suggestions.
+- Syncs EXCLUDED_STATUSES with BCI_RESTRICTED, BCI_OOS_DISCONTINUED, and LOW_VELOCITY_PRUNED.
 - Policy split:
-  * BCI: requires valid UPC/GTIN + COGS/Buy Box >= 15% (missing UPC -> QUARANTINED_MISSING_UPC in reverify_queue).
-  * All other active distributors: UPC is a BONUS (`[HAS UPC]`), NOT a requirement — rows pass via MPN/SKU
-    (`[ORDER BY MPN]`) as long as COGS/Buy Box >= 15%.
-- Normalizes `is_ungated` / `gating_status` to `"YES"` / `"NO"` so Apps Script `Ungated Ready` counts accurately.
-- Deduplicates repeated notes and preserves lock-free read-only SQLite collection + 75-row non-contending batching.
+  - BCI: requires valid UPC/GTIN + COGS/Buy Box >= 15% (missing UPC -> QUARANTINED_MISSING_UPC).
+  - All other active distributors: UPC is a BONUS (`[HAS UPC]`), NOT a requirement — rows pass
+    via MPN/SKU (`[ORDER BY MPN]`) as long as COGS/Buy Box >= 15%.
 """
 
 import argparse
@@ -49,6 +49,9 @@ WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
 EXCLUDED_STATUSES = (
     "REJECTED",
     "BLOCKED_IP_BRAND",
+    "BCI_RESTRICTED",
+    "BCI_OOS_DISCONTINUED",
+    "LOW_VELOCITY_PRUNED",
     "DISMISSED",
     "PRIVATE_LABEL_TRAP",
     "NO_CATALOG_MATCH",
@@ -69,7 +72,7 @@ VERIFIED_VENDOR_TOKENS = (
     "FRONTIER", "ATLANTIC", "JB TOOL", "JB", "PETEDGE",
     "GLOBAL INDUSTRIAL", "MARLO", "MSC", "FERGUSON",
     "FASTENAL", "IMPERIAL", "AFFIRMA", "CONTAR", "PRIME NATIONAL",
-    "LOLLICUP", "CLEARBRAND",
+    "LOLLICUP", "CLEARBRAND", "WAWAK", "WEINERS",
 )
 
 # Only these distributors require a valid UPC/GTIN to push to the sheet
@@ -136,6 +139,8 @@ def _suggest_vendor_for_unmapped(brand: str, category: str, title: str) -> str:
         ("FRONTIER CO-OP", ("ORGANIC", "BOTANICAL", "ESSENTIAL OIL", "BULK HERB")),
         ("MARLO BEAUTY SUPPLY", ("SHAMPOO", "CONDITIONER", "CLIPPER", "TRIMMER", "SALON", "WAX", "GEL POLISH", "NAIL")),
         ("PETEDGE", ("DOG", "CAT", "PET", "GROOM", "LEASH", "COLLAR", "CLIPPER BLADE", "KENNEL")),
+        ("WAWAK", ("SEWING", "ZIPPER", "THREAD", "BUTTON", "TAILOR", "BOBBIN", "SCISSOR", "SNAP")),
+        ("WEINERS LTD", ("APPAREL", "SOCK", "UNDERWEAR", "THERMAL", "GLOVE", "BEANIE", "BLANKET")),
     ]
     for vendor, kws in rules:
         if any(k in txt for k in kws):
@@ -589,7 +594,7 @@ def post_batch_with_retry(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Stream backlog leads to Google Sheets safely (v20.86).")
+    parser = argparse.ArgumentParser(description="Stream backlog leads to Google Sheets safely (v20.87).")
     parser.add_argument("--batch-size", type=int, default=75)
     parser.add_argument("--max-modeled", type=int, default=30000)
     parser.add_argument("--reset-sync", action="store_true")
