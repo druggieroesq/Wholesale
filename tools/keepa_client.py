@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-tools/keepa_client.py (v2.0) — Shared Keepa API Client & Token-Bucket Circuit Breaker
+tools/keepa_client.py (v2.1) — Shared Keepa API Client & Token-Bucket Circuit Breaker
 Permanent single-source-of-truth for all scrapers, CrossCatalogMatcher, and hunters.
 - Supports both GET (token/product/search) and POST (query).
 - Tuned for a 20 tokens/min bucket with optional min_tokens pacing.
+- v2.1: Adds retry handling for transient `requests.RequestException` (timeouts/resets).
 """
 
 import logging
@@ -55,20 +56,35 @@ class KeepaClient:
         url = f"{KEEPA_BASE_URL.rstrip('/')}/{endpoint.lstrip('/')}"
 
         for attempt in range(1, self.max_retries + 1):
-            if method == "POST":
-                resp = self.session.post(
-                    url,
-                    params=full_params,
-                    json=json_body,
-                    headers={"Content-Type": "application/json"},
-                    timeout=self.timeout_sec,
+            try:
+                if method == "POST":
+                    resp = self.session.post(
+                        url,
+                        params=full_params,
+                        json=json_body,
+                        headers={"Content-Type": "application/json"},
+                        timeout=self.timeout_sec,
+                    )
+                else:
+                    resp = self.session.get(
+                        url,
+                        params=full_params,
+                        timeout=self.timeout_sec,
+                    )
+            except requests.RequestException as exc:
+                if attempt >= self.max_retries:
+                    raise
+                wait_sec = min(self.max_wait_sec, 3 * attempt)
+                logger.warning(
+                    "[KEEPA-NET] Transient error (%d/%d) on %s: %s. Retrying in %ds...",
+                    attempt,
+                    self.max_retries,
+                    endpoint,
+                    exc,
+                    wait_sec,
                 )
-            else:
-                resp = self.session.get(
-                    url,
-                    params=full_params,
-                    timeout=self.timeout_sec,
-                )
+                time.sleep(wait_sec)
+                continue
 
             if resp.status_code == 429:
                 wait_sec = 10
