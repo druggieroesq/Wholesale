@@ -1,22 +1,24 @@
 #!/usr/bin/env python3
 """
-tools/scrape_template.py (v3.6 — MPN-First Non-BCI + Zero-Zoro/Midland + Smart SP-API Hook)
----------------------------------------------------------------------------------------------
+tools/scrape_template.py (v3.7 — Title MPN Extraction + Regex Prefix Strip + Keepa Priority Lock)
+-------------------------------------------------------------------------------------------------
 Standardized template for newly approved wholesale/B2B distributor scrapers:
 - Reads shared global `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS` first, with optional
   vendor-specific `<VENDOR>_USER` / `<VENDOR>_PASS` fallback.
 - Provides `get_playwright_proxy()` for optional `RESIDENTIAL_PROXY` / `PLAYWRIGHT_PROXY`
   support and a `REQUIRES_RESIDENTIAL_PROXY` flag to skip Akamai/Imperva-blocked portals.
-- Built-in ingest hygiene: `html.unescape()`, shipping-warning stripping, MPN prefix stripping,
-  and 12/13/14-digit UPC normalization.
+- Built-in ingest hygiene: `html.unescape()`, shipping-warning stripping, trailing `(MPN)`
+  extraction from titles, tuple/regex MPN prefix stripping, and 12/13/14-digit UPC normalization.
 - Policy split:
-  * BCI: requires a valid UPC/GTIN (`UPC_REQUIRED_VENDORS`).
-  * All other distributors: UPC is a bonus (`HAS_UPC`), NOT a requirement — rows pass via MPN/SKU (`ORDER_BY_MPN`).
+  - BCI: requires a valid UPC/GTIN (`UPC_REQUIRED_VENDORS`).
+  - All other distributors: UPC is a bonus (`HAS_UPC`), NOT a requirement — rows pass via MPN/SKU (`ORDER_BY_MPN`).
 - Permanently blocks ZORO and MIDLAND METAL from running through the template.
-- Uses shared `tools/keepa_client.py` (`KeepaClient` v2.0, `min_tokens_floor=5`, `pace_sleep_sec=15`).
+- Uses shared `tools/keepa_client.py` (`KeepaClient` v2.0, `min_tokens_floor=5`, `pace_sleep_sec=15`)
+  and `yield_if_catalog_priority` to respect `/tmp/keepa_catalog_priority.lock`.
 - Enforces NFD-normalized IP blocklist (`permanent_blocks` + structured entries).
 - Writes normalized CSV and Parquet files (`<Vendor>_Catalog.csv`, `<vendor_prefix>_normalized.csv/.parquet`)
   to `incoming/` and `indexed/` with canonical `mpn_clean`, `upc_gtin14`, `unit_cost`, `pack_qty`, and `order_method`.
+- Auto-sanitizes existing `NORM_PQ` MPNs on startup so historical rows stay clean.
 - Registers every SKU into SQLite `catalog_ingest_queue` (WAL + 60s busy_timeout + ISO-8601 UTC).
 - Automatically triggers `spapi_upc_matcher.py` ONLY when UPCs exist, then cross-catalog daemon and 75-row sheet sync.
 """
@@ -49,6 +51,12 @@ load_dotenv(ROOT_DIR / ".env", override=True)
 
 from tools.keepa_client import KeepaClient, KeepaRateLimitError
 
+try:
+    from tools.keepa_priority import yield_if_catalog_priority
+except Exception:
+    def yield_if_catalog_priority(_logger=None):
+        return None
+
 # --- DISTRIBUTOR-SPECIFIC CONSTANTS (Customize per new distributor) ---
 VENDOR_NAME = "NEW DISTRIBUTOR"      # Always UPPERCASE canonical name for DB consistency
 VENDOR_DISPLAY = "New Distributor"
@@ -57,7 +65,8 @@ BASE_URL = "https://www.example-distributor.com"
 LOGIN_URL = f"{BASE_URL}/login"
 CATALOG_FILENAME = "New_Distributor_Catalog.csv"
 REQUIRES_RESIDENTIAL_PROXY = False   # Set True for Akamai/Imperva-blocked distributors
-STRIP_MPN_PREFIXES: Tuple[str, ...] = ()  # e.g. ("AH", "ALC") for distributors like JB Tools
+STRIP_MPN_PREFIXES: Tuple[str, ...] = ()  # e.g. ("AH", "ALC", "JBT")
+STRIP_MPN_PREFIX_REGEX: str = ""          # e.g. r"^JB[A-Z]{3}" for distributors like JB Tools
 
 EXCLUDED_VENDORS: Tuple[str, ...] = ("ZORO", "MIDLAND")
 UPC_REQUIRED_VENDORS: Set[str] = {"BCI"}
@@ -161,9 +170,26 @@ def clean_title(text: Any) -> str:
     return re.sub(r"\s+", " ", t).strip()
 
 
-def clean_mpn(mpn: str) -> str:
-    """Optional prefix stripping for distributors that prepend internal codes to MPNs."""
+def clean_mpn(mpn: str, title: str = "") -> str:
+    """
+    Extract real manufacturer MPN:
+    1. Prefer an explicit trailing `(MPN)` in the product title.
+    2. Apply optional `STRIP_MPN_PREFIX_REGEX` (e.g. `r'^JB[A-Z]{3}'`).
+    3. Apply optional `STRIP_MPN_PREFIXES` tuple.
+    """
+    if title:
+        m_title = re.search(r"\(([A-Za-z0-9\-]{3,20})\)\s*$", str(title).strip())
+        if m_title:
+            extracted = re.sub(r"[^A-Za-z0-9]", "", m_title.group(1)).upper()
+            if extracted:
+                return extracted
+
     m = str(mpn or "").strip().upper()
+    if STRIP_MPN_PREFIX_REGEX:
+        stripped = re.sub(STRIP_MPN_PREFIX_REGEX, "", m)
+        if len(stripped) >= 3:
+            return stripped
+
     for pfx in STRIP_MPN_PREFIXES:
         if m.startswith(pfx.upper()) and len(m) > len(pfx) + 3:
             m = m[len(pfx):]
@@ -244,8 +270,8 @@ def build_sku_record(
     direct_url: str = "",
 ) -> Optional[Dict[str, Any]]:
     sku_clean = str(sku or "").strip().upper()
-    mpn_clean_raw = clean_mpn(mpn or sku_clean)
     title_clean = clean_title(title)
+    mpn_clean_raw = clean_mpn(mpn or sku_clean, title=title_clean)
     brand_clean = norm_brand(brand)
     if len(sku_clean) < 2 or len(title_clean) < 4 or not (0.50 <= raw_price <= 1500.0):
         return None
@@ -314,7 +340,7 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
     now_iso = datetime.now(timezone.utc).isoformat()
     inserted = 0
     for r in records:
-        mpn = str(r.get("mpn") or "").strip().upper()
+        mpn = clean_mpn(str(r.get("mpn") or "").strip().upper(), title=str(r.get("title") or ""))
         raw_upc = normalize_upc(r.get("upc"))
         gtin14 = raw_upc.zfill(14) if raw_upc else (f"MPN:{mpn}" if mpn else "")
         if not gtin14:
@@ -359,8 +385,10 @@ def harvest_catalog(blocked: Set[str], max_items: int = 0, inbound_per_unit: flo
 
     # Implement authenticated Playwright/API storefront crawl for the specific distributor here.
     # Pass `proxy=proxy_cfg` into `p.chromium.launch(...)` when `proxy_cfg` is not None.
-    # For any optional Keepa fallback lookup, use `KeepaClient` (v2.0):
+    # For any optional Keepa fallback lookup, call `yield_if_catalog_priority(logger)` first
+    # and use `KeepaClient` (v2.0):
     if KEEPA_API_KEY:
+        yield_if_catalog_priority(logger)
         _ = KeepaClient(
             api_key=KEEPA_API_KEY,
             max_retries=2,
@@ -391,43 +419,70 @@ def run_ingestion(
 
     try:
         blocked = load_blocked_brands()
+
+        # Auto-sanitize any existing normalized Parquet MPNs on startup
+        sanitized_existing = 0
+        if NORM_PQ.exists():
+            try:
+                old_pq = pd.read_parquet(NORM_PQ)
+                if "mpn_clean" in old_pq.columns and "title" in old_pq.columns:
+                    new_mpns = []
+                    for _, row in old_pq.iterrows():
+                        raw_m = str(row.get("clean_mpn") or row.get("mpn_clean") or row.get("mpn") or "")
+                        cleaned_m = re.sub(r"[^A-Z0-9]", "", clean_mpn(raw_m, title=str(row.get("title") or "")))
+                        if cleaned_m != raw_m.strip().upper():
+                            sanitized_existing += 1
+                        new_mpns.append(cleaned_m)
+                    if sanitized_existing > 0:
+                        old_pq["mpn_clean"] = new_mpns
+                        old_pq["clean_mpn"] = new_mpns
+                        old_pq.to_parquet(NORM_PQ, index=False)
+                        old_pq.to_csv(NORM_CSV, index=False)
+                        logger.info(f"Sanitized {sanitized_existing:,} existing MPNs in {NORM_PQ.name}.")
+            except Exception as exc:
+                logger.warning(f"Could not sanitize existing {NORM_PQ.name}: {exc}")
+
         try:
             records = harvest_catalog(blocked=blocked, max_items=max_items, inbound_per_unit=inbound_per_unit)
         except KeepaRateLimitError as exc:
             logger.warning(f"Keepa rate limit reached during {VENDOR_DISPLAY} harvest: {exc}")
             records = []
 
-        if not records:
+        if not records and sanitized_existing == 0:
             logger.warning(f"No valid IP-clean SKUs harvested for {VENDOR_DISPLAY}.")
             return 0
 
-        df_new = pd.DataFrame(records)
-        dfs = [df_new]
-        if NORM_PQ.exists():
+        if records:
+            df_new = pd.DataFrame(records)
+            dfs = [df_new]
+            if NORM_PQ.exists():
+                try:
+                    dfs.append(pd.read_parquet(NORM_PQ))
+                except Exception:
+                    pass
+
+            df = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["mpn_clean", "title"], keep="first")
+            df.to_csv(OUT_CSV, index=False)
+            shutil.copy2(OUT_CSV, INDEXED_CSV)
+            df.to_csv(NORM_CSV, index=False)
             try:
-                dfs.append(pd.read_parquet(NORM_PQ))
+                df.to_parquet(NORM_PQ, index=False)
             except Exception:
                 pass
 
-        df = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["mpn_clean", "title"], keep="first")
-        df.to_csv(OUT_CSV, index=False)
-        shutil.copy2(OUT_CSV, INDEXED_CSV)
-        df.to_csv(NORM_CSV, index=False)
-        try:
-            df.to_parquet(NORM_PQ, index=False)
-        except Exception:
-            pass
+            enq = enqueue_to_sqlite(df.to_dict(orient="records"))
+            has_any_upc = bool((df["upc"].astype(str).str.len() >= 11).any()) if "upc" in df.columns else False
+            logger.info(
+                f"Saved {len(df):,} {VENDOR_DISPLAY} SKUs -> {OUT_CSV}, {INDEXED_CSV}, & {NORM_PQ} "
+                f"(enqueued {enq:,} into SQLite queue | has_upcs={has_any_upc})."
+            )
+            total_out = len(df)
+        else:
+            has_any_upc = False
+            total_out = sanitized_existing
 
-        enq = enqueue_to_sqlite(df.to_dict(orient="records"))
-        has_any_upc = bool((df["upc"].astype(str).str.len() >= 11).any()) if "upc" in df.columns else False
-        logger.info(
-            f"Saved {len(df):,} {VENDOR_DISPLAY} SKUs -> {OUT_CSV}, {INDEXED_CSV}, & {NORM_PQ} "
-            f"(enqueued {enq:,} into SQLite queue | has_upcs={has_any_upc})."
-        )
-
-        if not skip_pipeline and (run_pipeline or len(records) > 0):
+        if not skip_pipeline and (run_pipeline or len(records) > 0 or sanitized_existing > 0):
             pipeline_cmds: List[List[str]] = []
-            # 1. Only run SP-API UPC matcher when the catalog actually contains UPCs
             if has_any_upc:
                 pipeline_cmds.append([
                     sys.executable,
@@ -435,13 +490,11 @@ def run_ingestion(
                     "--vendors", VENDOR_NAME,
                     "--max-rows", "8500",
                 ])
-            # 2. Cross-catalog matcher daemon (handles both MPN-first and UPC catalogs)
             pipeline_cmds.append([
                 sys.executable,
                 str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"),
                 "--run-once",
             ])
-            # 3. Sheet sync
             pipeline_cmds.append([
                 sys.executable,
                 str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"),
@@ -452,7 +505,7 @@ def run_ingestion(
                 if Path(cmd[1]).exists():
                     subprocess.run(cmd, check=False)
 
-        return len(df)
+        return total_out
     finally:
         try:
             fcntl.flock(lock_fp, fcntl.LOCK_UN)
@@ -462,7 +515,7 @@ def run_ingestion(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=f"{VENDOR_DISPLAY} Catalog Scraper v3.6")
+    parser = argparse.ArgumentParser(description=f"{VENDOR_DISPLAY} Catalog Scraper v3.7")
     parser.add_argument("--max-items", type=int, default=0, help="Max items to harvest (0 = full catalog)")
     parser.add_argument("--inbound-per-unit", type=float, default=0.35, help="Estimated inbound shipping/prep per unit")
     parser.add_argument("--run-pipeline", action="store_true", help="Run smart SP-API UPC matcher (if UPCs exist), daemon, and 75-row sheet sync")
