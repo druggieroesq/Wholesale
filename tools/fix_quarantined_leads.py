@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-tools/fix_quarantined_leads.py (v2.1 — gemini-3.5-flash-lite Default + Zero-Token Repair + AI Diagnosis)
----------------------------------------------------------------------------------------------------------
-Run on-demand whenever you want to audit and fix quarantined rows in `verified_deals`:
+tools/fix_quarantined_leads.py (v2.2 — Fallback Model Chain + Quota Cooldown + Zero-Token Repair)
+-------------------------------------------------------------------------------------------------
+Run on-demand or on a schedule whenever you want to audit and fix quarantined rows in `verified_deals`:
 1. Zero-Token Pass (Always Runs):
    - QUARANTINED_MISSING_UPC (primarily BCI): backfills valid 11-14 digit UPCs from
      `catalog_ingest_queue` and `indexed/*_normalized.parquet` and promotes to ACTIVE
@@ -11,10 +11,11 @@ Run on-demand whenever you want to audit and fix quarantined rows in `verified_d
      and repairs only if `wholesale_cost * pack_qty` lands cleanly in 15% <= COGS/BB <= 75%
      with net_profit >= $2.50.
 2. Gemini AI Diagnosis Pass (--use-ai):
-   - Batches remaining quarantined rows to Gemini (default: `gemini-3.5-flash-lite`) to classify the
-     exact root cause (`PACK_MULTIPLIER`, `CORRUPT_PRICE`, `MISSING_UPC`, `MANUAL_CHECK`) and
-     writes `/app/data/quarantine_ai_report.json`.
-   - With `--apply-ai-fixes`, applies high-confidence pack-multiplier fixes and archives
+   - Rotates through fallback models (`gemini-3.5-flash-lite` -> `gemini-2.5-flash-lite` -> `gemini-2.0-flash`)
+     and respects `/tmp/gemini_quota_cooldown.until` (60-min backoff on HTTP 429) so scheduled runs
+     never spam rate-limited endpoints and automatically resume when quota restores.
+   - Writes `/app/data/quarantine_ai_report.json`.
+   - With `--apply-ai-fixes`, applies high-confidence (>=0.85) pack-multiplier fixes and archives
      clearly corrupt placeholder prices to `REJECTED_BAD_COGS`.
 """
 
@@ -25,6 +26,7 @@ import os
 import re
 import sqlite3
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -49,6 +51,15 @@ GEMINI_API_KEY = (
     or ""
 ).strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+GEMINI_FALLBACK_MODELS = [
+    m.strip()
+    for m in os.getenv(
+        "GEMINI_FALLBACK_MODELS",
+        f"{GEMINI_MODEL},gemini-2.5-flash-lite,gemini-2.0-flash",
+    ).split(",")
+    if m.strip()
+]
+COOLDOWN_FILE = Path("/tmp/gemini_quota_cooldown.until")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -94,6 +105,27 @@ def extract_pack_count(title: str) -> int:
             if 2 <= val <= 48:
                 return val
     return 1
+
+
+def _in_gemini_cooldown() -> bool:
+    if not COOLDOWN_FILE.exists():
+        return False
+    try:
+        until_ts = float(COOLDOWN_FILE.read_text(encoding="utf-8").strip())
+        if time.time() < until_ts:
+            mins = int((until_ts - time.time()) // 60) + 1
+            logger.info("Gemini quota cooldown active (~%d min left); skipping AI call.", mins)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _set_gemini_cooldown(seconds: int = 3600) -> None:
+    try:
+        COOLDOWN_FILE.write_text(str(time.time() + seconds), encoding="utf-8")
+    except Exception:
+        pass
 
 
 def load_upc_lookup(conn: sqlite3.Connection) -> Tuple[Dict[str, str], Dict[str, str]]:
@@ -142,10 +174,12 @@ def load_upc_lookup(conn: sqlite3.Connection) -> Tuple[Dict[str, str], Dict[str,
     return by_asin, by_mpn
 
 
-def _call_gemini_diagnosis(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Asks Gemini to diagnose a batch of quarantined Amazon wholesale rows and return strict JSON."""
+def _call_gemini_diagnosis(rows: List[Dict[str, Any]], max_retries: int = 2) -> Dict[str, Any]:
+    """Asks Gemini to diagnose quarantined rows with fallback model chain + 429 cooldown."""
     if not GEMINI_API_KEY:
         return {"summary": "GEMINI_API_KEY not set; skipped AI diagnosis.", "items": []}
+    if _in_gemini_cooldown():
+        return {"summary": "Skipped: Gemini quota cooldown active.", "items": []}
 
     prompt = (
         "You are an Amazon FBA wholesale data-hygiene engineer. "
@@ -162,24 +196,47 @@ def _call_gemini_diagnosis(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         f"DATA:\n{json.dumps(rows, indent=2)}"
     )
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
-    try:
-        resp = requests.post(
-            url,
-            json={
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
-            },
-            timeout=60,
-        )
-        if resp.status_code != 200:
-            logger.warning("Gemini API HTTP %d: %s", resp.status_code, resp.text[:250])
-            return {"summary": f"Gemini HTTP {resp.status_code}", "items": []}
-        text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-        return json.loads(text)
-    except Exception as exc:
-        logger.warning("Gemini diagnosis error: %s", exc)
-        return {"summary": f"Gemini error: {exc}", "items": []}
+    for model_name in dict.fromkeys(GEMINI_FALLBACK_MODELS):
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
+        for attempt in range(1, max_retries + 1):
+            try:
+                resp = requests.post(
+                    url,
+                    json={
+                        "contents": [{"parts": [{"text": prompt}]}],
+                        "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
+                    },
+                    timeout=60,
+                )
+                if resp.status_code == 200:
+                    if COOLDOWN_FILE.exists():
+                        COOLDOWN_FILE.unlink(missing_ok=True)
+                    text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                    return json.loads(text)
+
+                if resp.status_code == 429:
+                    retry_after = int(resp.headers.get("Retry-After") or 0)
+                    logger.warning(
+                        "Gemini 429 on %s (attempt %d/%d, Retry-After=%ss).",
+                        model_name, attempt, max_retries, retry_after or "n/a",
+                    )
+                    if 0 < retry_after <= 90:
+                        time.sleep(retry_after)
+                        continue
+                    break
+
+                if resp.status_code in (404, 503):
+                    logger.warning("Gemini HTTP %d on %s; trying next fallback model.", resp.status_code, model_name)
+                    break
+
+                logger.warning("Gemini API HTTP %d on %s: %s", resp.status_code, model_name, resp.text[:200])
+                break
+            except Exception as exc:
+                logger.warning("Gemini error on %s (attempt %d/%d): %s", model_name, attempt, max_retries, exc)
+                time.sleep(3 * attempt)
+
+    _set_gemini_cooldown(seconds=3600)
+    return {"summary": "Gemini HTTP 429 across all fallback models; cooldown set for 60 min.", "items": []}
 
 
 def run_ai_diagnosis_and_fixes(
@@ -223,7 +280,7 @@ def run_ai_diagnosis_and_fixes(
         for r in sample_rows
     ]
 
-    logger.info("Sending %d quarantined rows to Gemini (%s) for root-cause diagnosis...", len(payload), GEMINI_MODEL)
+    logger.info("Sending %d quarantined rows to Gemini (primary=%s) for root-cause diagnosis...", len(payload), GEMINI_MODEL)
     result = _call_gemini_diagnosis(payload)
     items = result.get("items") or []
     summary = str(result.get("summary") or "")
@@ -435,7 +492,7 @@ def repair_quarantined(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Quarantine Lead Repair + Gemini AI Diagnosis (v2.1)")
+    parser = argparse.ArgumentParser(description="Quarantine Lead Repair + Gemini AI Diagnosis (v2.2)")
     parser.add_argument("--dry-run", action="store_true", help="Preview counts without modifying SQLite")
     parser.add_argument("--use-ai", action="store_true", help="Ask Gemini to diagnose remaining quarantined leads")
     parser.add_argument("--ai-limit", type=int, default=25, help="Max quarantined rows to send to Gemini")
