@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-tools/auto_cross_catalog_matcher_daemon.py (v3.6 — Direct ASIN Index + Keepa Priority Lock + Wawak/WeinersLtd Aliases)
-------------------------------------------------------------------------------------------------------------------------
+tools/auto_cross_catalog_matcher_daemon.py (v3.7 — Preserves REJECTED_BAD_COGS + Direct ASIN Index + Keepa Priority Lock)
+---------------------------------------------------------------------------------------------------------------------------
 Universal Cross-Catalog Matcher & Keepa Hydration Daemon:
 - Dynamically loads normalized distributor catalogs from data/catalogs/wholesale_catalogs/indexed/
   (*.parquet / *.csv), skipping Zoro, Midland Metal, and older short-name duplicate Parquet files.
-- NEW in v3.6: Builds a direct `asin_index` for catalogs carrying Amazon ASINs (e.g., `clearbrand_normalized.parquet`
+- Builds a direct `asin_index` for catalogs carrying Amazon ASINs (e.g., `clearbrand_normalized.parquet`
   where `mpn_clean` holds `B0...` ASINs). Match priority: `EXACT_ASIN` -> `EXACT_UPC` -> `BRAND_MPN`.
-- Adds WAWAK and WEINERS LTD to VENDOR_ALIASES and LOW_VELOCITY_PRUNED to PRESERVED_STATUSES.
+- Adds WAWAK and WEINERS LTD to VENDOR_ALIASES and LOW_VELOCITY_PRUNED + REJECTED_BAD_COGS to PRESERVED_STATUSES.
 - Policy split:
   - BCI: requires valid UPC/GTIN + COGS/Buy Box >= 15% to promote to ACTIVE (otherwise QUARANTINED_MISSING_UPC).
   - All other distributors (JB Tools, Atlantic Spice, LollicupStore, Ferguson, Marlo, Frontier, Wawak, WeinersLtd, etc.):
@@ -127,6 +127,7 @@ DUPLICATE_STEM_PREFERENCES: Dict[str, str] = {
 
 PRESERVED_STATUSES: Tuple[str, ...] = (
     "REJECTED",
+    "REJECTED_BAD_COGS",
     "BLOCKED_IP_BRAND",
     "PO #1 FINALIZED",
     "ZORO_PAUSED",
@@ -948,7 +949,7 @@ def run_cross_catalog_match() -> int:
 
 
 def run_daemon(interval_seconds: int = 1800) -> None:
-    logger.info(f"Auto Cross-Catalog Matcher & Hydrator Daemon v3.6 ACTIVE (interval: {interval_seconds}s)...")
+    logger.info(f"Auto Cross-Catalog Matcher & Hydrator Daemon v3.7 ACTIVE (interval: {interval_seconds}s)...")
     while True:
         try:
             run_cross_catalog_match()
@@ -961,7 +962,7 @@ def run_daemon(interval_seconds: int = 1800) -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Universal Cross-Catalog Matcher & Keepa Hydrator Daemon v3.6")
+    parser = argparse.ArgumentParser(description="Universal Cross-Catalog Matcher & Keepa Hydrator Daemon v3.7")
     parser.add_argument("--run-once", action="store_true", help="Run a single match + hydration pass and exit")
     parser.add_argument("--interval", type=int, default=1800, help="Loop interval in seconds")
     args = parser.parse_args()
