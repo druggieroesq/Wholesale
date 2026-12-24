@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-tools/fix_quarantined_leads.py (v2.0 — Zero-Token Repair + Gemini AI Root-Cause Diagnosis)
-------------------------------------------------------------------------------------------
+tools/fix_quarantined_leads.py (v2.1 — gemini-3.5-flash-lite Default + Zero-Token Repair + AI Diagnosis)
+---------------------------------------------------------------------------------------------------------
 Run on-demand whenever you want to audit and fix quarantined rows in `verified_deals`:
 1. Zero-Token Pass (Always Runs):
    - QUARANTINED_MISSING_UPC (primarily BCI): backfills valid 11-14 digit UPCs from
@@ -11,11 +11,11 @@ Run on-demand whenever you want to audit and fix quarantined rows in `verified_d
      and repairs only if `wholesale_cost * pack_qty` lands cleanly in 15% <= COGS/BB <= 75%
      with net_profit >= $2.50.
 2. Gemini AI Diagnosis Pass (--use-ai):
-   - Batches remaining quarantined rows to Gemini (via `GEMINI_API_KEY`) to classify the
-     exact root cause (`PACK_MULTIPLIER`, `CORRUPT_PRICE`, `MISSING_UPC`, `OK_AS_IS`) and
+   - Batches remaining quarantined rows to Gemini (default: `gemini-3.5-flash-lite`) to classify the
+     exact root cause (`PACK_MULTIPLIER`, `CORRUPT_PRICE`, `MISSING_UPC`, `MANUAL_CHECK`) and
      writes `/app/data/quarantine_ai_report.json`.
    - With `--apply-ai-fixes`, applies high-confidence pack-multiplier fixes and archives
-     clearly corrupt placeholder prices so they stop clogging your quarantine queue.
+     clearly corrupt placeholder prices to `REJECTED_BAD_COGS`.
 """
 
 import argparse
@@ -48,7 +48,7 @@ GEMINI_API_KEY = (
     or os.getenv("GOOGLE_API_KEY")
     or ""
 ).strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 
 logging.basicConfig(
     level=logging.INFO,
@@ -435,7 +435,7 @@ def repair_quarantined(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Quarantine Lead Repair + Gemini AI Diagnosis (v2.0)")
+    parser = argparse.ArgumentParser(description="Quarantine Lead Repair + Gemini AI Diagnosis (v2.1)")
     parser.add_argument("--dry-run", action="store_true", help="Preview counts without modifying SQLite")
     parser.add_argument("--use-ai", action="store_true", help="Ask Gemini to diagnose remaining quarantined leads")
     parser.add_argument("--ai-limit", type=int, default=25, help="Max quarantined rows to send to Gemini")
