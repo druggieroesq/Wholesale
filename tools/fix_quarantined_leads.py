@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
 """
-tools/fix_quarantined_leads.py (v1.0 — Zero-Token Quarantine Repair & UPC Backfill)
--------------------------------------------------------------------------------------
-Safely repairs recoverable quarantined rows in SQLite `verified_deals`:
-1. QUARANTINED_MISSING_UPC (primarily BCI):
-   - Checks `indexed/bci_normalized.parquet` and SQLite `catalog_ingest_queue` for a valid
-     11-14 digit UPC/GTIN by `asin` or cleaned `mpn`.
-   - When a valid UPC is found and COGS / Buy Box >= 15%, backfills `upc` and promotes to `ACTIVE`.
-2. QUARANTINED_PACK_CHECK (Sub-15% COGS):
-   - Checks for explicit multi-pack counts in `title` (e.g. "4 Pack", "2-Pack", "Set of 6").
-   - Only repairs if `wholesale_cost * pack_qty` lands cleanly inside 15% <= COGS/BB <= 75%
-     and leaves net_profit >= $2.50.
-   - Leaves genuinely corrupt prices (e.g., $1.55 single pie iron) quarantined to protect POs.
+tools/fix_quarantined_leads.py (v2.0 — Zero-Token Repair + Gemini AI Root-Cause Diagnosis)
+------------------------------------------------------------------------------------------
+Run on-demand whenever you want to audit and fix quarantined rows in `verified_deals`:
+1. Zero-Token Pass (Always Runs):
+   - QUARANTINED_MISSING_UPC (primarily BCI): backfills valid 11-14 digit UPCs from
+     `catalog_ingest_queue` and `indexed/*_normalized.parquet` and promotes to ACTIVE
+     if COGS / Buy Box >= 15%.
+   - QUARANTINED_PACK_CHECK (Sub-15% COGS): detects explicit multi-pack counts in titles
+     and repairs only if `wholesale_cost * pack_qty` lands cleanly in 15% <= COGS/BB <= 75%
+     with net_profit >= $2.50.
+2. Gemini AI Diagnosis Pass (--use-ai):
+   - Batches remaining quarantined rows to Gemini (via `GEMINI_API_KEY`) to classify the
+     exact root cause (`PACK_MULTIPLIER`, `CORRUPT_PRICE`, `MISSING_UPC`, `OK_AS_IS`) and
+     writes `/app/data/quarantine_ai_report.json`.
+   - With `--apply-ai-fixes`, applies high-confidence pack-multiplier fixes and archives
+     clearly corrupt placeholder prices so they stop clogging your quarantine queue.
 """
 
 import argparse
+import json
 import logging
 import os
 import re
@@ -22,17 +27,28 @@ import sqlite3
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Any, Dict, List, Tuple
 
 import pandas as pd
+import requests
+from dotenv import load_dotenv
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+load_dotenv(ROOT_DIR / ".env", override=True)
+
 MIN_COGS_RATIO = float(os.getenv("MIN_VERIFIED_COGS_RATIO", "0.15"))
 MAX_REPAIRED_COGS_RATIO = 0.75
 MIN_NET_PROFIT = 2.50
+
+GEMINI_API_KEY = (
+    os.getenv("GEMINI_API_KEY")
+    or os.getenv("GOOGLE_API_KEY")
+    or ""
+).strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
 
 logging.basicConfig(
     level=logging.INFO,
@@ -50,6 +66,7 @@ else:
 
 DB_PATH = os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db"))
 INDEXED_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "indexed"
+REPORT_PATH = DATA_DIR / "quarantine_ai_report.json"
 
 
 def normalize_upc(val: object) -> str:
@@ -84,7 +101,6 @@ def load_upc_lookup(conn: sqlite3.Connection) -> Tuple[Dict[str, str], Dict[str,
     by_asin: Dict[str, str] = {}
     by_mpn: Dict[str, str] = {}
 
-    # 1. From SQLite catalog_ingest_queue
     try:
         rows = conn.execute("""
             SELECT UPPER(TRIM(COALESCE(vendor, ''))),
@@ -101,12 +117,11 @@ def load_upc_lookup(conn: sqlite3.Connection) -> Tuple[Dict[str, str], Dict[str,
             if len(asin) == 10 and asin not in by_asin:
                 by_asin[asin] = upc
             mc = clean_token(mpn)
-            if mc and (vendor, mc) not in by_mpn:
+            if mc and f"{vendor}::{mc}" not in by_mpn:
                 by_mpn[f"{vendor}::{mc}"] = upc
     except Exception as exc:
         logger.warning("Could not read catalog_ingest_queue: %s", exc)
 
-    # 2. From indexed/*_normalized.parquet
     for pq_path in sorted(INDEXED_DIR.glob("*_normalized.parquet")):
         try:
             df = pd.read_parquet(pq_path)
@@ -127,7 +142,176 @@ def load_upc_lookup(conn: sqlite3.Connection) -> Tuple[Dict[str, str], Dict[str,
     return by_asin, by_mpn
 
 
-def repair_quarantined(dry_run: bool = False) -> None:
+def _call_gemini_diagnosis(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Asks Gemini to diagnose a batch of quarantined Amazon wholesale rows and return strict JSON."""
+    if not GEMINI_API_KEY:
+        return {"summary": "GEMINI_API_KEY not set; skipped AI diagnosis.", "items": []}
+
+    prompt = (
+        "You are an Amazon FBA wholesale data-hygiene engineer. "
+        "Analyze these quarantined wholesale leads where COGS/Buy Box looks suspicious or UPC is missing. "
+        "For each item, classify its likely root cause as ONE of:\n"
+        "- PACK_MULTIPLIER (wholesale_cost is for 1 unit, Amazon title is a multipack; include suggested pack_qty integer)\n"
+        "- CORRUPT_PRICE (wholesale_cost is clearly a bad/placeholder price like $1.50 for a cast iron pan or pillow)\n"
+        "- MISSING_UPC (cost looks realistic, only missing UPC)\n"
+        "- MANUAL_CHECK (ambiguous)\n\n"
+        "Respond ONLY with valid JSON matching this schema:\n"
+        '{"summary": "short 1-2 sentence pattern diagnosis", '
+        '"items": [{"asin": "B0...", "cause": "PACK_MULTIPLIER|CORRUPT_PRICE|MISSING_UPC|MANUAL_CHECK", '
+        '"pack_qty": 1, "confidence": 0.9, "reason": "brief reason"}]}\n\n'
+        f"DATA:\n{json.dumps(rows, indent=2)}"
+    )
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
+    try:
+        resp = requests.post(
+            url,
+            json={
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
+            },
+            timeout=60,
+        )
+        if resp.status_code != 200:
+            logger.warning("Gemini API HTTP %d: %s", resp.status_code, resp.text[:250])
+            return {"summary": f"Gemini HTTP {resp.status_code}", "items": []}
+        text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+        return json.loads(text)
+    except Exception as exc:
+        logger.warning("Gemini diagnosis error: %s", exc)
+        return {"summary": f"Gemini error: {exc}", "items": []}
+
+
+def run_ai_diagnosis_and_fixes(
+    conn: sqlite3.Connection,
+    ai_limit: int = 25,
+    apply_ai_fixes: bool = False,
+    dry_run: bool = False,
+) -> None:
+    if not GEMINI_API_KEY:
+        logger.warning("GEMINI_API_KEY not set; skipping --use-ai pass.")
+        return
+
+    cur = conn.cursor()
+    sample_rows = cur.execute("""
+        SELECT asin, vendor, status, wholesale_cost, buy_box_price,
+               ROUND((wholesale_cost / NULLIF(buy_box_price, 0)) * 100.0, 1) AS cogs_pct,
+               monthly_velocity, title
+        FROM verified_deals
+        WHERE UPPER(COALESCE(status, '')) LIKE 'QUARANTINED%'
+        ORDER BY CASE status
+            WHEN 'QUARANTINED_PACK_CHECK' THEN 1
+            ELSE 2
+        END, buy_box_price DESC
+        LIMIT ?
+    """, (int(ai_limit),)).fetchall()
+
+    if not sample_rows:
+        logger.info("No quarantined rows left for Gemini AI diagnosis.")
+        return
+
+    payload = [
+        {
+            "asin": r["asin"],
+            "vendor": r["vendor"],
+            "status": r["status"],
+            "wholesale_cost": round(float(r["wholesale_cost"] or 0), 2),
+            "buy_box_price": round(float(r["buy_box_price"] or 0), 2),
+            "cogs_pct": r["cogs_pct"],
+            "title": str(r["title"] or "")[:120],
+        }
+        for r in sample_rows
+    ]
+
+    logger.info("Sending %d quarantined rows to Gemini (%s) for root-cause diagnosis...", len(payload), GEMINI_MODEL)
+    result = _call_gemini_diagnosis(payload)
+    items = result.get("items") or []
+    summary = str(result.get("summary") or "")
+    logger.info("[GEMINI SUMMARY] %s", summary)
+
+    REPORT_PATH.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    logger.info("Saved AI diagnosis report -> %s", REPORT_PATH)
+
+    if not apply_ai_fixes or not items:
+        for it in items[:15]:
+            logger.info(
+                "  [AI] %s | %-15s | conf=%.2f | %s",
+                it.get("asin"), it.get("cause"), float(it.get("confidence") or 0), it.get("reason", ""),
+            )
+        return
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    ai_pack_fixed = 0
+    ai_corrupt_pruned = 0
+
+    for it in items:
+        asin = str(it.get("asin") or "").strip().upper()
+        cause = str(it.get("cause") or "").strip().upper()
+        conf = float(it.get("confidence") or 0.0)
+        if not asin or conf < 0.85:
+            continue
+
+        row = cur.execute(
+            "SELECT vendor, upc, wholesale_cost, buy_box_price, monthly_velocity, notes FROM verified_deals WHERE asin = ?",
+            (asin,),
+        ).fetchone()
+        if not row:
+            continue
+
+        cost = float(row["wholesale_cost"] or 0.0)
+        bb = float(row["buy_box_price"] or 0.0)
+        vel = int(row["monthly_velocity"] or 0)
+        vendor = str(row["vendor"] or "").upper()
+
+        if cause == "PACK_MULTIPLIER":
+            pq = int(it.get("pack_qty") or 1)
+            if pq <= 1 or (vendor == "BCI" and not normalize_upc(row["upc"])):
+                continue
+            adj_cost = round(cost * pq, 2)
+            ratio = adj_cost / bb if bb > 0 else 0.0
+            if not (MIN_COGS_RATIO <= ratio <= MAX_REPAIRED_COGS_RATIO):
+                continue
+            ref_fee = round(bb * 0.15, 2)
+            fba_fee = round(min(7.50, max(3.68, bb * 0.15)), 2)
+            net_profit = round(bb - ref_fee - fba_fee - adj_cost, 2)
+            if net_profit < MIN_NET_PROFIT:
+                continue
+            roi_pct = round((net_profit / adj_cost) * 100.0, 2)
+            monthly_pool = round(vel * net_profit, 2) if vel > 0 else 0.0
+            note = f"[AI PACK FIX: {pq}x ${cost:.2f}=${adj_cost:.2f}] " + str(row["notes"] or "")
+            if not dry_run:
+                cur.execute("""
+                    UPDATE verified_deals
+                    SET wholesale_cost = ?, net_profit = ?, roi_pct = ?, roi_percent = ?,
+                        monthly_profit_pool = ?, status = 'ACTIVE', notes = ?, updated_at = ?
+                    WHERE asin = ?
+                """, (adj_cost, net_profit, roi_pct, roi_pct, monthly_pool, note, now_iso, asin))
+            ai_pack_fixed += 1
+
+        elif cause == "CORRUPT_PRICE":
+            note = f"[AI ARCHIVED CORRUPT PRICE: {it.get('reason', '')}] " + str(row["notes"] or "")
+            if not dry_run:
+                cur.execute("""
+                    UPDATE verified_deals
+                    SET status = 'REJECTED_BAD_COGS', notes = ?, updated_at = ?
+                    WHERE asin = ?
+                """, (note, now_iso, asin))
+            ai_corrupt_pruned += 1
+
+    if not dry_run:
+        conn.commit()
+    logger.info(
+        "[AI FIXES] %d pack-multiplier rows promoted to ACTIVE | %d corrupt-price rows moved to REJECTED_BAD_COGS.",
+        ai_pack_fixed, ai_corrupt_pruned,
+    )
+
+
+def repair_quarantined(
+    dry_run: bool = False,
+    use_ai: bool = False,
+    ai_limit: int = 25,
+    apply_ai_fixes: bool = False,
+) -> None:
     if not os.path.exists(DB_PATH):
         logger.error("Database not found at %s", DB_PATH)
         return
@@ -146,7 +330,7 @@ def repair_quarantined(dry_run: bool = False) -> None:
     pack_repaired = 0
     still_quarantined = 0
 
-    # --- 1. Repair QUARANTINED_MISSING_UPC ---
+    # --- 1. Zero-token repair: QUARANTINED_MISSING_UPC ---
     missing_rows = cur.execute("""
         SELECT asin, vendor, mpn, upc, wholesale_cost, buy_box_price, notes
         FROM verified_deals
@@ -165,11 +349,7 @@ def repair_quarantined(dry_run: bool = False) -> None:
             or by_asin.get(asin, "")
             or (by_mpn.get(f"{vendor}::{mpn_c}", "") if mpn_c else "")
         )
-        if not resolved_upc:
-            still_quarantined += 1
-            continue
-
-        if bb > 0 and (cost / bb) < MIN_COGS_RATIO:
+        if not resolved_upc or (bb > 0 and (cost / bb) < MIN_COGS_RATIO):
             still_quarantined += 1
             continue
 
@@ -182,7 +362,7 @@ def repair_quarantined(dry_run: bool = False) -> None:
             """, (resolved_upc, new_notes, now_iso, asin))
         upc_promoted += 1
 
-    # --- 2. Repair QUARANTINED_PACK_CHECK (explicit title multi-pack multiplier only) ---
+    # --- 2. Zero-token repair: QUARANTINED_PACK_CHECK ---
     pack_rows = cur.execute("""
         SELECT asin, vendor, title, upc, wholesale_cost, buy_box_price, monthly_velocity, notes
         FROM verified_deals
@@ -212,17 +392,10 @@ def repair_quarantined(dry_run: bool = False) -> None:
             still_quarantined += 1
             continue
 
-        # Conservative FBA + referral fee estimate
         ref_fee = round(bb * 0.15, 2)
         fba_fee = round(min(7.50, max(3.68, bb * 0.15)), 2)
         net_profit = round(bb - ref_fee - fba_fee - adj_cost, 2)
-        if net_profit < MIN_NET_PROFIT:
-            still_quarantined += 1
-            continue
-
-        # BCI still requires valid UPC before promoting to ACTIVE
-        got_upc = normalize_upc(r["upc"])
-        if vendor == "BCI" and not got_upc:
+        if net_profit < MIN_NET_PROFIT or (vendor == "BCI" and not normalize_upc(r["upc"])):
             still_quarantined += 1
             continue
 
@@ -234,31 +407,43 @@ def repair_quarantined(dry_run: bool = False) -> None:
         if not dry_run:
             cur.execute("""
                 UPDATE verified_deals
-                SET wholesale_cost = ?,
-                    net_profit = ?,
-                    roi_pct = ?,
-                    roi_percent = ?,
-                    monthly_profit_pool = ?,
-                    status = 'ACTIVE',
-                    notes = ?,
-                    updated_at = ?
+                SET wholesale_cost = ?, net_profit = ?, roi_pct = ?, roi_percent = ?,
+                    monthly_profit_pool = ?, status = 'ACTIVE', notes = ?, updated_at = ?
                 WHERE asin = ?
             """, (adj_cost, net_profit, roi_pct, roi_pct, monthly_pool, new_notes, now_iso, asin))
         pack_repaired += 1
 
     if not dry_run:
         conn.commit()
-    conn.close()
 
     mode = "DRY RUN" if dry_run else "APPLIED"
     logger.info(
-        "[%s] Quarantine repair complete: %d promoted via UPC backfill | %d repaired via pack multiplier | %d left quarantined.",
+        "[%s] Zero-token repair complete: %d promoted via UPC backfill | %d repaired via pack multiplier | %d left quarantined.",
         mode, upc_promoted, pack_repaired, still_quarantined,
     )
 
+    # --- 3. Optional Gemini AI Root-Cause Diagnosis ---
+    if use_ai:
+        run_ai_diagnosis_and_fixes(
+            conn=conn,
+            ai_limit=ai_limit,
+            apply_ai_fixes=apply_ai_fixes,
+            dry_run=dry_run,
+        )
+
+    conn.close()
+
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Zero-token repair script for quarantined verified_deals leads.")
+    parser = argparse.ArgumentParser(description="Quarantine Lead Repair + Gemini AI Diagnosis (v2.0)")
     parser.add_argument("--dry-run", action="store_true", help="Preview counts without modifying SQLite")
+    parser.add_argument("--use-ai", action="store_true", help="Ask Gemini to diagnose remaining quarantined leads")
+    parser.add_argument("--ai-limit", type=int, default=25, help="Max quarantined rows to send to Gemini")
+    parser.add_argument("--apply-ai-fixes", action="store_true", help="Apply high-confidence (>=0.85) AI repairs/archives")
     args = parser.parse_args()
-    repair_quarantined(dry_run=args.dry_run)
+    repair_quarantined(
+        dry_run=args.dry_run,
+        use_ai=args.use_ai,
+        ai_limit=args.ai_limit,
+        apply_ai_fixes=args.apply_ai_fixes,
+    )
