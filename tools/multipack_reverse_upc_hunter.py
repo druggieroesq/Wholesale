@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-tools/multipack_reverse_upc_hunter.py (v3.7 — 2-Stage Keepa Token Optimization + Wawak/WeinersLtd + MPN-First)
-----------------------------------------------------------------------------------------------------------------
+tools/multipack_reverse_upc_hunter.py (v3.8 — upc_gtin14 Support + Duplicate Skip + 2-Stage Keepa Token Optimization)
+------------------------------------------------------------------------------------------------------------------------
 Reverse-maps wholesale distributor catalogs against Amazon US using Keepa API in a 2-stage funnel:
   - Pass 1 (Catalog Sweep): `stats=90` WITHOUT `buybox=1` (1 token/SKU -> 3x throughput).
     Still receives full offerCountFBA, offerCountFBM, totalOfferCount, Amazon retail presence,
@@ -9,11 +9,10 @@ Reverse-maps wholesale distributor catalogs against Amazon US using Keepa API in
   - Pass 2 (Optional Finalists Only, `--verify-buybox-finalists`): `stats=90&buybox=1` (3 tokens/SKU)
     only on SKUs that pass all profit, velocity, low-competition, and 15% COGS gates.
 
-Features:
-- Permanently excludes Zoro and Midland Metal.
-- Supports Wawak, WeinersLtd, and all 14+ normalized catalogs.
-- Enforces hard COGS / Buy Box >= 15% floor (routes anomalies to QUARANTINED_PACK_CHECK).
-- Uses resilient retry/backoff on Keepa HTTP 429 / transient network errors.
+v3.8 Fixes:
+- Reads `upc`, `upc_raw`, `upc_gtin14`, and `gtin14` from normalized Parquet files (normalizing 14-digit
+  `00...` GTINs to 12-digit UPCs for Keepa).
+- Skips legacy duplicate short-name Parquet files.
 """
 
 import argparse
@@ -67,6 +66,15 @@ MAX_FBA_SELLERS = int(os.getenv("MAX_FBA_SELLERS", "6"))
 MIN_TOKEN_FLOOR = int(os.getenv("KEEPA_MIN_TOKEN_FLOOR", "15"))
 
 EXCLUDED_VENDORS = {"ZORO", "MIDLAND", "MIDLAND METAL"}
+SKIP_DUPLICATE_PARQUETS = {
+    "atlantic_normalized.parquet",
+    "jb_normalized.parquet",
+    "global_normalized.parquet",
+    "lollicup_normalized.parquet",
+    "motion_normalized.parquet",
+    "midland_normalized.parquet",
+    "midland_metal_normalized.parquet",
+}
 
 
 def norm_brand(text: Any) -> str:
@@ -79,11 +87,15 @@ def norm_brand(text: Any) -> str:
 
 def normalize_upc(val: Any) -> str:
     digits = re.sub(r"\D", "", str(val or ""))
-    if len(digits) == 11:
-        digits = "0" + digits
+    if not digits or len(set(digits)) <= 1:
+        return ""
+    if len(digits) == 14 and digits.startswith("00"):
+        digits = digits[2:]
     elif len(digits) == 13 and digits.startswith("0"):
         digits = digits[1:]
-    return digits if len(digits) in (12, 13, 14) and len(set(digits)) > 1 else ""
+    elif len(digits) == 11:
+        digits = "0" + digits
+    return digits if len(digits) in (12, 13, 14) else ""
 
 
 def load_blocked_brands() -> Set[str]:
@@ -222,6 +234,8 @@ def load_candidate_rows(vendors: List[str], max_per_vendor: int) -> List[Dict[st
         return rows
 
     for pq in sorted(INDEXED_DIR.glob("*_normalized.parquet")):
+        if pq.name in SKIP_DUPLICATE_PARQUETS:
+            continue
         try:
             df = pd.read_parquet(pq)
         except Exception:
@@ -234,12 +248,21 @@ def load_candidate_rows(vendors: List[str], max_per_vendor: int) -> List[Dict[st
         if allowed and not any(a in vendor_val or vendor_val in a for a in allowed):
             continue
 
-        upc_col = "upc" if "upc" in df.columns else ("upc_raw" if "upc_raw" in df.columns else None)
-        if not upc_col:
+        upc_cols = [c for c in ("upc", "upc_raw", "upc_gtin14", "gtin14") if c in df.columns]
+        if not upc_cols:
             continue
 
-        df["_norm_upc"] = df[upc_col].apply(normalize_upc)
+        def _best_upc(row: pd.Series) -> str:
+            for c in upc_cols:
+                u = normalize_upc(row.get(c))
+                if u:
+                    return u
+            return ""
+
+        df["_norm_upc"] = df[upc_cols].apply(_best_upc, axis=1)
         valid = df[df["_norm_upc"] != ""].drop_duplicates(subset=["_norm_upc"]).head(max_per_vendor)
+        if not valid.empty:
+            logger.info(f"  -> {pq.name}: loaded {len(valid):,} unique UPC rows ({vendor_val})")
         for rec in valid.to_dict(orient="records"):
             cost = float(rec.get("wholesale_cost") or rec.get("unit_cost") or 0.0)
             if cost <= 0.05:
@@ -408,7 +431,7 @@ def run_hunter(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Multipack Reverse UPC Hunter v3.7 (2-Stage Keepa Token Funnel)")
+    parser = argparse.ArgumentParser(description="Multipack Reverse UPC Hunter v3.8 (2-Stage Keepa Token Funnel)")
     parser.add_argument(
         "--vendors",
         type=str,
