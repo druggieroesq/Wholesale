@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """
-tools/scrape_weinersltd.py (v3.6 — Shopify JSON + MPN-First + Smart SP-API Hook)
---------------------------------------------------------------------------------
-Standardized Weiner's Ltd (weinersltd.com) B2B wholesale scraper built on scrape_template.py v3.6:
+tools/scrape_weinersltd.py (v3.7 — Title MPN Extraction + Existing Parquet Sanitizer + Keepa Priority Lock)
+------------------------------------------------------------------------------------------------------------
+Standardized Weiner's Ltd (weinersltd.com) B2B wholesale scraper aligned with scrape_template.py v3.7:
 - Reads `WEINERSLTD_USER` / `WEINERSLTD_PASS` first, with `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS` fallback.
 - Optional `RESIDENTIAL_PROXY` / `PLAYWRIGHT_PROXY` support via `get_playwright_proxy()`.
 - Authenticates via Shopify `/account/login` (or `/pages/account`) and harvests product JSON
   from `/products.json?limit=250&page=N` using the authenticated browser context.
+- NEW in v3.7:
+  - `clean_mpn(mpn, title="")` extracts trailing `(MPN)` from titles and supports regex/tuple prefix stripping.
+  - Auto-sanitizes existing `weinersltd_normalized.parquet` MPNs on startup.
+  - Exposes `yield_if_catalog_priority` cleanly for Keepa priority lock compliance.
 - Policy split: UPC is a bonus (`HAS_UPC`); rows pass cleanly via MPN/SKU (`ORDER_BY_MPN`).
 - Enforces NFD-normalized IP blocklist and writes normalized CSV/Parquet files
   (`WeinersLtd_Catalog.csv`, `weinersltd_normalized.csv/.parquet`) to `incoming/` and `indexed/`.
@@ -41,6 +45,12 @@ if str(ROOT_DIR) not in sys.path:
 
 load_dotenv(ROOT_DIR / ".env", override=True)
 
+try:
+    from tools.keepa_priority import yield_if_catalog_priority
+except Exception:
+    def yield_if_catalog_priority(_logger=None):
+        return None
+
 # --- DISTRIBUTOR-SPECIFIC CONSTANTS ---
 VENDOR_NAME = "WEINERS LTD"
 VENDOR_DISPLAY = "Weiner's Ltd"
@@ -51,6 +61,7 @@ ACCOUNT_URL = f"{BASE_URL}/pages/account"
 CATALOG_FILENAME = "WeinersLtd_Catalog.csv"
 REQUIRES_RESIDENTIAL_PROXY = False
 STRIP_MPN_PREFIXES: Tuple[str, ...] = ()
+STRIP_MPN_PREFIX_REGEX: str = ""
 
 EXCLUDED_VENDORS: Tuple[str, ...] = ("ZORO", "MIDLAND")
 UPC_REQUIRED_VENDORS: Set[str] = {"BCI"}
@@ -138,8 +149,26 @@ def clean_title(text: Any) -> str:
     return re.sub(r"\s+", " ", t).strip()
 
 
-def clean_mpn(mpn: str) -> str:
+def clean_mpn(mpn: str, title: str = "") -> str:
+    """
+    Extract real manufacturer MPN:
+    1. Prefer an explicit trailing `(MPN)` in the product title.
+    2. Apply optional `STRIP_MPN_PREFIX_REGEX`.
+    3. Apply optional `STRIP_MPN_PREFIXES` tuple.
+    """
+    if title:
+        m_title = re.search(r"\(([A-Za-z0-9\-]{3,20})\)\s*$", str(title).strip())
+        if m_title:
+            extracted = re.sub(r"[^A-Za-z0-9]", "", m_title.group(1)).upper()
+            if extracted:
+                return extracted
+
     m = str(mpn or "").strip().upper()
+    if STRIP_MPN_PREFIX_REGEX:
+        stripped = re.sub(STRIP_MPN_PREFIX_REGEX, "", m)
+        if len(stripped) >= 3:
+            return stripped
+
     for pfx in STRIP_MPN_PREFIXES:
         if m.startswith(pfx.upper()) and len(m) > len(pfx) + 3:
             m = m[len(pfx):]
@@ -221,8 +250,8 @@ def build_sku_record(
     in_stock: str = "YES",
 ) -> Optional[Dict[str, Any]]:
     sku_clean = str(sku or "").strip().upper()
-    mpn_clean_raw = clean_mpn(mpn or sku_clean)
     title_clean = clean_title(title)
+    mpn_clean_raw = clean_mpn(mpn or sku_clean, title=title_clean)
     brand_clean = norm_brand(brand)
     if len(sku_clean) < 2 or len(title_clean) < 4 or not (0.50 <= raw_price <= 1500.0):
         return None
@@ -420,7 +449,7 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
     now_iso = datetime.now(timezone.utc).isoformat()
     inserted = 0
     for r in records:
-        mpn = str(r.get("mpn") or "").strip().upper()
+        mpn = clean_mpn(str(r.get("mpn") or "").strip().upper(), title=str(r.get("title") or ""))
         raw_upc = normalize_upc(r.get("upc"))
         gtin14 = raw_upc.zfill(14) if raw_upc else (f"MPN:{mpn}" if mpn else "")
         if not gtin14:
@@ -465,41 +494,69 @@ def run_ingestion(
 
     try:
         blocked = load_blocked_brands()
+
+        # Auto-sanitize any existing normalized Parquet MPNs on startup
+        sanitized_existing = 0
+        if NORM_PQ.exists():
+            try:
+                old_pq = pd.read_parquet(NORM_PQ)
+                if "mpn_clean" in old_pq.columns and "title" in old_pq.columns:
+                    new_mpns = []
+                    for _, row in old_pq.iterrows():
+                        raw_m = str(row.get("clean_mpn") or row.get("mpn_clean") or row.get("mpn") or "")
+                        cleaned_m = re.sub(r"[^A-Z0-9]", "", clean_mpn(raw_m, title=str(row.get("title") or "")))
+                        if cleaned_m != raw_m.strip().upper():
+                            sanitized_existing += 1
+                        new_mpns.append(cleaned_m)
+                    if sanitized_existing > 0:
+                        old_pq["mpn_clean"] = new_mpns
+                        old_pq["clean_mpn"] = new_mpns
+                        old_pq.to_parquet(NORM_PQ, index=False)
+                        old_pq.to_csv(NORM_CSV, index=False)
+                        logger.info(f"Sanitized {sanitized_existing:,} existing MPNs in {NORM_PQ.name}.")
+            except Exception as exc:
+                logger.warning(f"Could not sanitize existing {NORM_PQ.name}: {exc}")
+
         records = harvest_catalog(
             blocked=blocked,
             max_items=max_items,
             inbound_per_unit=inbound_per_unit,
             max_pages=max_pages,
         )
-        if not records:
+        if not records and sanitized_existing == 0:
             logger.warning("No valid IP-clean SKUs harvested for Weiner's Ltd.")
             return 0
 
-        df_new = pd.DataFrame(records)
-        dfs = [df_new]
-        if NORM_PQ.exists():
+        if records:
+            df_new = pd.DataFrame(records)
+            dfs = [df_new]
+            if NORM_PQ.exists():
+                try:
+                    dfs.append(pd.read_parquet(NORM_PQ))
+                except Exception:
+                    pass
+
+            df = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["mpn_clean", "title"], keep="first")
+            df.to_csv(OUT_CSV, index=False)
+            shutil.copy2(OUT_CSV, INDEXED_CSV)
+            df.to_csv(NORM_CSV, index=False)
             try:
-                dfs.append(pd.read_parquet(NORM_PQ))
+                df.to_parquet(NORM_PQ, index=False)
             except Exception:
                 pass
 
-        df = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["mpn_clean", "title"], keep="first")
-        df.to_csv(OUT_CSV, index=False)
-        shutil.copy2(OUT_CSV, INDEXED_CSV)
-        df.to_csv(NORM_CSV, index=False)
-        try:
-            df.to_parquet(NORM_PQ, index=False)
-        except Exception:
-            pass
+            enq = enqueue_to_sqlite(df.to_dict(orient="records"))
+            has_any_upc = bool((df["upc"].astype(str).str.len() >= 11).any()) if "upc" in df.columns else False
+            logger.info(
+                f"Saved {len(df):,} Weiner's Ltd SKUs -> {OUT_CSV}, {INDEXED_CSV}, & {NORM_PQ} "
+                f"(enqueued {enq:,} into SQLite queue | has_upcs={has_any_upc})."
+            )
+            total_out = len(df)
+        else:
+            has_any_upc = False
+            total_out = sanitized_existing
 
-        enq = enqueue_to_sqlite(df.to_dict(orient="records"))
-        has_any_upc = bool((df["upc"].astype(str).str.len() >= 11).any()) if "upc" in df.columns else False
-        logger.info(
-            f"Saved {len(df):,} Weiner's Ltd SKUs -> {OUT_CSV}, {INDEXED_CSV}, & {NORM_PQ} "
-            f"(enqueued {enq:,} into SQLite queue | has_upcs={has_any_upc})."
-        )
-
-        if not skip_pipeline and (run_pipeline or len(records) > 0):
+        if not skip_pipeline and (run_pipeline or len(records) > 0 or sanitized_existing > 0):
             pipeline_cmds: List[List[str]] = []
             if has_any_upc:
                 pipeline_cmds.append([
@@ -516,7 +573,7 @@ def run_ingestion(
                 if Path(cmd[1]).exists():
                     subprocess.run(cmd, check=False)
 
-        return len(df)
+        return total_out
     finally:
         try:
             fcntl.flock(lock_fp, fcntl.LOCK_UN)
@@ -526,7 +583,7 @@ def run_ingestion(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Weiner's Ltd Catalog Scraper v3.6")
+    parser = argparse.ArgumentParser(description="Weiner's Ltd Catalog Scraper v3.7")
     parser.add_argument("--max-items", type=int, default=0)
     parser.add_argument("--max-pages", type=int, default=40)
     parser.add_argument("--inbound-per-unit", type=float, default=0.35)
