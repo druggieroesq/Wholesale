@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-tools/auto_cross_catalog_matcher_daemon.py (v3.4 — Wawak/WeinersLtd Aliases + Full Preserved Statuses)
----------------------------------------------------------------------------------------------------------
+tools/auto_cross_catalog_matcher_daemon.py (v3.5 — Keepa Priority Lock + Wawak/WeinersLtd Aliases + Full Preserved Statuses)
+-------------------------------------------------------------------------------------------------------------------------------
 Universal Cross-Catalog Matcher & Keepa Hydration Daemon:
 - Dynamically loads normalized distributor catalogs from data/catalogs/wholesale_catalogs/indexed/
   (*.parquet / *.csv), skipping Zoro, Midland Metal, and older short-name duplicate Parquet files.
@@ -12,6 +12,8 @@ Universal Cross-Catalog Matcher & Keepa Hydration Daemon:
     UPC is a BONUS (`[HAS UPC]`), NOT a requirement — rows pass via MPN/SKU (`[ORDER BY MPN]`)
     as long as COGS/Buy Box >= 15% and profit/velocity floors are met.
 - Hydrates staged `NEEDS_KEEPA_HYDRATION` rows in batches of 100 via Keepa API with clean 429 early-exit.
+- Yields automatically before spending Keepa tokens when `multipack_reverse_upc_hunter.py` holds
+  `/tmp/keepa_catalog_priority.lock` (via `tools/keepa_priority.py`).
 - Preserves all terminal/audit statuses on `ON CONFLICT(asin) DO UPDATE`.
 """
 
@@ -40,6 +42,8 @@ try:
     load_dotenv(ROOT_DIR / ".env")
 except Exception:
     pass
+
+from tools.keepa_priority import yield_if_catalog_priority
 
 MIN_VERIFIED_VELOCITY = 30
 MIN_VERIFIED_NET_PROFIT = 2.50
@@ -462,6 +466,7 @@ def hydrate_staged_keepa_leads(conn: sqlite3.Connection, max_asins: int = 300) -
     now_iso = datetime.now(timezone.utc).isoformat()
 
     for i in range(0, len(asins), 100):
+        yield_if_catalog_priority(logger)
         batch = asins[i : i + 100]
         try:
             resp = requests.get(
@@ -909,7 +914,7 @@ def run_cross_catalog_match() -> int:
 
 
 def run_daemon(interval_seconds: int = 1800) -> None:
-    logger.info(f"Auto Cross-Catalog Matcher & Hydrator Daemon v3.4 ACTIVE (interval: {interval_seconds}s)...")
+    logger.info(f"Auto Cross-Catalog Matcher & Hydrator Daemon v3.5 ACTIVE (interval: {interval_seconds}s)...")
     while True:
         try:
             run_cross_catalog_match()
@@ -922,7 +927,7 @@ def run_daemon(interval_seconds: int = 1800) -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Universal Cross-Catalog Matcher & Keepa Hydrator Daemon v3.4")
+    parser = argparse.ArgumentParser(description="Universal Cross-Catalog Matcher & Keepa Hydrator Daemon v3.5")
     parser.add_argument("--run-once", action="store_true", help="Run a single match + hydration pass and exit")
     parser.add_argument("--interval", type=int, default=1800, help="Loop interval in seconds")
     args = parser.parse_args()
