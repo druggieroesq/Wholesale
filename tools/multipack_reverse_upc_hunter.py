@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-tools/multipack_reverse_upc_hunter.py (v3.8 — upc_gtin14 Support + Duplicate Skip + 2-Stage Keepa Token Optimization)
-------------------------------------------------------------------------------------------------------------------------
+tools/multipack_reverse_upc_hunter.py (v3.9 — Free /token Pre-Flight Gate + Smaller Batch Size + 2-Stage Funnel)
+-----------------------------------------------------------------------------------------------------------------
 Reverse-maps wholesale distributor catalogs against Amazon US using Keepa API in a 2-stage funnel:
   - Pass 1 (Catalog Sweep): `stats=90` WITHOUT `buybox=1` (1 token/SKU -> 3x throughput).
     Still receives full offerCountFBA, offerCountFBM, totalOfferCount, Amazon retail presence,
@@ -9,16 +9,19 @@ Reverse-maps wholesale distributor catalogs against Amazon US using Keepa API in
   - Pass 2 (Optional Finalists Only, `--verify-buybox-finalists`): `stats=90&buybox=1` (3 tokens/SKU)
     only on SKUs that pass all profit, velocity, low-competition, and 15% COGS gates.
 
-v3.8 Fixes:
-- Reads `upc`, `upc_raw`, `upc_gtin14`, and `gtin14` from normalized Parquet files (normalizing 14-digit
-  `00...` GTINs to 12-digit UPCs for Keepa).
-- Skips legacy duplicate short-name Parquet files.
+v3.9 Upgrades:
+- Adds `wait_for_keepa_tokens()` pre-flight check against `https://api.keepa.com/token` (free call).
+  Calculates exact sleep seconds from `refillIn` / `refillRate` so the script waits cleanly for
+  refills instead of triggering HTTP 429 rate-limit bounces.
+- Lowers default `--batch-size` from 100 to 25 (max 100) so batches clear quickly on 20 tok/min plans.
+- Preserves v3.8 `upc_gtin14` support, duplicate Parquet skipping, and 15% COGS floor.
 """
 
 import argparse
 import fcntl
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -27,7 +30,7 @@ import time
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Set, Tuple
 
 import pandas as pd
 import requests
@@ -56,6 +59,7 @@ HUNTER_LOCK = Path("/tmp/multipack_reverse_upc_hunter.lock")
 
 KEEPA_API_KEY = (os.getenv("KEEPA_API_KEY") or "").strip()
 KEEPA_PRODUCT_URL = "https://api.keepa.com/product"
+KEEPA_TOKEN_URL = "https://api.keepa.com/token"
 KEEPA_DOMAIN_US = 1
 
 MIN_VELOCITY = int(os.getenv("MIN_MONTHLY_VELOCITY", "30"))
@@ -63,7 +67,8 @@ MIN_NET_PROFIT = float(os.getenv("MIN_UNIT_NET_PROFIT", "2.50"))
 MIN_PROFIT_POOL = float(os.getenv("MIN_MONTHLY_PROFIT_POOL", "100.00"))
 MIN_COGS_RATIO = float(os.getenv("MIN_VERIFIED_COGS_RATIO", "0.15"))
 MAX_FBA_SELLERS = int(os.getenv("MAX_FBA_SELLERS", "6"))
-MIN_TOKEN_FLOOR = int(os.getenv("KEEPA_MIN_TOKEN_FLOOR", "15"))
+MIN_TOKEN_FLOOR = int(os.getenv("KEEPA_MIN_TOKEN_FLOOR", "5"))
+MAX_TOKEN_WAIT_SECONDS = int(os.getenv("KEEPA_MAX_TOKEN_WAIT_SECONDS", "900"))
 
 EXCLUDED_VENDORS = {"ZORO", "MIDLAND", "MIDLAND METAL"}
 SKIP_DUPLICATE_PARQUETS = {
@@ -131,23 +136,75 @@ def is_brand_blocked(brand: str, blocked: Set[str]) -> bool:
     return False
 
 
+def wait_for_keepa_tokens(needed: int) -> int:
+    """
+    Free pre-flight check against Keepa `/token`.
+    Sleeps cleanly until `tokensLeft >= needed + MIN_TOKEN_FLOOR` instead of hitting HTTP 429.
+    Returns the last observed `tokensLeft` (or -1 if timeout/unreachable).
+    """
+    if not KEEPA_API_KEY:
+        return -1
+
+    target = max(1, needed + MIN_TOKEN_FLOOR)
+    waited = 0.0
+
+    while waited <= MAX_TOKEN_WAIT_SECONDS:
+        try:
+            resp = requests.get(KEEPA_TOKEN_URL, params={"key": KEEPA_API_KEY}, timeout=15)
+            resp.raise_for_status()
+            data = resp.json()
+            tokens_left = int(data.get("tokensLeft", 0))
+            refill_in_ms = int(data.get("refillIn", 60000))
+            refill_rate = max(1, int(data.get("refillRate", 20)))
+
+            if tokens_left >= target:
+                return tokens_left
+
+            deficit = target - tokens_left
+            refill_in_s = max(2.0, refill_in_ms / 1000.0)
+            # Each minute refills `refill_rate` tokens
+            est_wait_s = refill_in_s if deficit <= refill_rate else (refill_in_s + math.ceil((deficit - refill_rate) / refill_rate) * 60.0)
+            sleep_s = min(90.0, max(5.0, est_wait_s))
+
+            logger.info(
+                f"Keepa token gate: tokensLeft={tokens_left} < target={target} "
+                f"(refillRate={refill_rate}/min, refillIn={refill_in_s:.0f}s) — sleeping {sleep_s:.0f}s..."
+            )
+            time.sleep(sleep_s)
+            waited += sleep_s
+        except Exception as exc:
+            logger.warning(f"Keepa /token check failed ({exc}); sleeping 15s...")
+            time.sleep(15)
+            waited += 15
+
+    logger.warning(f"Timed out waiting {MAX_TOKEN_WAIT_SECONDS}s for Keepa tokens.")
+    return -1
+
+
 def keepa_get_products(
     codes: List[str],
     code_type: str = "code",
     use_buybox: bool = False,
 ) -> Tuple[List[Dict[str, Any]], int]:
     """
-    Queries Keepa /product in batches of up to 100 codes.
+    Queries Keepa /product in batches up to 100 codes with a free `/token` pre-flight gate.
     - Pass 1 (`use_buybox=False`): `stats=90` -> 1 token/SKU (3x faster scanning).
     - Pass 2 (`use_buybox=True`):  `stats=90&buybox=1` -> 3 tokens/SKU (finalists only).
     """
     if not KEEPA_API_KEY or not codes:
         return [], 0
 
+    batch = codes[:100]
+    est_cost = len(batch) * (3 if use_buybox else 1)
+
+    tokens_ready = wait_for_keepa_tokens(est_cost)
+    if tokens_ready == -1:
+        return [], -1
+
     params: Dict[str, Any] = {
         "key": KEEPA_API_KEY,
         "domain": KEEPA_DOMAIN_US,
-        code_type: ",".join(codes[:100]),
+        code_type: ",".join(batch),
         "stats": 90,
         "history": 0,
     }
@@ -158,9 +215,10 @@ def keepa_get_products(
         try:
             resp = requests.get(KEEPA_PRODUCT_URL, params=params, timeout=45)
             if resp.status_code == 429:
-                wait_s = 15 * attempt
-                logger.warning(f"Keepa HTTP 429 — sleeping {wait_s}s (attempt {attempt}/3)...")
+                wait_s = 20 * attempt
+                logger.warning(f"Keepa HTTP 429 (unexpected after gate) — sleeping {wait_s}s (attempt {attempt}/3)...")
                 time.sleep(wait_s)
+                wait_for_keepa_tokens(est_cost)
                 continue
             resp.raise_for_status()
             data = resp.json()
@@ -297,17 +355,20 @@ def upsert_verified_deal(conn: sqlite3.Connection, row: Dict[str, Any]) -> None:
 def run_hunter(
     vendors: List[str],
     max_per_vendor: int = 500,
+    batch_size: int = 25,
     verify_buybox_finalists: bool = False,
 ) -> None:
     if not KEEPA_API_KEY:
         logger.error("KEEPA_API_KEY missing; aborting.")
         return
 
+    batch_size = max(1, min(100, int(batch_size)))
     blocked = load_blocked_brands()
     candidates = load_candidate_rows(vendors, max_per_vendor=max_per_vendor)
     logger.info(
         f"Loaded {len(candidates):,} unique-UPC catalog rows for Pass 1 "
-        f"(stats=90, NO buybox=1 -> 1 token/SKU | verify_buybox_finalists={verify_buybox_finalists})."
+        f"(batch_size={batch_size} | stats=90, NO buybox=1 -> 1 token/SKU | "
+        f"verify_buybox_finalists={verify_buybox_finalists})."
     )
     if not candidates:
         return
@@ -320,8 +381,8 @@ def run_hunter(
     quarantined = 0
     finalists: List[Dict[str, Any]] = []
 
-    for i in range(0, len(candidates), 100):
-        chunk = candidates[i : i + 100]
+    for i in range(0, len(candidates), batch_size):
+        chunk = candidates[i : i + batch_size]
         upc_map = {c["upc"]: c for c in chunk}
         products, tokens_left = keepa_get_products(list(upc_map.keys()), code_type="code", use_buybox=False)
 
@@ -396,18 +457,18 @@ def run_hunter(
 
         conn.commit()
         logger.info(
-            f"Pass 1 progress: {min(i + 100, len(candidates))}/{len(candidates)} | "
+            f"Pass 1 progress: {min(i + batch_size, len(candidates))}/{len(candidates)} | "
             f"promoted={promoted} | quarantined={quarantined} | tokensLeft={tokens_left}"
         )
-        if tokens_left != -1 and tokens_left < MIN_TOKEN_FLOOR:
-            logger.info(f"Keepa tokens low ({tokens_left} < {MIN_TOKEN_FLOOR}); pausing Pass 1.")
-            break
 
     # Pass 2: Finalists Only with buybox=1 (3 tokens/SKU)
     if verify_buybox_finalists and finalists:
-        logger.info(f"Running Pass 2 (buybox=1, 3 tok/SKU) on {len(finalists)} finalist ASINs...")
-        for j in range(0, len(finalists), 100):
-            f_chunk = finalists[j : j + 100]
+        p2_batch = max(1, min(batch_size, 30))
+        logger.info(
+            f"Running Pass 2 (buybox=1, 3 tok/SKU, batch_size={p2_batch}) on {len(finalists)} finalist ASINs..."
+        )
+        for j in range(0, len(finalists), p2_batch):
+            f_chunk = finalists[j : j + p2_batch]
             f_map = {d["asin"]: d for d in f_chunk}
             products, tokens_left = keepa_get_products(list(f_map.keys()), code_type="asin", use_buybox=True)
             for prod in products:
@@ -422,16 +483,16 @@ def run_hunter(
                     deal["notes"] = f"[PASS 2 BB VERIFIED] | {deal['notes']}"
                 upsert_verified_deal(conn, deal)
             conn.commit()
-            if tokens_left != -1 and tokens_left < MIN_TOKEN_FLOOR:
-                logger.info(f"Keepa tokens low ({tokens_left}) during Pass 2; pausing.")
-                break
+            logger.info(
+                f"Pass 2 progress: {min(j + p2_batch, len(finalists))}/{len(finalists)} | tokensLeft={tokens_left}"
+            )
 
     conn.close()
     logger.info(f"DONE: promoted={promoted} | quarantined={quarantined} | pass2_finalists={len(finalists)}")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Multipack Reverse UPC Hunter v3.8 (2-Stage Keepa Token Funnel)")
+    parser = argparse.ArgumentParser(description="Multipack Reverse UPC Hunter v3.9 (Free /token Gate + 2-Stage Funnel)")
     parser.add_argument(
         "--vendors",
         type=str,
@@ -439,6 +500,7 @@ def main() -> None:
         help="Comma-separated list of vendors to scan",
     )
     parser.add_argument("--max-per-vendor", type=int, default=500, help="Max unique UPCs per vendor per run")
+    parser.add_argument("--batch-size", type=int, default=25, help="UPCs per Keepa batch (default 25, max 100)")
     parser.add_argument(
         "--verify-buybox-finalists",
         action="store_true",
@@ -459,6 +521,7 @@ def main() -> None:
         run_hunter(
             vendors=vendor_list,
             max_per_vendor=args.max_per_vendor,
+            batch_size=args.batch_size,
             verify_buybox_finalists=args.verify_buybox_finalists,
         )
     finally:
