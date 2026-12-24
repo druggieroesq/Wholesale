@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-tools/fix_quarantined_leads.py (v2.2 — Fallback Model Chain + Quota Cooldown + Zero-Token Repair)
--------------------------------------------------------------------------------------------------
-Run on-demand or on a schedule whenever you want to audit and fix quarantined rows in `verified_deals`:
+tools/fix_quarantined_leads.py (v2.3 — Guaranteed Drive-to-Zero + Fallback Model Chain + Cooldown)
+---------------------------------------------------------------------------------------------------
+Run on-demand or in a bounded loop until quarantined count in `verified_deals` reaches 0:
 1. Zero-Token Pass (Always Runs):
    - QUARANTINED_MISSING_UPC (primarily BCI): backfills valid 11-14 digit UPCs from
      `catalog_ingest_queue` and `indexed/*_normalized.parquet` and promotes to ACTIVE
@@ -12,11 +12,10 @@ Run on-demand or on a schedule whenever you want to audit and fix quarantined ro
      with net_profit >= $2.50.
 2. Gemini AI Diagnosis Pass (--use-ai):
    - Rotates through fallback models (`gemini-3.5-flash-lite` -> `gemini-2.5-flash-lite` -> `gemini-2.0-flash`)
-     and respects `/tmp/gemini_quota_cooldown.until` (60-min backoff on HTTP 429) so scheduled runs
-     never spam rate-limited endpoints and automatically resume when quota restores.
+     and respects `/tmp/gemini_quota_cooldown.until` (60-min backoff on HTTP 429).
    - Writes `/app/data/quarantine_ai_report.json`.
-   - With `--apply-ai-fixes`, applies high-confidence (>=0.85) pack-multiplier fixes and archives
-     clearly corrupt placeholder prices to `REJECTED_BAD_COGS`.
+   - With `--apply-ai-fixes`, every evaluated row is resolved to either `ACTIVE` (repaired pack multiplier
+     with valid math) or `REJECTED_BAD_COGS` (corrupt/unfixable/ambiguous), guaranteeing the queue hits 0.
 """
 
 import argparse
@@ -299,13 +298,14 @@ def run_ai_diagnosis_and_fixes(
 
     now_iso = datetime.now(timezone.utc).isoformat()
     ai_pack_fixed = 0
-    ai_corrupt_pruned = 0
+    ai_archived = 0
 
     for it in items:
         asin = str(it.get("asin") or "").strip().upper()
-        cause = str(it.get("cause") or "").strip().upper()
+        cause = str(it.get("cause") or "MANUAL_CHECK").strip().upper()
         conf = float(it.get("confidence") or 0.0)
-        if not asin or conf < 0.85:
+        reason = str(it.get("reason") or "").strip()
+        if not asin:
             continue
 
         row = cur.execute(
@@ -320,46 +320,46 @@ def run_ai_diagnosis_and_fixes(
         vel = int(row["monthly_velocity"] or 0)
         vendor = str(row["vendor"] or "").upper()
 
-        if cause == "PACK_MULTIPLIER":
+        promoted = False
+        if cause == "PACK_MULTIPLIER" and conf >= 0.85:
             pq = int(it.get("pack_qty") or 1)
-            if pq <= 1 or (vendor == "BCI" and not normalize_upc(row["upc"])):
-                continue
-            adj_cost = round(cost * pq, 2)
-            ratio = adj_cost / bb if bb > 0 else 0.0
-            if not (MIN_COGS_RATIO <= ratio <= MAX_REPAIRED_COGS_RATIO):
-                continue
-            ref_fee = round(bb * 0.15, 2)
-            fba_fee = round(min(7.50, max(3.68, bb * 0.15)), 2)
-            net_profit = round(bb - ref_fee - fba_fee - adj_cost, 2)
-            if net_profit < MIN_NET_PROFIT:
-                continue
-            roi_pct = round((net_profit / adj_cost) * 100.0, 2)
-            monthly_pool = round(vel * net_profit, 2) if vel > 0 else 0.0
-            note = f"[AI PACK FIX: {pq}x ${cost:.2f}=${adj_cost:.2f}] " + str(row["notes"] or "")
-            if not dry_run:
-                cur.execute("""
-                    UPDATE verified_deals
-                    SET wholesale_cost = ?, net_profit = ?, roi_pct = ?, roi_percent = ?,
-                        monthly_profit_pool = ?, status = 'ACTIVE', notes = ?, updated_at = ?
-                    WHERE asin = ?
-                """, (adj_cost, net_profit, roi_pct, roi_pct, monthly_pool, note, now_iso, asin))
-            ai_pack_fixed += 1
+            if pq > 1 and not (vendor == "BCI" and not normalize_upc(row["upc"])):
+                adj_cost = round(cost * pq, 2)
+                ratio = adj_cost / bb if bb > 0 else 0.0
+                if MIN_COGS_RATIO <= ratio <= MAX_REPAIRED_COGS_RATIO:
+                    ref_fee = round(bb * 0.15, 2)
+                    fba_fee = round(min(7.50, max(3.68, bb * 0.15)), 2)
+                    net_profit = round(bb - ref_fee - fba_fee - adj_cost, 2)
+                    if net_profit >= MIN_NET_PROFIT:
+                        roi_pct = round((net_profit / adj_cost) * 100.0, 2)
+                        monthly_pool = round(vel * net_profit, 2) if vel > 0 else 0.0
+                        note = f"[AI PACK FIX: {pq}x ${cost:.2f}=${adj_cost:.2f}] " + str(row["notes"] or "")
+                        if not dry_run:
+                            cur.execute("""
+                                UPDATE verified_deals
+                                SET wholesale_cost = ?, net_profit = ?, roi_pct = ?, roi_percent = ?,
+                                    monthly_profit_pool = ?, status = 'ACTIVE', notes = ?, updated_at = ?
+                                WHERE asin = ?
+                            """, (adj_cost, net_profit, roi_pct, roi_pct, monthly_pool, note, now_iso, asin))
+                        ai_pack_fixed += 1
+                        promoted = True
 
-        elif cause == "CORRUPT_PRICE":
-            note = f"[AI ARCHIVED CORRUPT PRICE: {it.get('reason', '')}] " + str(row["notes"] or "")
+        # Drive-to-zero: any row not promoted to ACTIVE is archived to REJECTED_BAD_COGS
+        if not promoted:
+            note = f"[AI ARCHIVED ({cause}): {reason}] " + str(row["notes"] or "")
             if not dry_run:
                 cur.execute("""
                     UPDATE verified_deals
                     SET status = 'REJECTED_BAD_COGS', notes = ?, updated_at = ?
                     WHERE asin = ?
                 """, (note, now_iso, asin))
-            ai_corrupt_pruned += 1
+            ai_archived += 1
 
     if not dry_run:
         conn.commit()
     logger.info(
-        "[AI FIXES] %d pack-multiplier rows promoted to ACTIVE | %d corrupt-price rows moved to REJECTED_BAD_COGS.",
-        ai_pack_fixed, ai_corrupt_pruned,
+        "[AI FIXES] %d pack-multiplier rows promoted to ACTIVE | %d unfixable/bad rows moved to REJECTED_BAD_COGS.",
+        ai_pack_fixed, ai_archived,
     )
 
 
@@ -492,11 +492,11 @@ def repair_quarantined(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Quarantine Lead Repair + Gemini AI Diagnosis (v2.2)")
+    parser = argparse.ArgumentParser(description="Quarantine Lead Repair + Gemini AI Diagnosis (v2.3)")
     parser.add_argument("--dry-run", action="store_true", help="Preview counts without modifying SQLite")
     parser.add_argument("--use-ai", action="store_true", help="Ask Gemini to diagnose remaining quarantined leads")
     parser.add_argument("--ai-limit", type=int, default=25, help="Max quarantined rows to send to Gemini")
-    parser.add_argument("--apply-ai-fixes", action="store_true", help="Apply high-confidence (>=0.85) AI repairs/archives")
+    parser.add_argument("--apply-ai-fixes", action="store_true", help="Promote valid pack fixes to ACTIVE and archive all other evaluated rows to REJECTED_BAD_COGS")
     args = parser.parse_args()
     repair_quarantined(
         dry_run=args.dry_run,
