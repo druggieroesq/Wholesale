@@ -2,18 +2,19 @@
 """
 tools/anti_regating_pulse_daemon.py
 -----------------------------------
-Automated Brand Anchor Keeper & Staggered Anti-Regating Pulse Daemon (v7.2 Production)
+Automated Brand Anchor Keeper & Staggered Anti-Regating Pulse Daemon (v7.3 Production)
 Features:
 1. Tracks brands that required formal approval and were ungated.
 2. Creates/updates FBM Anchor Listings via Amazon SP-API Listings Items API (2021-08-01).
 3. Staggered Jitter Architecture:
-   - Deterministic brand-specific pulse window: 145 to 168 days (randomized by brand hash).
-   - Dynamic pulse duration: 10 to 18 days.
+  - Deterministic brand-specific pulse window: 145 to 168 days (randomized by brand hash).
+  - Dynamic pulse duration: 10 to 18 days.
 4. Realistic price guardrail: 1.85x to 2.15x Buy Box with cent randomization (.49, .79, .95).
 5. 14-day handling time valve on Dormancy-Keeper offer.
 6. Automatically reverts Qty back to 0 when brand-specific pulse duration expires.
 7. Direct Telegram audit alerts for active and concluded pulses.
 8. Auto-ingests approved brands from hunter_engine.db and local catalogs.
+9. Yields cleanly when /tmp/keepa_catalog_priority.lock is held (via tools/keepa_priority.py).
 """
 
 import os
@@ -33,6 +34,8 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 load_dotenv(ROOT_DIR / ".env", override=False)
+
+from tools.keepa_priority import yield_if_catalog_priority
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] AntiRegate: %(message)s")
 logger = logging.getLogger("AntiRegateDaemon")
@@ -283,9 +286,10 @@ def evaluate_and_run_pulse() -> List[Dict[str, Any]]:
 
 
 def daemon_loop():
-    logger.info("Anti-Regating Pulse Daemon loop started. Checking intervals every 24 hours.")
+    logger.info("Anti-Regating Pulse Daemon loop v7.3 started. Checking intervals every 24 hours.")
     while True:
         try:
+            yield_if_catalog_priority(logger)
             acts = evaluate_and_run_pulse()
             logger.info(f"Evaluated brand registry. Actions executed: {len(acts)}")
         except Exception as e:
