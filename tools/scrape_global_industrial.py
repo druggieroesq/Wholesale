@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """
-tools/scrape_global_industrial.py (v3.6 — MPN-First + 15% COGS Guard + Smart SP-API Hook + No Dup Parquet)
-----------------------------------------------------------------------------------------------------------
+tools/scrape_global_industrial.py (v3.7 — Auto-Exports global_industrial_normalized.parquet + Keepa Priority Lock)
+-------------------------------------------------------------------------------------------------------------------
 - Authenticates to Global Industrial (`globalindustrial.com`) using universal `DISTRIBUTOR_USER` and
   `DISTRIBUTOR_PASS` environment variables (with optional `GLOBAL_INDUSTRIAL_USER` / `GLOBAL_INDUSTRIAL_PASS` fallback).
 - Routes Playwright through `RESIDENTIAL_PROXY` (if set) to bypass HTTP 403 bot-walls; if unset, skips
   the blocked storefront crawl cleanly (unless `FORCE_NO_PROXY_SCRAPE=1`) and goes straight to Keepa MRO discovery.
-- Policy aligned with v3.3 matcher & v20.86 sheet pusher:
-  * UPC is a BONUS (`[HAS UPC]`), NOT a requirement for Global Industrial — rows pass via MPN/SKU (`[ORDER BY MPN]`).
-  * Hard `COGS / Buy Box >= 15%` guard routes sub-15% anomalies to `QUARANTINED_PACK_CHECK`.
+- NEW in v3.7:
+  - Always merges & exports Keepa MRO Discovery leads into `indexed/global_industrial_normalized.parquet/.csv`
+    (and `Global_Industrial_Catalog.csv`) so Global Industrial grows beyond its 5-row seed file even without a proxy.
+  - Loads existing `global_industrial_normalized.parquet` into `catalog_lookup` on startup.
+  - Integrates `yield_if_catalog_priority` before Keepa API calls.
+- Policy aligned with v3.6 matcher & v20.86 sheet pusher:
+  - UPC is a BONUS (`[HAS UPC]`), NOT a requirement for Global Industrial — rows pass via MPN/SKU (`[ORDER BY MPN]`).
+  - Hard `COGS / Buy Box >= 15%` guard routes sub-15% anomalies to `QUARANTINED_PACK_CHECK`.
 - Ingest Hygiene: `clean_title()` (`html.unescape()` + shipping-warning strip) and 13->12 EAN->UPC normalization.
-- Exports canonical `Global_Industrial_Catalog.csv` and `indexed/global_industrial_normalized.csv/.parquet`
-  (no longer writes duplicate `global_normalized.*`).
 - Automatically chains `spapi_upc_matcher.py` ONLY when UPCs exist, then
   `auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py`.
 """
@@ -29,7 +32,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote_plus, urljoin, urlparse
 
 import pandas as pd
@@ -42,6 +45,12 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 load_dotenv(ROOT_DIR / ".env", override=True)
+
+try:
+    from tools.keepa_priority import yield_if_catalog_priority
+except Exception:
+    def yield_if_catalog_priority(_logger=None):
+        return None
 
 VENDOR_NAME = "GLOBAL INDUSTRIAL"
 MIN_VERIFIED_VELOCITY = 30
@@ -65,6 +74,7 @@ INDEXED_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "indexed"
 INCOMING_DIR.mkdir(parents=True, exist_ok=True)
 INDEXED_DIR.mkdir(parents=True, exist_ok=True)
 
+NORM_PQ = INDEXED_DIR / "global_industrial_normalized.parquet"
 BASE_URL = "https://www.globalindustrial.com"
 DISTRIBUTOR_USER = (os.getenv("DISTRIBUTOR_USER") or os.getenv("GLOBAL_INDUSTRIAL_USER") or "").strip()
 DISTRIBUTOR_PASS = (os.getenv("DISTRIBUTOR_PASS") or os.getenv("GLOBAL_INDUSTRIAL_PASS") or "").strip()
@@ -375,7 +385,7 @@ def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[D
     return found
 
 
-def harvest_rendered_cards(html_doc: str, blocked: Set[str]) -> tuple[List[Dict[str, Any]], List[str]]:
+def harvest_rendered_cards(html_doc: str, blocked: Set[str]) -> Tuple[List[Dict[str, Any]], List[str]]:
     soup = BeautifulSoup(html_doc, "html.parser")
     cards_found: List[Dict[str, Any]] = []
     pdp_urls: List[str] = []
@@ -526,11 +536,25 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
     return inserted
 
 
-def save_catalog(rows: List[Dict[str, Any]]) -> None:
+def save_catalog(rows: List[Dict[str, Any]]) -> Tuple[int, bool]:
+    """Merges new Global Industrial records with existing `global_industrial_normalized.parquet` and saves all canonical files."""
     if not rows:
-        logger.warning("No Global Industrial portal rows scraped; keeping existing catalog files intact.")
-        return
-    df = pd.DataFrame(rows).drop_duplicates(subset=["sku", "title"])
+        logger.warning("No new Global Industrial rows to save; keeping existing catalog files intact.")
+        return 0, False
+
+    df_new = pd.DataFrame(rows)
+    dfs = [df_new]
+    if NORM_PQ.exists():
+        try:
+            dfs.append(pd.read_parquet(NORM_PQ))
+        except Exception:
+            pass
+    df = pd.concat(dfs, ignore_index=True)
+    if "sku" in df.columns and "title" in df.columns:
+        df = df.drop_duplicates(subset=["sku", "title"], keep="first")
+    elif "mpn_clean" in df.columns:
+        df = df.drop_duplicates(subset=["brand", "mpn_clean"], keep="first")
+
     for p in (
         INCOMING_DIR / "Global_Industrial_Catalog.csv",
         INDEXED_DIR / "Global_Industrial_Catalog.csv",
@@ -538,17 +562,26 @@ def save_catalog(rows: List[Dict[str, Any]]) -> None:
     ):
         df.to_csv(p, index=False)
     try:
-        df.to_parquet(INDEXED_DIR / "global_industrial_normalized.parquet", index=False)
-    except Exception:
-        pass
+        df.to_parquet(NORM_PQ, index=False)
+    except Exception as exc:
+        logger.warning("Could not write %s: %s", NORM_PQ, exc)
+
     enq = enqueue_to_sqlite(rows)
-    logger.info("Saved %d normalized Global Industrial SKUs to incoming/ and indexed/ (enqueued %d into SQLite queue).", len(df), enq)
+    has_upcs = bool(
+        "upc" in df.columns and df["upc"].fillna("").astype(str).str.strip().str.len().ge(11).any()
+    )
+    logger.info(
+        "Saved %d normalized Global Industrial SKUs -> %s (enqueued %d new | has_upcs=%s).",
+        len(df), NORM_PQ, enq, has_upcs,
+    )
+    return len(df), has_upcs
 
 
 def keepa_request_with_retry(
     method: str, url: str, params: Dict[str, Any], json_body: Optional[Dict[str, Any]] = None
 ) -> Dict[str, Any]:
     for attempt in range(1, 16):
+        yield_if_catalog_priority(logger)
         try:
             if method == "POST":
                 resp = requests.post(url, params=params, json=json_body, headers={"Content-Type": "application/json"}, timeout=45)
@@ -615,9 +648,13 @@ def post_leads_safe(leads: List[Dict[str, Any]]) -> None:
             pass
 
 
-def run_global_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float], pages: int = 3) -> int:
+def run_global_keepa_finder(
+    blocked: Set[str],
+    catalog_lookup: Dict[str, float],
+    pages: int = 3,
+) -> Tuple[int, List[Dict[str, Any]]]:
     if not KEEPA_API_KEY:
-        return 0
+        return 0, []
     clean_brands = [b for b in GLOBAL_MRO_BRANDS if not is_blocked(b, b, blocked)]
     seen: Set[str] = set()
     if SEEN_ASINS_FILE.exists():
@@ -658,9 +695,11 @@ def run_global_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float],
 
     new_asins = [a for a in dict.fromkeys(candidate_asins) if a not in seen]
     if not new_asins:
-        return 0
+        return 0, []
 
     qualified: List[Dict[str, Any]] = []
+    normalized_export: List[Dict[str, Any]] = []
+
     for i in range(0, len(new_asins), 25):
         chunk = new_asins[i : i + 25]
         try:
@@ -680,6 +719,7 @@ def run_global_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float],
                 continue
             seen.add(asin)
             mpn = str(prod.get("partNumber") or prod.get("model") or "").strip()
+            mpn_clean = re.sub(r"[^A-Z0-9]", "", mpn.upper())
             upc = next((normalize_upc(c) for fld in ("upcList", "eanList") for c in (prod.get(fld) or []) if normalize_upc(c)), "")
             if round((prod.get("packageWeight") or prod.get("itemWeight") or 0) / 453.592, 2) > 10.0:
                 continue
@@ -692,7 +732,7 @@ def run_global_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float],
             if bb < 13.50:
                 continue
 
-            real_cost = catalog_lookup.get(upc) or catalog_lookup.get(re.sub(r"[^A-Z0-9]", "", mpn.upper())) or 0.0
+            real_cost = catalog_lookup.get(upc) or catalog_lookup.get(mpn_clean) or 0.0
             has_verified_cost = real_cost > 0.25
             fba, fbm = max(0, int(stats.get("offerCountFBA") or 0)), max(0, int(stats.get("offerCountFBM") or 0))
             total_sellers = max(fba + fbm, int(current[11] if len(current) > 11 and current[11] and current[11] > 0 else 0))
@@ -765,11 +805,31 @@ def run_global_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float],
                 "direct_url": gi_url,
                 "notes": f"{order_tag} {cost_label} ({roi_pct:.1f}% ROI) | UPC: {upc or 'N/A'} | MPN: {mpn or 'N/A'} | {gi_url}",
             })
+            normalized_export.append({
+                "vendor": VENDOR_NAME,
+                "brand": brand.upper(),
+                "sku": mpn or asin,
+                "mpn": mpn or asin,
+                "mpn_clean": mpn_clean or asin,
+                "clean_mpn": mpn_clean or asin,
+                "upc": upc,
+                "upc_gtin14": upc.zfill(14) if upc else "",
+                "gtin14": upc.zfill(14) if upc else "",
+                "order_method": "HAS_UPC" if upc else "ORDER_BY_MPN",
+                "title": title[:180],
+                "unit_cost": round(landed_cogs / max(1, pack_count), 4),
+                "wholesale_cost": landed_cogs,
+                "pack_price": landed_cogs,
+                "pack_qty": pack_count,
+                "case_qty": pack_count,
+                "in_stock": "YES",
+                "direct_url": gi_url,
+            })
         time.sleep(1.5)
 
     SEEN_ASINS_FILE.write_text(json.dumps(sorted(seen), indent=2), encoding="utf-8")
     if not qualified:
-        return 0
+        return 0, []
 
     if os.path.exists(DB_PATH):
         conn = sqlite3.connect(DB_PATH, timeout=60.0)
@@ -815,11 +875,11 @@ def run_global_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float],
     if to_push:
         post_leads_safe(to_push)
     logger.info("Saved %d Global Industrial MRO leads (%d pushed, %d quarantined).", len(qualified), len(to_push), len(qualified) - len(to_push))
-    return len(qualified)
+    return len(qualified), normalized_export
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Global Industrial Full B2B Scraper + Keepa MRO Discovery (v3.6)")
+    parser = argparse.ArgumentParser(description="Global Industrial Full B2B Scraper + Keepa MRO Discovery (v3.7)")
     parser.add_argument("--max-items", type=int, default=15000)
     parser.add_argument("--max-pages", type=int, default=8)
     parser.add_argument("--keepa-pages", type=int, default=3)
@@ -838,6 +898,25 @@ def main() -> None:
     try:
         blocked = load_blocked_brands()
         records_by_key: Dict[str, Dict[str, Any]] = {}
+
+        catalog_lookup: Dict[str, float] = {}
+        has_any_upc = False
+        if NORM_PQ.exists():
+            try:
+                old_pq = pd.read_parquet(NORM_PQ)
+                for _, row in old_pq.iterrows():
+                    u = normalize_upc(row.get("upc") or row.get("upc_gtin14"))
+                    m = re.sub(r"[^A-Z0-9]", "", str(row.get("mpn_clean") or row.get("mpn") or "").upper())
+                    c = float(row.get("unit_cost") or row.get("wholesale_cost") or 0)
+                    if c > 0.25:
+                        if u:
+                            catalog_lookup[u] = c
+                            has_any_upc = True
+                        if m:
+                            catalog_lookup[m] = c
+                logger.info("Loaded %d existing Global Industrial SKUs from %s.", len(old_pq), NORM_PQ.name)
+            except Exception as exc:
+                logger.warning("Could not read existing %s: %s", NORM_PQ, exc)
 
         def _add_records(items: List[Dict[str, Any]]) -> int:
             added = 0
@@ -961,17 +1040,26 @@ def main() -> None:
                 logger.warning("Playwright notice: %s", exc)
 
         rows = list(records_by_key.values())[: args.max_items]
-        save_catalog(rows)
-        has_any_upc = any(bool(r.get("upc")) for r in rows)
-        catalog_lookup = {r["upc"]: float(r["unit_cost"]) for r in rows if r.get("upc")}
-        catalog_lookup.update({r["clean_mpn"]: float(r["unit_cost"]) for r in rows if r.get("clean_mpn")})
+        if rows:
+            _, upc_flag = save_catalog(rows)
+            has_any_upc = has_any_upc or upc_flag
+            for r in rows:
+                if r.get("upc"):
+                    catalog_lookup[r["upc"]] = float(r["unit_cost"])
+                if r.get("clean_mpn"):
+                    catalog_lookup[r["clean_mpn"]] = float(r["unit_cost"])
 
         keepa_leads = 0
+        keepa_records: List[Dict[str, Any]] = []
         if not args.skip_pipeline:
             if not rows:
                 logger.info("Global Industrial portal skipped/0 SKUs — running Global Industrial Keepa-Finder MRO discovery...")
-            keepa_leads = run_global_keepa_finder(blocked, catalog_lookup, pages=args.keepa_pages)
-        logger.info("Global Industrial v3.6 complete: portal_skus=%d, has_upcs=%s, keepa_leads=%d", len(rows), has_any_upc, keepa_leads)
+            keepa_leads, keepa_records = run_global_keepa_finder(blocked, catalog_lookup, pages=args.keepa_pages)
+            if keepa_records:
+                _, k_upc_flag = save_catalog(keepa_records)
+                has_any_upc = has_any_upc or k_upc_flag
+
+        logger.info("Global Industrial v3.7 complete: portal_skus=%d, has_upcs=%s, keepa_leads=%d", len(rows), has_any_upc, keepa_leads)
 
         if not args.skip_pipeline and (len(rows) > 0 or keepa_leads > 0):
             pipeline_cmds: List[List[str]] = []
