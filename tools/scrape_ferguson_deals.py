@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
 """
-tools/scrape_ferguson_deals.py (v3.5 — MPN-First + 15% COGS Guard + Smart SP-API Hook + Keepa 20/min Pacing)
--------------------------------------------------------------------------------------------------------------
+tools/scrape_ferguson_deals.py (v3.6 — Auto-Exports ferguson_normalized.parquet + Keepa Priority Lock + MPN-First)
+------------------------------------------------------------------------------------------------------------------
 - Authenticates to Ferguson (`ferguson.com`) using universal `DISTRIBUTOR_USER` and `DISTRIBUTOR_PASS`
   environment variables (with optional `FERGUSON_USER` / `FERGUSON_PASS` fallback) in HTTP/1.1 Chromium.
 - Routes Playwright through `RESIDENTIAL_PROXY` (if set) to bypass Akamai HTTP 403; if unset, skips
   the blocked storefront crawl cleanly (unless `FORCE_NO_PROXY_SCRAPE=1`) so it never stalls.
-- Policy aligned with v3.3 matcher & v20.86 sheet pusher:
-  * UPC is a BONUS (`[HAS UPC]`), NOT a requirement for Ferguson — rows pass via MPN/SKU (`[ORDER BY MPN]`).
-  * Hard `COGS / Buy Box >= 15%` guard routes sub-15% anomalies to `QUARANTINED_PACK_CHECK`.
+- NEW in v3.6:
+  - Always merges & exports Keepa MRO Discovery leads into `indexed/ferguson_normalized.parquet/.csv`
+    (and `Ferguson_Catalog.csv`) so Ferguson is never missing from `indexed/` even without a residential proxy.
+  - Loads existing `ferguson_normalized.parquet` into `catalog_lookup` on startup.
+  - Integrates `yield_if_catalog_priority` before Keepa API calls.
+- Policy aligned with v3.6 matcher & v20.86 sheet pusher:
+  - UPC is a BONUS (`[HAS UPC]`), NOT a requirement for Ferguson — rows pass via MPN/SKU (`[ORDER BY MPN]`).
+  - Hard `COGS / Buy Box >= 15%` guard routes sub-15% anomalies to `QUARANTINED_PACK_CHECK`.
 - Exports `incoming/Ferguson_Catalog.csv`, `indexed/Ferguson_Catalog.csv`, and
   `indexed/ferguson_normalized.csv/.parquet` with canonical `mpn_clean`, `upc_gtin14`, `unit_cost`,
   `pack_qty`, and `order_method` columns, and registers SKUs in SQLite `catalog_ingest_queue`.
-- Runs Keepa Reverse-MRO discovery tuned for a 20 tokens/min bucket (`perPage=100`, `tokensLeft <= 5`
-  throttle) and automatically triggers `spapi_upc_matcher.py` (only if UPCs exist),
-  `auto_cross_catalog_matcher_daemon.py`, and `push_full_backlog_to_sheet.py`.
 """
 
 import argparse
@@ -46,6 +48,12 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 load_dotenv(ROOT_DIR / ".env", override=True)
+
+try:
+    from tools.keepa_priority import yield_if_catalog_priority
+except Exception:
+    def yield_if_catalog_priority(_logger=None):
+        return None
 
 MIN_VERIFIED_VELOCITY = 30
 MIN_VERIFIED_NET_PROFIT = 2.50
@@ -634,6 +642,45 @@ def harvest_ferguson_catalog_playwright(
     return records
 
 
+def save_normalized_catalog(new_records: List[Dict[str, Any]]) -> Tuple[int, bool]:
+    """
+    Merges new Ferguson records with any existing `ferguson_normalized.parquet` and writes
+    canonical `Ferguson_Catalog.csv` and `indexed/ferguson_normalized.csv/.parquet`.
+    """
+    if not new_records:
+        return 0, False
+    df_new = pd.DataFrame(new_records)
+    dfs = [df_new]
+    if NORM_PQ.exists():
+        try:
+            dfs.append(pd.read_parquet(NORM_PQ))
+        except Exception:
+            pass
+    df = pd.concat(dfs, ignore_index=True)
+    if "ferguson_sku" in df.columns:
+        df = df.drop_duplicates(subset=["ferguson_sku"], keep="first")
+    elif "mpn_clean" in df.columns:
+        df = df.drop_duplicates(subset=["brand", "mpn_clean"], keep="first")
+
+    df.to_csv(OUT_CSV, index=False)
+    shutil.copy2(OUT_CSV, INDEXED_CSV)
+    df.to_csv(NORM_CSV, index=False)
+    try:
+        df.to_parquet(NORM_PQ, index=False)
+    except Exception as exc:
+        logger.warning(f"Could not write {NORM_PQ}: {exc}")
+
+    enq = enqueue_to_sqlite(df_new.to_dict(orient="records"))
+    has_upcs = bool(
+        "upc" in df.columns and df["upc"].fillna("").astype(str).str.strip().str.len().ge(11).any()
+    )
+    logger.info(
+        f"Exported {len(df):,} Ferguson SKUs -> {NORM_PQ} & {INDEXED_CSV} "
+        f"(enqueued {enq:,} new | has_upcs={has_upcs})."
+    )
+    return len(df), has_upcs
+
+
 def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
     if not records or not os.path.exists(DB_PATH):
         return 0
@@ -702,6 +749,7 @@ def keepa_request_with_retry(
     max_retries: int = 15,
 ) -> Dict[str, Any]:
     for attempt in range(1, max_retries + 1):
+        yield_if_catalog_priority(logger)
         try:
             if method == "POST":
                 resp = requests.post(
@@ -806,9 +854,9 @@ def fetch_keepa_batch(asins: List[str], batch_idx: int, total_batches: int) -> L
 def save_candidates_to_sqlite(
     qualified: List[Dict[str, Any]],
     catalog_lookup: Dict[str, float],
-) -> Tuple[int, List[Dict[str, Any]]]:
+) -> Tuple[int, List[Dict[str, Any]], List[Dict[str, Any]]]:
     if not qualified or not os.path.exists(DB_PATH):
-        return 0, []
+        return 0, [], []
 
     conn = sqlite3.connect(DB_PATH, timeout=60.0)
     conn.execute("PRAGMA journal_mode = WAL")
@@ -820,6 +868,7 @@ def save_candidates_to_sqlite(
 
     now_iso = datetime.now(timezone.utc).isoformat()
     verified_promoted: List[Dict[str, Any]] = []
+    normalized_export: List[Dict[str, Any]] = []
     saved_cc = 0
 
     for item in qualified:
@@ -871,6 +920,29 @@ def save_candidates_to_sqlite(
 
             if lead_status != "QUARANTINED_PACK_CHECK":
                 verified_promoted.append(item)
+
+            normalized_export.append({
+                "vendor": "FERGUSON",
+                "brand": item["brand"],
+                "sku": item.get("mpn") or item["asin"],
+                "mpn": item.get("mpn") or item["asin"],
+                "mpn_clean": mpn_key or item["asin"],
+                "clean_mpn": mpn_key or item["asin"],
+                "ferguson_sku": item.get("mpn") or item["asin"],
+                "upc": upc_key,
+                "upc_gtin14": upc_key.zfill(14) if upc_key else "",
+                "gtin14": upc_key.zfill(14) if upc_key else "",
+                "order_method": "HAS_UPC" if upc_key else "ORDER_BY_MPN",
+                "title": item["title"][:180],
+                "wholesale_cost": landed,
+                "unit_cost": round(landed / max(1, item["pack_count"]), 4),
+                "case_cost": landed,
+                "uom": "EA",
+                "pack_qty": item["pack_count"],
+                "case_qty": item["pack_count"],
+                "in_stock": "YES",
+                "direct_url": item["direct_url"],
+            })
 
             if vd_cols:
                 row_map = {
@@ -935,7 +1007,7 @@ def save_candidates_to_sqlite(
 
     conn.commit()
     conn.close()
-    return saved_cc, verified_promoted
+    return saved_cc, verified_promoted, normalized_export
 
 
 def evaluate_products(
@@ -1120,7 +1192,7 @@ def push_to_sheets(verified_leads: List[Dict[str, Any]]) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Ferguson B2B Catalog Scraper + Keepa Finder v3.5")
+    parser = argparse.ArgumentParser(description="Ferguson B2B Catalog Scraper + Keepa Finder v3.6")
     parser.add_argument("--brands", type=str, default=",".join(DEFAULT_FERGUSON_BRANDS))
     parser.add_argument("--max-pages", type=int, default=4, help="Max storefront search pages per Ferguson keyword")
     parser.add_argument("--per-page", type=int, default=100)
@@ -1144,14 +1216,32 @@ def main() -> None:
 
     try:
         blocked_brands = load_blocked_brands()
+
+        catalog_lookup: Dict[str, float] = {}
+        has_any_upc = False
+        if NORM_PQ.exists():
+            try:
+                old_pq = pd.read_parquet(NORM_PQ)
+                for _, row in old_pq.iterrows():
+                    u = normalize_upc(row.get("upc") or row.get("upc_gtin14"))
+                    m = re.sub(r"[^A-Z0-9]", "", str(row.get("mpn_clean") or row.get("mpn") or "").upper())
+                    c = float(row.get("unit_cost") or row.get("wholesale_cost") or 0)
+                    if c > 0.25:
+                        if u:
+                            catalog_lookup[u] = c
+                            has_any_upc = True
+                        if m:
+                            catalog_lookup[m] = c
+                logger.info(f"Loaded {len(old_pq):,} existing Ferguson SKUs from {NORM_PQ.name}.")
+            except Exception as exc:
+                logger.warning(f"Could not read existing {NORM_PQ}: {exc}")
+
         cat_records = harvest_ferguson_catalog_playwright(
             blocked=blocked_brands,
             max_pages_per_term=args.max_pages,
             inbound_per_unit=args.inbound_per_unit,
         )
 
-        catalog_lookup: Dict[str, float] = {}
-        has_any_upc = False
         for r in cat_records:
             if r.get("upc"):
                 catalog_lookup[r["upc"]] = float(r["unit_cost"])
@@ -1161,19 +1251,8 @@ def main() -> None:
                 catalog_lookup[mpn_clean] = float(r["unit_cost"])
 
         if cat_records and not args.dry_run:
-            df = pd.DataFrame(cat_records).drop_duplicates(subset=["ferguson_sku"], keep="last")
-            df.to_csv(OUT_CSV, index=False)
-            shutil.copy2(OUT_CSV, INDEXED_CSV)
-            df.to_csv(NORM_CSV, index=False)
-            try:
-                df.to_parquet(NORM_PQ, index=False)
-            except Exception:
-                pass
-            enq = enqueue_to_sqlite(df.to_dict(orient="records"))
-            logger.info(
-                f"Exported {len(df):,} Ferguson SKUs -> {OUT_CSV}, {INDEXED_CSV}, & {NORM_PQ} "
-                f"(enqueued {enq:,} into queue | has_upcs={has_any_upc})."
-            )
+            _, upc_flag = save_normalized_catalog(cat_records)
+            has_any_upc = has_any_upc or upc_flag
             if args.skip_pipeline:
                 logger.info("--skip-pipeline enabled; exiting after enqueue.")
                 return
@@ -1200,6 +1279,7 @@ def main() -> None:
         logger.info(f"[FUNNEL] Candidate ASINs: {len(candidate_asins)} | New unreviewed ASINs: {len(new_asins)}")
 
         verified_to_push: List[Dict[str, Any]] = []
+        keepa_normalized_export: List[Dict[str, Any]] = []
         total_batches = (len(new_asins) + 24) // 25
 
         for idx in range(0, len(new_asins), 25):
@@ -1217,21 +1297,26 @@ def main() -> None:
             if not args.dry_run:
                 save_seen_asins(seen_asins)
                 if batch_qualified:
-                    _, promoted = save_candidates_to_sqlite(batch_qualified, catalog_lookup)
+                    _, promoted, norm_recs = save_candidates_to_sqlite(batch_qualified, catalog_lookup)
                     verified_to_push.extend(promoted)
+                    keepa_normalized_export.extend(norm_recs)
 
             time.sleep(2.5)
+
+        if keepa_normalized_export and not args.dry_run:
+            _, k_upc_flag = save_normalized_catalog(keepa_normalized_export)
+            has_any_upc = has_any_upc or k_upc_flag
 
         if verified_to_push and not args.dry_run:
             push_to_sheets(verified_to_push)
             logger.info(f"Pushed {len(verified_to_push)} Ferguson MRO leads to Google Sheets.")
 
-        if args.run_upc_hunter and not args.dry_run and cat_records:
+        if args.run_upc_hunter and not args.dry_run and (cat_records or keepa_normalized_export):
             hunter_script = ROOT_DIR / "tools" / "multipack_reverse_upc_hunter.py"
             if hunter_script.exists():
                 subprocess.run([sys.executable, str(hunter_script), "--vendors", "Ferguson"], check=False)
 
-        if not args.dry_run and (len(cat_records) > 0 or len(verified_to_push) > 0):
+        if not args.dry_run and (len(cat_records) > 0 or len(verified_to_push) > 0 or len(keepa_normalized_export) > 0):
             pipeline_cmds: List[List[str]] = []
             if has_any_upc:
                 pipeline_cmds.append([
