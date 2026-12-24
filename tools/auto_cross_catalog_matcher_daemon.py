@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """
-tools/auto_cross_catalog_matcher_daemon.py (v3.5 — Keepa Priority Lock + Wawak/WeinersLtd Aliases + Full Preserved Statuses)
--------------------------------------------------------------------------------------------------------------------------------
+tools/auto_cross_catalog_matcher_daemon.py (v3.6 — Direct ASIN Index + Keepa Priority Lock + Wawak/WeinersLtd Aliases)
+------------------------------------------------------------------------------------------------------------------------
 Universal Cross-Catalog Matcher & Keepa Hydration Daemon:
 - Dynamically loads normalized distributor catalogs from data/catalogs/wholesale_catalogs/indexed/
   (*.parquet / *.csv), skipping Zoro, Midland Metal, and older short-name duplicate Parquet files.
+- NEW in v3.6: Builds a direct `asin_index` for catalogs carrying Amazon ASINs (e.g., `clearbrand_normalized.parquet`
+  where `mpn_clean` holds `B0...` ASINs). Match priority: `EXACT_ASIN` -> `EXACT_UPC` -> `BRAND_MPN`.
 - Adds WAWAK and WEINERS LTD to VENDOR_ALIASES and LOW_VELOCITY_PRUNED to PRESERVED_STATUSES.
 - Policy split:
   - BCI: requires valid UPC/GTIN + COGS/Buy Box >= 15% to promote to ACTIVE (otherwise QUARANTINED_MISSING_UPC).
   - All other distributors (JB Tools, Atlantic Spice, LollicupStore, Ferguson, Marlo, Frontier, Wawak, WeinersLtd, etc.):
-    UPC is a BONUS (`[HAS UPC]`), NOT a requirement — rows pass via MPN/SKU (`[ORDER BY MPN]`)
+    UPC is a BONUS (`[HAS UPC]`), NOT a requirement — rows pass via ASIN/MPN/SKU (`[ORDER BY MPN]`)
     as long as COGS/Buy Box >= 15% and profit/velocity floors are met.
 - Hydrates staged `NEEDS_KEEPA_HYDRATION` rows in batches of 100 via Keepa API with clean 429 early-exit.
 - Yields automatically before spending Keepa tokens when `multipack_reverse_upc_hunter.py` holds
@@ -52,6 +54,8 @@ MIN_VERIFIED_COGS_RATIO = float(os.getenv("MIN_VERIFIED_COGS_RATIO", "0.15"))
 
 # Only these distributors require a valid UPC/GTIN to promote to ACTIVE
 UPC_REQUIRED_VENDORS: Set[str] = {"BCI"}
+
+ASIN_RE = re.compile(r"^B0[A-Z0-9]{8}$")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -266,7 +270,8 @@ def ensure_schema_and_backfill(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
-def load_all_indexed_catalogs() -> Tuple[Dict[str, List[dict]], Dict[str, List[dict]]]:
+def load_all_indexed_catalogs() -> Tuple[Dict[str, List[dict]], Dict[str, List[dict]], Dict[str, List[dict]]]:
+    asin_index: Dict[str, List[dict]] = {}
     upc_index: Dict[str, List[dict]] = {}
     mpn_index: Dict[str, List[dict]] = {}
 
@@ -301,6 +306,7 @@ def load_all_indexed_catalogs() -> Tuple[Dict[str, List[dict]], Dict[str, List[d
             continue
 
         file_skus = 0
+        file_asins = 0
         for _, r in df.iterrows():
             raw_vendor = str(r.get("vendor") or stem.replace("_normalized", "")).strip()
             vendor = normalize_vendor_name(raw_vendor)
@@ -324,6 +330,7 @@ def load_all_indexed_catalogs() -> Tuple[Dict[str, List[dict]], Dict[str, List[d
             brand_clean = clean_token(brand)
             mpn_raw = str(r.get("mpn") or r.get("sku") or r.get("item_code") or "").strip()
             mpn_c = clean_token(r.get("mpn_clean") or r.get("clean_mpn") or mpn_raw)
+            asin_col_val = clean_token(r.get("asin") or "")
             gtin14 = normalize_gtin14(r.get("upc_gtin14") or r.get("gtin14") or r.get("upc") or "")
             try:
                 pack_qty = max(1, int(float(r.get("pack_qty") or r.get("case_qty") or 1)))
@@ -344,17 +351,31 @@ def load_all_indexed_catalogs() -> Tuple[Dict[str, List[dict]], Dict[str, List[d
                 "direct_url": str(r.get("direct_url") or r.get("source_url") or "").strip(),
             }
 
+            # Direct ASIN indexing (covers `asin` column AND Clearbrand's `mpn_clean` B0... ASINs)
+            direct_asin = ""
+            if asin_col_val and ASIN_RE.match(asin_col_val):
+                direct_asin = asin_col_val
+            elif mpn_c and ASIN_RE.match(mpn_c):
+                direct_asin = mpn_c
+            if direct_asin:
+                asin_index.setdefault(direct_asin, []).append(sku_rec)
+                file_asins += 1
+
             if gtin14:
                 upc_index.setdefault(gtin14, []).append(sku_rec)
-            if mpn_c and len(mpn_c) >= 4 and not mpn_c.startswith("ASP"):
+            if mpn_c and len(mpn_c) >= 4 and not mpn_c.startswith("ASP") and not ASIN_RE.match(mpn_c):
                 mpn_index.setdefault(mpn_c, []).append(sku_rec)
             file_skus += 1
 
         total_skus += file_skus
-        logger.info(f"Loaded {file_skus:,} SKUs from {fpath.name}")
+        extra = f" ({file_asins:,} direct ASINs)" if file_asins else ""
+        logger.info(f"Loaded {file_skus:,} SKUs from {fpath.name}{extra}")
 
-    logger.info(f"Catalog index ready: {total_skus:,} SKUs across {len(files_by_stem)} normalized catalogs.")
-    return upc_index, mpn_index
+    logger.info(
+        f"Catalog index ready: {total_skus:,} SKUs across {len(files_by_stem)} normalized catalogs "
+        f"(direct ASINs={len(asin_index):,}, UPCs={len(upc_index):,}, MPNs={len(mpn_index):,})."
+    )
+    return asin_index, upc_index, mpn_index
 
 
 def _brands_compatible(amz_brand: str, cat_brand: str, vendor: str) -> bool:
@@ -385,7 +406,9 @@ def _build_verification_notes(
     vendor_up = str(sku.get("vendor") or "").upper()
     got_upc = has_valid_upc(sku.get("gtin14"))
 
-    if got_upc:
+    if match_type == "EXACT_ASIN":
+        tags.append("[EXACT ASIN]")
+    elif got_upc:
         tags.append("[HAS UPC]")
     elif vendor_up in UPC_REQUIRED_VENDORS:
         tags.append("[BCI: MISSING UPC - VERIFY BEFORE PO]")
@@ -396,7 +419,7 @@ def _build_verification_notes(
         tags.append("[NEEDS KEEPA VELOCITY CHECK]")
     if amz_pack != cat_pack:
         tags.append(f"[VERIFY PACK SIZE: Amz {amz_pack}-pk vs Cat {cat_pack}-pk]")
-    if match_type != "EXACT_UPC":
+    if match_type == "BRAND_MPN":
         tags.append("[VERIFY MPN / CROSS-REF]")
     if sku.get("in_stock") != "YES":
         tags.append("[VERIFY STOCK / MOQ]")
@@ -640,8 +663,8 @@ def run_cross_catalog_match() -> int:
         conn.execute("PRAGMA busy_timeout = 60000")
         ensure_schema_and_backfill(conn)
 
-        upc_index, mpn_index = load_all_indexed_catalogs()
-        if not upc_index and not mpn_index:
+        asin_index, upc_index, mpn_index = load_all_indexed_catalogs()
+        if not asin_index and not upc_index and not mpn_index:
             conn.close()
             logger.info("No indexed catalogs available yet; skipping match cycle.")
             return 0
@@ -700,6 +723,7 @@ def run_cross_catalog_match() -> int:
         now_iso = datetime.now(timezone.utc).isoformat()
         preserved_sql = ", ".join(f"'{s}'" for s in PRESERVED_STATUSES)
         matched_updates = 0
+        asin_matches = 0
         unhydrated_queued = 0
         skipped_low_velocity = 0
 
@@ -734,9 +758,15 @@ def run_cross_catalog_match() -> int:
                     mpn_candidates.append(t_mpn)
 
             candidates: List[Tuple[str, dict]] = []
-            if gtin14 and gtin14 in upc_index:
+            # Priority 1: Direct ASIN match (e.g., Clearbrand B0... ASINs)
+            if asin in asin_index:
+                for s in asin_index[asin]:
+                    candidates.append(("EXACT_ASIN", s))
+            # Priority 2: Exact UPC/GTIN-14 match
+            if not candidates and gtin14 and gtin14 in upc_index:
                 for s in upc_index[gtin14]:
                     candidates.append(("EXACT_UPC", s))
+            # Priority 3: Brand + MPN match
             if not candidates:
                 for mc in mpn_candidates:
                     if mc in mpn_index:
@@ -799,6 +829,9 @@ def run_cross_catalog_match() -> int:
 
             if not best_offer:
                 continue
+
+            if best_offer["match_type"] == "EXACT_ASIN":
+                asin_matches += 1
 
             total_sellers = max(2, int(row["num_sellers"] or 2))
             our_share = max(1, round(vel / float(total_sellers + 1))) if vel > 0 else 0
@@ -897,7 +930,8 @@ def run_cross_catalog_match() -> int:
         conn.commit()
         logger.info(
             f"Cross-catalog match pass complete: {matched_updates:,} matches upserted "
-            f"({unhydrated_queued:,} staged in NEEDS_KEEPA_HYDRATION | skipped {skipped_low_velocity:,} low-velocity)."
+            f"({asin_matches:,} direct ASIN | {unhydrated_queued:,} staged in NEEDS_KEEPA_HYDRATION | "
+            f"skipped {skipped_low_velocity:,} low-velocity)."
         )
 
         # Hydrate staged NEEDS_KEEPA_HYDRATION leads with clean 429 early-exit
@@ -914,7 +948,7 @@ def run_cross_catalog_match() -> int:
 
 
 def run_daemon(interval_seconds: int = 1800) -> None:
-    logger.info(f"Auto Cross-Catalog Matcher & Hydrator Daemon v3.5 ACTIVE (interval: {interval_seconds}s)...")
+    logger.info(f"Auto Cross-Catalog Matcher & Hydrator Daemon v3.6 ACTIVE (interval: {interval_seconds}s)...")
     while True:
         try:
             run_cross_catalog_match()
@@ -927,7 +961,7 @@ def run_daemon(interval_seconds: int = 1800) -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Universal Cross-Catalog Matcher & Keepa Hydrator Daemon v3.5")
+    parser = argparse.ArgumentParser(description="Universal Cross-Catalog Matcher & Keepa Hydrator Daemon v3.6")
     parser.add_argument("--run-once", action="store_true", help="Run a single match + hydration pass and exit")
     parser.add_argument("--interval", type=int, default=1800, help="Loop interval in seconds")
     args = parser.parse_args()
