@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-tools/ingest_affirma_catalog.py (v3.6 — MPN-First + 15% COGS Guard + raw_upc Backfill + Smart SP-API Hook)
------------------------------------------------------------------------------------------------------------
-Fetches the latest Affirma Distributors Stock Sheet directly from Google Sheets CSV export,
-normalizes UPCs (including 13-digit EAN -> 12-digit UPC), HTML-unescaped titles, OEM MPNs, brands,
-wholesale prices, MOQs, direct Affirma search URLs, and Amazon ASINs.
+tools/ingest_affirma_catalog.py (v3.7 — Resilient Google Sheets CSV Fetch + Local Fallback + MPN-First + 15% COGS Guard)
+------------------------------------------------------------------------------------------------------------------------
+Fetches the latest Affirma Distributors Stock Sheet directly from Google Sheets CSV export
+with multi-endpoint fallback (`export?format=csv&gid=0` -> `export?format=csv` -> `gviz/tq?tqx=out:csv`
+-> local cached CSV), preventing HTTP 400 redirect crashes.
 
 Applies Affirma's volume discount tiers plus their $1.00/unit direct FBA prep & ship fee:
 - $3,000+  -> 3% off + $1.00/unit FBA prep/ship
@@ -13,12 +13,11 @@ Applies Affirma's volume discount tiers plus their $1.00/unit direct FBA prep & 
 - $15,000+ -> 7% off + $1.00/unit FBA prep/ship
 - $20,000+ -> 9% off + $1.00/unit FBA prep/ship
 
-v3.6 Upgrades:
-- Adds `order_method` (`HAS_UPC` vs `ORDER_BY_MPN`) — UPC is a bonus, NOT a requirement.
-- Enforces hard `COGS / Buy Box >= 15%` guard in `score_direct_asins_from_cache()`
-  (routes sub-15% anomalies to `QUARANTINED_PACK_CHECK`).
-- Adds `raw_upc` backfill alongside direct-ASIN backfill in `catalog_ingest_queue`.
-- Smart SP-API hook: only calls `spapi_upc_matcher.py --vendors AFFIRMA` when UPCs exist.
+v3.7 Upgrades:
+- Fixes HTTP 400 Bad Request on `doc-*-sheets.googleusercontent.com/export/...` redirects via
+  `fetch_affirma_csv()` (browser headers + gid-less export fallback + gviz CSV fallback + local CSV fallback).
+- Preserves v3.6 `order_method` (`HAS_UPC` vs `ORDER_BY_MPN`), hard `COGS / Buy Box >= 15%` guard,
+  `raw_upc` + direct-ASIN backfill, and smart SP-API hook.
 """
 
 import argparse
@@ -79,7 +78,21 @@ INGEST_LOCK = Path("/tmp/ingest_affirma.lock")
 
 AFFIRMA_SHEET_ID = os.getenv("AFFIRMA_SHEET_ID", "1S8apOisvpG0Zl05iqH54uYIBskSQoUF9qdUb_tXje7U").strip()
 AFFIRMA_GID = os.getenv("AFFIRMA_GID", "0").strip()
-EXPORT_URL = f"https://docs.google.com/spreadsheets/d/{AFFIRMA_SHEET_ID}/export?format=csv&gid={AFFIRMA_GID}"
+
+AFFIRMA_EXPORT_URLS: List[str] = [
+    f"https://docs.google.com/spreadsheets/d/{AFFIRMA_SHEET_ID}/export?format=csv&gid={AFFIRMA_GID}",
+    f"https://docs.google.com/spreadsheets/d/{AFFIRMA_SHEET_ID}/export?format=csv",
+    f"https://docs.google.com/spreadsheets/d/{AFFIRMA_SHEET_ID}/gviz/tq?tqx=out:csv",
+]
+
+FETCH_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/csv,text/plain;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
 
 AFFIRMA_FBA_FEE_PER_UNIT = 1.00
 
@@ -109,6 +122,39 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] AffirmaIngest: %(message)s"
 )
 logger = logging.getLogger("AffirmaIngest")
+
+
+def fetch_affirma_csv() -> str:
+    """Fetches Affirma CSV with multi-endpoint Google Sheets fallback + local CSV cache fallback."""
+    session = requests.Session()
+    session.headers.update(FETCH_HEADERS)
+
+    for url in AFFIRMA_EXPORT_URLS:
+        try:
+            resp = session.get(url, timeout=45, allow_redirects=True)
+            if resp.status_code == 200 and resp.content:
+                text = resp.content.decode("utf-8-sig", errors="replace")
+                if "<!DOCTYPE html" in text[:200] or "<html" in text[:200].lower():
+                    logger.warning(f"Received HTML login/error page instead of CSV from {url}; trying next endpoint...")
+                    continue
+                if "sku" in text[:1500].lower() and ("wholesale" in text[:1500].lower() or "price" in text[:1500].lower()):
+                    logger.info(f"Successfully downloaded Affirma CSV ({len(text):,} bytes) from {url}")
+                    return text
+                logger.warning(f"CSV from {url} did not contain expected headers; trying next endpoint...")
+            else:
+                logger.warning(f"HTTP {resp.status_code} from {url}; trying next endpoint...")
+        except Exception as exc:
+            logger.warning(f"Fetch error on {url}: {exc}; trying next endpoint...")
+
+    for fallback_path in (OUTPUT_CSV, INDEXED_CSV, NORM_CSV):
+        if fallback_path.exists() and fallback_path.stat().st_size > 100:
+            logger.warning(f"All remote Google Sheets endpoints failed; using local cached CSV: {fallback_path}")
+            return fallback_path.read_text(encoding="utf-8-sig", errors="replace")
+
+    raise RuntimeError(
+        "Failed to fetch Affirma Distributors Stock Sheet from all Google Sheets endpoints "
+        "and no local cached CSV was found."
+    )
 
 
 def clean_title(text: Any) -> str:
@@ -272,7 +318,6 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
         inserted += cur.rowcount
 
         if cur.rowcount == 0:
-            # Preserve direct Amazon ASIN from the stock sheet if the queue row existed with an empty ASIN
             if len(asin_val) == 10:
                 upd = cur.execute("""
                     UPDATE catalog_ingest_queue
@@ -281,7 +326,6 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
                 """, (asin_val, now_iso, VENDOR_NAME, gtin14))
                 backfilled_asins += upd.rowcount
 
-            # Backfill missing raw_upc
             if raw_upc:
                 upd_u = cur.execute("""
                     UPDATE catalog_ingest_queue
@@ -411,7 +455,7 @@ def score_direct_asins_from_cache(records: List[Dict[str, Any]], blocked_brands:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Affirma Distributors Stock Sheet Ingestor v3.6")
+    parser = argparse.ArgumentParser(description="Affirma Distributors Stock Sheet Ingestor v3.7")
     parser.add_argument("--skip-pipeline", action="store_true", help="Only ingest/enqueue (skip matcher & sheet sync)")
     parser.add_argument("--run-upc-hunter", action="store_true", help="Chain multipack_reverse_upc_hunter.py --vendors Affirma")
     args = parser.parse_args()
@@ -429,10 +473,7 @@ def main() -> None:
         logger.info(f"Loaded {len(blocked_brands)} restricted brands into Affirma ingest IP filter.")
         logger.info("Fetching Affirma Distributors Stock Sheet from Google Sheets...")
 
-        resp = requests.get(EXPORT_URL, timeout=45)
-        resp.raise_for_status()
-        text = resp.content.decode("utf-8-sig", errors="replace")
-
+        text = fetch_affirma_csv()
         reader = csv.reader(StringIO(text))
         all_rows = list(reader)
 
