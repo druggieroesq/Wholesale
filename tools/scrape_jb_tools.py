@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """
-tools/scrape_jb_tools.py (v3.6 — MPN-First + 15% COGS Guard + Smart SP-API Hook + No Dup Parquet)
----------------------------------------------------------------------------------------------------
+tools/scrape_jb_tools.py (v3.7 — Real MPN Extraction + Existing Parquet Sanitizer + Smart SP-API Hook)
+------------------------------------------------------------------------------------------------------
+- Fixes JB Tools' internal `JB` + 3-letter brand code prefix (e.g., `JBCLOJNC660` -> `JNC660`,
+  `JBSTL75375` -> `75375`) and extracts explicit trailing `(MPN)` from product titles.
+- Auto-sanitizes existing `indexed/jb_tools_normalized.parquet` rows on startup even when
+  `RESIDENTIAL_PROXY` is unset, ensuring all 9,165+ existing SKUs permanently carry clean MPNs.
 - Authenticates into JB Tools (`jbtools.com`) using universal `DISTRIBUTOR_USER` and `DISTRIBUTOR_PASS`
   environment variables (with optional `JB_USER` / `JB_PASS` fallback) so wholesale pricing unlocks.
 - Routes `requests.Session` through `RESIDENTIAL_PROXY` (if set) to bypass Cloudflare HTTP 403; if unset,
   skips the blocked storefront crawl cleanly (unless `FORCE_NO_PROXY_SCRAPE=1`).
 - Policy aligned with v3.3 matcher & v20.86 sheet pusher:
-  * UPC is a BONUS (`[HAS UPC]`), NOT a requirement for JB Tools — rows pass via MPN/SKU (`[ORDER BY MPN]`).
-  * Hard `COGS / Buy Box >= 15%` guard routes sub-15% anomalies to `QUARANTINED_PACK_CHECK`.
+  - UPC is a BONUS (`[HAS UPC]`), NOT a requirement for JB Tools — rows pass via MPN/SKU (`[ORDER BY MPN]`).
+  - Hard `COGS / Buy Box >= 15%` guard routes sub-15% anomalies to `QUARANTINED_PACK_CHECK`.
 - Ingest Hygiene: `html.unescape()`, shipping-warning strip, 11/12/13/14-digit UPC normalization,
-  internal SKU prefix stripping (`AH`, `ALC`, `JBT`), and `raw_upc` backfill in SQLite `catalog_ingest_queue`.
+  internal SKU prefix stripping (`JB[A-Z]{3}`, `AH`, `ALC`, `JBT`), and `raw_upc` backfill in SQLite.
 - Exports canonical `Jb_Tools_Catalog.csv` and `indexed/jb_tools_normalized.csv/.parquet`
   (no longer writes duplicate `jb_normalized.parquet`).
 - Smart SP-API hook: only triggers `spapi_upc_matcher.py` when UPCs actually exist, then
@@ -53,7 +57,7 @@ MIN_VERIFIED_NET_PROFIT = 2.50
 MIN_VERIFIED_PROFIT_POOL = 100.00
 MIN_VERIFIED_COGS_RATIO = float(os.getenv("MIN_VERIFIED_COGS_RATIO", "0.15"))
 
-# Common internal distributor prefixes JB Tools prepends to MPNs (stripped only if len > prefix + 3)
+# Legacy internal distributor prefixes JB Tools prepends to MPNs (stripped only if len > prefix + 3)
 STRIP_MPN_PREFIXES: Tuple[str, ...] = ("AH", "ALC", "JBT")
 
 logging.basicConfig(
@@ -174,9 +178,23 @@ def clean_title(text: Any) -> str:
     return re.sub(r"\s+", " ", t).strip()
 
 
-def clean_mpn(mpn: Any) -> str:
-    """Strip common JB Tools internal SKU prefixes so MPNs match Amazon catalog."""
+def clean_mpn(mpn: Any, title: str = "") -> str:
+    """
+    Extract the real manufacturer MPN so JB Tools rows match Amazon listings:
+    1. Prefer an explicit trailing `(MPN)` in the product title (e.g., `(JNC660)`, `(75375)`).
+    2. Strip JB Tools' internal `JB` + 3-letter brand code prefix (`JBCLOJNC660` -> `JNC660`).
+    3. Strip legacy internal prefixes (`AH`, `ALC`, `JBT`).
+    """
+    if title:
+        m_title = re.search(r"\(([A-Za-z0-9\-]{3,20})\)\s*$", str(title).strip())
+        if m_title:
+            extracted = re.sub(r"[^A-Za-z0-9]", "", m_title.group(1)).upper()
+            if extracted:
+                return extracted
+
     m = str(mpn or "").strip().upper()
+    if re.match(r"^JB[A-Z]{3}[A-Z0-9]{3,}$", m):
+        return m[5:]
     for pfx in STRIP_MPN_PREFIXES:
         if m.startswith(pfx) and len(m) > len(pfx) + 3:
             m = m[len(pfx):]
@@ -350,7 +368,7 @@ def fetch_jb_searchspring_catalog(
                 if not brand or is_blocked(brand, blocked):
                     continue
                 title = clean_title(it.get("name") or it.get("title") or "")
-                mpn = clean_mpn(it.get("mpn") or it.get("sku") or "")
+                mpn = clean_mpn(it.get("mpn") or it.get("sku") or "", title=title)
                 upc = normalize_upc(it.get("upc") or it.get("gtin") or "")
                 try:
                     raw_price = float(str(it.get("price") or 0).replace("$", "").replace(",", ""))
@@ -447,7 +465,7 @@ def fetch_jb_sitemap_fallback(
                             if not brand or is_blocked(brand, blocked):
                                 continue
                             title = clean_title(n.get("name") or "")
-                            mpn = clean_mpn(n.get("mpn") or n.get("sku") or "")
+                            mpn = clean_mpn(n.get("mpn") or n.get("sku") or "", title=title)
                             upc = normalize_upc(n.get("gtin12") or n.get("gtin13") or n.get("gtin") or "")
                             offers = n.get("offers") or {}
                             if isinstance(offers, list) and offers:
@@ -518,7 +536,7 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
     inserted = 0
     backfilled_upcs = 0
     for r in records:
-        mpn = clean_mpn(r.get("mpn") or "")
+        mpn = clean_mpn(r.get("mpn") or "", title=str(r.get("title") or ""))
         raw_upc = normalize_upc(r.get("upc"))
         gtin14 = raw_upc.zfill(14) if raw_upc else (f"MPN:{mpn}" if mpn else "")
         if not gtin14:
@@ -753,7 +771,7 @@ def run_jb_keepa_finder(
             if max_cogs <= 2.0:
                 continue
 
-            mpn = clean_mpn(prod.get("partNumber") or prod.get("model") or "")
+            mpn = clean_mpn(prod.get("partNumber") or prod.get("model") or "", title=title)
             upc = ""
             for fld in ("upcList", "eanList"):
                 for c in prod.get(fld) or []:
@@ -924,7 +942,7 @@ def run_jb_tools_ingestion(max_items: int = 0, skip_pipeline: bool = False) -> i
         return 0
 
     try:
-        logger.info("Starting full-catalog hybrid JB Tools & Keepa sourcing ingestion (v3.6)...")
+        logger.info("Starting full-catalog hybrid JB Tools & Keepa sourcing ingestion (v3.7)...")
         blocked = load_blocked_brands()
 
         proxies = get_requests_proxies()
@@ -945,27 +963,45 @@ def run_jb_tools_ingestion(max_items: int = 0, skip_pipeline: bool = False) -> i
 
         has_any_upc = False
         catalog_lookup: Dict[str, float] = {}
+        sanitized_existing = 0
         if NORM_PQ.exists():
             try:
                 old_pq = pd.read_parquet(NORM_PQ)
+                new_mpns: List[str] = []
                 for _, row in old_pq.iterrows():
-                    u = normalize_upc(row.get("upc"))
-                    m = re.sub(r"[^A-Z0-9]", "", clean_mpn(row.get("clean_mpn") or row.get("mpn") or ""))
+                    raw_m = str(row.get("clean_mpn") or row.get("mpn_clean") or row.get("mpn") or "")
+                    title_str = str(row.get("title") or "")
+                    cleaned_m = re.sub(r"[^A-Z0-9]", "", clean_mpn(raw_m, title=title_str))
+                    if cleaned_m != raw_m.strip().upper():
+                        sanitized_existing += 1
+                    new_mpns.append(cleaned_m)
+
+                    u = normalize_upc(row.get("upc") or row.get("upc_gtin14"))
                     c = float(row.get("unit_cost") or row.get("wholesale_cost") or 0)
                     if c > 0.25:
                         if u:
                             catalog_lookup[u] = c
                             has_any_upc = True
-                        if m:
-                            catalog_lookup[m] = c
-            except Exception:
-                pass
+                        if cleaned_m:
+                            catalog_lookup[cleaned_m] = c
+
+                if sanitized_existing > 0:
+                    old_pq["mpn_clean"] = new_mpns
+                    old_pq["clean_mpn"] = new_mpns
+                    old_pq.to_parquet(NORM_PQ, index=False)
+                    old_pq.to_csv(NORM_CSV, index=False)
+                    logger.info(
+                        "Sanitized %d JB Tools MPNs in existing Parquet/CSV (stripped JB[A-Z]{3} / extracted title MPN).",
+                        sanitized_existing,
+                    )
+            except Exception as exc:
+                logger.warning(f"Could not sanitize existing JB Tools Parquet: {exc}")
 
         for r in ss_records:
             if r.get("upc"):
                 catalog_lookup[r["upc"]] = float(r["unit_cost"])
                 has_any_upc = True
-            m_clean = re.sub(r"[^A-Z0-9]", "", clean_mpn(r.get("mpn") or ""))
+            m_clean = re.sub(r"[^A-Z0-9]", "", clean_mpn(r.get("mpn") or "", title=str(r.get("title") or "")))
             if m_clean:
                 catalog_lookup[m_clean] = float(r["unit_cost"])
 
@@ -977,7 +1013,7 @@ def run_jb_tools_ingestion(max_items: int = 0, skip_pipeline: bool = False) -> i
                     dfs.append(pd.read_parquet(NORM_PQ))
                 except Exception:
                     pass
-            df = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["brand", "mpn"], keep="first")
+            df = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["brand", "mpn_clean"], keep="first")
             df.to_csv(OUT_CSV, index=False)
             shutil.copy2(OUT_CSV, INDEXED_CSV)
             df.to_csv(NORM_CSV, index=False)
@@ -995,7 +1031,7 @@ def run_jb_tools_ingestion(max_items: int = 0, skip_pipeline: bool = False) -> i
         if not skip_pipeline:
             keepa_leads = run_jb_keepa_finder(blocked, catalog_lookup=catalog_lookup, per_page=100, pages=3)
 
-        if not skip_pipeline and (len(ss_records) > 0 or keepa_leads > 0):
+        if not skip_pipeline and (len(ss_records) > 0 or sanitized_existing > 0 or keepa_leads > 0):
             pipeline_cmds: List[List[str]] = []
             if has_any_upc:
                 pipeline_cmds.append([
@@ -1012,7 +1048,7 @@ def run_jb_tools_ingestion(max_items: int = 0, skip_pipeline: bool = False) -> i
                 if Path(cmd[1]).exists():
                     subprocess.run(cmd, check=False)
 
-        return len(ss_records) + keepa_leads
+        return len(ss_records) + sanitized_existing + keepa_leads
     finally:
         try:
             fcntl.flock(lock_fp, fcntl.LOCK_UN)
@@ -1022,7 +1058,7 @@ def run_jb_tools_ingestion(max_items: int = 0, skip_pipeline: bool = False) -> i
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="JB Tools Full-Catalog Storefront + Keepa Sourcing Engine v3.6")
+    parser = argparse.ArgumentParser(description="JB Tools Full-Catalog Storefront + Keepa Sourcing Engine v3.7")
     parser.add_argument("--max-items", "--max-urls", dest="max_items", type=int, default=0, help="Max catalog items to fetch (0 = all)")
     parser.add_argument("--workers", type=int, default=8, help="Compatibility flag")
     parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape/enqueue (skip Keepa/matcher/sheet sync)")
