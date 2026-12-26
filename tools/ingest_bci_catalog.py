@@ -1,20 +1,16 @@
 #!/usr/bin/env python3
 """
-tools/ingest_bci_catalog.py (v3.7 — Strict UPC-Only + Canonical Schema + Unified IP Shield)
----------------------------------------------------------------------------------------------
-Dedicated BCI Full Inventory Parser & Normalizer ('Inven5Full' schema):
-- Strict UPC-required rule: skips rows without a valid normalized 12-digit UPC-A (`if not upc12: continue`).
-- Adds canonical `order_method: "HAS_UPC"` field matching the v3.6/v3.7 pipeline schema.
-- Reads `data/ip_blocklist.json` (`brands` with `status == "PERMANENT_BLOCK"` + `bci_restricted_vendor_numbers`).
-- Creates/seeds SQLite `distributor_restricted_brands` for BCI (ZYMOX, AQUEON, FOXFARM, FOX FARM, EARTHBATH,
-  WEE-WEE, WEE WEE, FOUR PAWS) and merges any uploaded `Full List - E-Com Restricted*.xlsx` directly into
-  `data/ip_blocklist.json` in place while preserving the full dict schema.
-- Purges any previously matched restricted deals (`BLOCKED_IP_BRAND` / `BCI_RESTRICTED`) and known OOS/discontinued
-  SKUs (`B000Z3ODTG`, `02720`, `1PB-470BL12` -> `BCI_OOS_DISCONTINUED`) in SQLite `verified_deals`.
-- Normalizes `0`-prefixed 13-digit GTINs to 12-digit UPC-A and runs `clean_title()` on `DESCRIPTION50`.
-- Backfills missing `raw_upc` on existing `catalog_ingest_queue` rows for BCI.
-- Automatically chains zero-Gemini `tools/spapi_upc_matcher.py --vendors BCI` before
-  `auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py --batch-size 75`.
+tools/ingest_bci_catalog.py (v3.8 — Word-Boundary IP Shield + --run-pipeline Gate + Terminal Status Guards)
+-------------------------------------------------------------------------------------------------------------
+Upgrades in v3.8:
+- Fixes false-positive substring matching inside `is_bci_restricted()` using word-boundary regexes
+  instead of raw `in` substring checks on `brand` and `title`.
+- Gates downstream `spapi_upc_matcher.py`, `auto_cross_catalog_matcher_daemon.py`, and
+  `push_full_backlog_to_sheet.py` behind explicit `--run-pipeline` flag (prevents Keepa token contention).
+- Expands `purge_restricted_deals_in_db()` WHERE clause so it never overwrites `FINALIZED`,
+  `REJECTED_*`, `PAUSED_VENDOR`, or other terminal/audit statuses.
+- Preserves v3.7 strict UPC-only rule, `order_method: "HAS_UPC"`, E-Com restriction workbook merge,
+  SQLite `distributor_restricted_brands` seeding, dead-SKU purge, and 13->12 GTIN normalization.
 """
 
 import argparse
@@ -47,7 +43,7 @@ VENDOR_NAME = "BCI"
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] BCICatalogIngest: %(message)s"
+    format="%(asctime)s [%(levelname)s] BCICatalogIngest: %(message)s",
 )
 logger = logging.getLogger("BCICatalogIngest")
 
@@ -91,6 +87,20 @@ BCI_SEEDED_RESTRICTIONS: List[Tuple[str, str, str]] = [
     ("BCI", "WEE WEE", "RESTRICTED VENDOR (PO feedback 2026-12-17)"),
     ("BCI", "FOUR PAWS", "RESTRICTED VENDOR parent of WEE-WEE (2026-12-17)"),
 ]
+
+PRESERVED_STATUSES: Tuple[str, ...] = (
+    "REJECTED",
+    "REJECTED_BAD_COGS",
+    "REJECTED_PACK_AMBIGUOUS",
+    "BLOCKED_IP_BRAND",
+    "BCI_RESTRICTED",
+    "BCI_OOS_DISCONTINUED",
+    "PO #1 FINALIZED",
+    "ZORO_PAUSED",
+    "PAUSED_VENDOR",
+    "LOW_VELOCITY_PRUNED",
+    "DISMISSED",
+)
 
 BCI_OOS_DISCONTINUED_ASINS: Set[str] = {"B000Z3ODTG"}
 BCI_OOS_DISCONTINUED_MPNS: Set[str] = {"02720", "1PB-470BL12"}
@@ -274,6 +284,7 @@ def is_bci_restricted(
     blocked_brands: Set[str],
     blocked_vendor_nums: Set[str],
 ) -> bool:
+    """v3.8: Uses word-boundary regexes instead of raw substring matching."""
     v_digits = re.sub(r"\D", "", str(vendor_num or ""))
     if v_digits and v_digits in blocked_vendor_nums:
         return True
@@ -284,13 +295,13 @@ def is_bci_restricted(
         return True
 
     for sub in RESTRICTED_SUBBRAND_LINES:
-        if sub in b or sub in t:
+        if re.search(rf"\b{re.escape(sub)}\b", b) or re.search(rf"\b{re.escape(sub)}\b", t):
             return True
 
-    for blk in blocked_brands:
-        if len(blk) >= 5 and (b == blk or b.startswith(blk + " ") or (" " + blk) in b):
-            return True
-    return False
+    return any(
+        len(blk) >= 4 and (b == blk or re.search(rf"\b{re.escape(blk)}\b", b))
+        for blk in blocked_brands
+    )
 
 
 def purge_restricted_deals_in_db(blocked_brands: Set[str]) -> int:
@@ -304,10 +315,12 @@ def purge_restricted_deals_in_db(blocked_brands: Set[str]) -> int:
 
     cols = {r[1] for r in cur.execute("PRAGMA table_info(verified_deals)")}
     mpn_expr = "COALESCE(mpn, '')" if "mpn" in cols else "''"
+    preserved_sql = ", ".join(f"'{s}'" for s in PRESERVED_STATUSES)
     rows = cur.execute(f"""
         SELECT asin, brand, title, COALESCE(vendor, ''), {mpn_expr}
         FROM verified_deals
-        WHERE status NOT IN ('REJECTED', 'BLOCKED_IP_BRAND', 'BCI_RESTRICTED', 'BCI_OOS_DISCONTINUED')
+        WHERE status NOT IN ({preserved_sql})
+          AND UPPER(COALESCE(notes, '')) NOT LIKE '%FINALIZED%'
     """).fetchall()
 
     purged = 0
@@ -434,7 +447,6 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
         ))
         inserted += cur.rowcount
 
-        # Backfill missing raw_upc if row existed previously with blank raw_upc
         if cur.rowcount == 0 and raw_upc:
             upd = cur.execute("""
                 UPDATE catalog_ingest_queue
@@ -455,6 +467,7 @@ def ingest_bci_workbook(
     min_qty_on_hand: int = 1,
     max_weight_lbs: float = 10.0,
     skip_pipeline: bool = False,
+    run_pipeline: bool = False,
 ) -> Path:
     blocked_brands, blocked_vendor_nums = load_unified_ip_blocklist()
     purge_restricted_deals_in_db(blocked_brands)
@@ -514,7 +527,6 @@ def ingest_bci_workbook(
             skipped_heavy += 1
             continue
 
-        # Strict UPC-required rule for BCI
         upc12 = clean_upc12(row.get("UPC12")) or clean_upc12(row.get("UPC10"))
         if not upc12:
             skipped_no_upc += 1
@@ -601,18 +613,15 @@ def ingest_bci_workbook(
         f"{skipped_heavy:,} >{max_weight_lbs}lb, {skipped_no_upc:,} missing UPC, {skipped_ip:,} 3rd-party/IP-restricted)."
     )
 
-    if not skip_pipeline and len(out_df) > 0:
+    if run_pipeline and not skip_pipeline and len(out_df) > 0:
         for cmd in (
-            # 1. Zero-Gemini universal SP-API UPC batch matcher scoped to BCI
             [
                 sys.executable,
                 str(ROOT_DIR / "tools" / "spapi_upc_matcher.py"),
                 "--vendors", VENDOR_NAME,
                 "--max-rows", "15000",
             ],
-            # 2. Cross-catalog matcher daemon fallback
             [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
-            # 3. Sheet sync
             [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
         ):
             if Path(cmd[1]).exists():
@@ -623,11 +632,12 @@ def ingest_bci_workbook(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="BCI Full Inventory ('Inven5Full') Normalizer v3.7")
+    parser = argparse.ArgumentParser(description="BCI Full Inventory ('Inven5Full') Normalizer v3.8")
     parser.add_argument("--feed", type=str, default="", help="Optional path to BCI .xlsx file")
     parser.add_argument("--min-qty", type=int, default=1, help="Minimum QTYONHAND required")
     parser.add_argument("--max-weight", type=float, default=10.0, help="Maximum unit weight in lbs")
     parser.add_argument("--skip-pipeline", action="store_true", help="Only normalize/enqueue (skip matcher & sheet sync)")
+    parser.add_argument("--run-pipeline", action="store_true", help="Explicitly run SP-API UPC matcher, daemon, and sheet backlog push")
     args = parser.parse_args()
 
     lock_fp = open(INGEST_LOCK, "w")
@@ -644,6 +654,7 @@ def main() -> None:
             min_qty_on_hand=args.min_qty,
             max_weight_lbs=args.max_weight,
             skip_pipeline=args.skip_pipeline,
+            run_pipeline=args.run_pipeline,
         )
     finally:
         try:
