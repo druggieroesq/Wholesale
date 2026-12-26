@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """
-tools/verify_catalog_match_integrity.py (v2.3 — Non-Destructive Low-Score Manual Match Downgrade)
+tools/verify_catalog_match_integrity.py (v2.4 — Aligned with Matcher v3.9 Guard)
 -------------------------------------------------------------------------------------------------
-Actively verifies size, volume, weight, and pack count for ALL leads above 150% ROI AND
-downgrades suspect matches to `MANUAL_REVIEW` (`[LOW SCORE - MANUAL MATCH]`) instead of deleting
-or purging them so zero leads are lost and a human can manually verify/match the MPN or pack size:
+Actively verifies size, volume, weight, and pack count for ALL leads above 150% ROI:
 1. Pulls structured SP-API `attributes` (`unit_count`, `net_content_volume`, `net_content_weight`, `size`)
    + `summaries` (`packageQuantity`) + `dimensions` (`package.weight`) for every ASIN with ROI > 150%
    (or COGS / Buy Box < 0.25).
 2. Compares against indexed distributor catalog specs AND fetches the live distributor page (`direct_url`)
    when catalog size text is missing to verify actual size/pack/weight wording on the vendor site.
-3. Stamps verified matches with `[SIZE VERIFIED: Amz ... == Dist ...]` or `[WEIGHT VERIFIED: ...]`,
-   and downgrades size/weight mismatches, sub-15% COGS outliers, and unverified >150% ROI leads to
-   `status = 'MANUAL_REVIEW'` with `[LOW SCORE - MANUAL MATCH]` (never deleting rows or calling REJECT_LEADS).
-4. Automatically triggers `sync_verified_hits_to_sheets.py` so updated scores and tags sync to Google Sheets.
+3. Stamps verified matches with `[SIZE VERIFIED: Amz ... == Dist ...]` or `[WEIGHT VERIFIED: ...]`.
+4. Downgrades size/weight mismatches and unverified >150% ROI (15%-25% COGS) leads to `MANUAL_REVIEW`
+   (`[LOW SCORE - MANUAL MATCH]`).
+5. Routes unverified extreme sub-15% COGS outliers directly to `REJECTED_BAD_COGS` (aligned with
+   `auto_cross_catalog_matcher_daemon.py` v3.9).
+6. Automatically triggers `sync_verified_hits_to_sheets.py` so updated scores and tags sync to Google Sheets.
 """
 
 import logging
@@ -354,6 +354,7 @@ def run_integrity_audit() -> None:
     spapi_specs = fetch_spapi_specs(suspect_asins, token) if suspect_asins else {}
 
     downgraded = 0
+    rejected_bad_cogs = 0
     verified_ok = 0
     updated_asins: List[str] = []
 
@@ -441,16 +442,16 @@ def run_integrity_audit() -> None:
                     updated_asins.append(asin)
                 continue
 
-        # 3) Downgrade unverified extreme sub-15% COGS outliers (>450% ROI) to MANUAL_REVIEW instead of purging
+        # 3) Route unverified extreme sub-15% COGS outliers directly to REJECTED_BAD_COGS (aligned with matcher v3.9)
         if bb > 0 and (cogs / bb) < 0.15:
             clean_notes = _strip_manual_tags(notes)
-            new_notes = f"[LOW SCORE - MANUAL MATCH: Sub-15% COGS / Pack Check] {clean_notes}".strip()
-            if cur_status != "MANUAL_REVIEW" or new_notes != notes:
+            new_notes = f"[REJECTED_BAD_COGS: Sub-15% COGS / Pack Check] {clean_notes}".strip()
+            if cur_status != "REJECTED_BAD_COGS" or new_notes != notes:
                 cur.execute(
-                    "UPDATE verified_deals SET status = 'MANUAL_REVIEW', notes = ? WHERE asin = ?",
+                    "UPDATE verified_deals SET status = 'REJECTED_BAD_COGS', notes = ? WHERE asin = ?",
                     (new_notes, asin),
                 )
-                downgraded += 1
+                rejected_bad_cogs += 1
                 updated_asins.append(asin)
             continue
 
@@ -469,8 +470,8 @@ def run_integrity_audit() -> None:
     conn.commit()
     conn.close()
     logger.info(
-        f"Match Integrity Audit v2.3 (>150% ROI) complete: verified_ok={verified_ok}, "
-        f"downgraded_to_manual_review={downgraded} (0 leads deleted/lost)."
+        f"Match Integrity Audit v2.4 (>150% ROI) complete: verified_ok={verified_ok}, "
+        f"downgraded_to_manual_review={downgraded}, rejected_bad_cogs={rejected_bad_cogs}."
     )
 
     push_integrity_updates_to_sheet(updated_asins=updated_asins)
