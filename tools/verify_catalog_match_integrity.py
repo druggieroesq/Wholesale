@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
 """
-tools/verify_catalog_match_integrity.py (v2.4 — Aligned with Matcher v3.9 Guard)
+tools/verify_catalog_match_integrity.py (v2.5 — Gemini AI Double-Analysis for >150% ROI)
 -------------------------------------------------------------------------------------------------
 Actively verifies size, volume, weight, and pack count for ALL leads above 150% ROI:
-1. Pulls structured SP-API `attributes` (`unit_count`, `net_content_volume`, `net_content_weight`, `size`)
-   + `summaries` (`packageQuantity`) + `dimensions` (`package.weight`) for every ASIN with ROI > 150%
-   (or COGS / Buy Box < 0.25).
-2. Compares against indexed distributor catalog specs AND fetches the live distributor page (`direct_url`)
-   when catalog size text is missing to verify actual size/pack/weight wording on the vendor site.
-3. Stamps verified matches with `[SIZE VERIFIED: Amz ... == Dist ...]` or `[WEIGHT VERIFIED: ...]`.
-4. Downgrades size/weight mismatches and unverified >150% ROI (15%-25% COGS) leads to `MANUAL_REVIEW`
-   (`[LOW SCORE - MANUAL MATCH]`).
-5. Routes unverified extreme sub-15% COGS outliers directly to `REJECTED_BAD_COGS` (aligned with
-   `auto_cross_catalog_matcher_daemon.py` v3.9).
-6. Automatically triggers `sync_verified_hits_to_sheets.py` so updated scores and tags sync to Google Sheets.
+1. Deterministic checks first (zero AI tokens spent):
+   - SP-API `attributes` (`unit_count`, `net_content_volume`, `net_content_weight`, `size`),
+     `summaries` (`packageQuantity`), and `dimensions` (`package.weight`) vs distributor catalog.
+   - Exact size/weight matches -> `ACTIVE` with `[SIZE VERIFIED]` / `[WEIGHT VERIFIED]`.
+   - Hard size/weight mismatches -> `MANUAL_REVIEW` (`[LOW SCORE - MANUAL MATCH]`).
+   - Extreme unverified sub-15% COGS outliers -> `REJECTED_BAD_COGS` (aligned with matcher v3.9).
+2. Gemini AI double-analysis (Rule #4 — replaces blind >150% ROI downgrade):
+   - Calls Gemini (`gemini-3.5-flash-lite` -> `gemini-3.8-flash`) with Amazon + distributor details.
+   - Verdicts: `APPROVE` (keep ACTIVE), `ADJUST_PACK` (multiply unit cost by N and re-check math),
+     `REJECT` (`REJECTED_BAD_COGS`), or `MANUAL_REVIEW` (only if truly ambiguous / API unavailable).
+3. Automatically triggers `sync_verified_hits_to_sheets.py` so updated statuses and notes sync.
 """
 
+import json
 import logging
 import os
 import re
@@ -29,6 +30,13 @@ from typing import Any, Dict, List, Optional, Tuple
 import pandas as pd
 import requests
 from dotenv import load_dotenv
+
+try:
+    from google import genai
+    from google.genai import types
+    HAS_GENAI = True
+except ImportError:
+    HAS_GENAI = False
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -50,6 +58,16 @@ DB_PATH = Path(os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db")))
 INDEXED_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "indexed"
 
 ROI_AUDIT_THRESHOLD = 150.0
+MIN_COGS_RATIO = float(os.getenv("MIN_VERIFIED_COGS_RATIO", "0.15"))
+MAX_COGS_RATIO = float(os.getenv("MAX_VERIFIED_COGS_RATIO", "0.75"))
+MIN_NET_PROFIT = 2.50
+
+GEMINI_API_KEY = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
+GEMINI_MODELS = [
+    os.getenv("GEMINI_VERIFY_MODEL", "gemini-3.5-flash-lite").strip(),
+    "gemini-3.8-flash",
+]
+MAX_AI_CALLS_PER_RUN = int(os.getenv("MAX_AI_VERIFY_CALLS", "150"))
 
 LWA_CLIENT_ID = (os.getenv("LWA_CLIENT_ID") or os.getenv("SP_API_CLIENT_ID") or "").strip()
 LWA_CLIENT_SECRET = (os.getenv("LWA_CLIENT_SECRET") or os.getenv("SP_API_CLIENT_SECRET") or "").strip()
@@ -66,7 +84,6 @@ HEADERS = {
 
 
 def normalize_measurement(text: str) -> Optional[Tuple[str, float, str]]:
-    """Convert volume/weight/count expressions into (dimension_type, canonical_value, display_label)."""
     if not text:
         return None
     m = SIZE_RE.search(text)
@@ -207,7 +224,6 @@ def get_spapi_token() -> str:
 
 
 def fetch_spapi_specs(asins: list, token: str) -> Dict[str, Dict[str, Any]]:
-    """Fetch structured packageQuantity, net_content, unit_count, and package weight from SP-API."""
     out: Dict[str, Dict[str, Any]] = {}
     if not token or not asins:
         return out
@@ -276,7 +292,6 @@ def fetch_spapi_specs(asins: list, token: str) -> Dict[str, Dict[str, Any]]:
 
 
 def fetch_live_distributor_snippet(direct_url: str) -> str:
-    """Fetch public product/search page snippet to check live size/pack wording when available."""
     if not direct_url or not direct_url.startswith("http"):
         return ""
     try:
@@ -300,11 +315,78 @@ def _strip_manual_tags(notes: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+def gemini_double_check(
+    client: Any,
+    asin: str,
+    amz_title: str,
+    sp_spec: Dict[str, Any],
+    vendor: str,
+    dist_text: str,
+    cogs: float,
+    bb: float,
+    roi: float,
+    notes: str,
+) -> Tuple[str, int, str]:
+    """
+    Ask Gemini to double-check a >150% ROI lead.
+    Returns: (verdict, pack_multiplier, short_reason)
+      verdict in {"APPROVE", "ADJUST_PACK", "REJECT", "MANUAL_REVIEW"}
+    """
+    if client is None:
+        return "MANUAL_REVIEW", 1, "No Gemini client configured"
+
+    prompt = f"""You are auditing a high-ROI (>150%) Amazon FBA wholesale lead to verify it is a genuine match and not a pack-size or variant error.
+
+Amazon Listing:
+- ASIN: {asin}
+- Title: {amz_title}
+- Buy Box: ${bb:.2f}
+- SP-API Size/Attr: {sp_spec.get("attr_size_text") or "N/A"}
+- SP-API Package Qty: {sp_spec.get("package_qty", 1)}
+- SP-API Weight (lbs): {sp_spec.get("amz_weight_lbs", 0)}
+
+Distributor Record:
+- Vendor: {vendor}
+- Wholesale Cost: ${cogs:.2f} ({(cogs / bb * 100.0) if bb else 0:.1f}% of Buy Box, {roi:.1f}% ROI)
+- Catalog/Page Text: {(dist_text or "Not available")[:800]}
+- Existing Notes: {notes[:300]}
+
+Respond ONLY with valid JSON (no markdown fences):
+{{
+  "verdict": "APPROVE" | "ADJUST_PACK" | "REJECT" | "MANUAL_REVIEW",
+  "pack_multiplier": 1,
+  "reason": "short 1-sentence explanation"
+}}
+Rules:
+- APPROVE: Same product, same sellable unit/pack count, legitimate wholesale margin.
+- ADJUST_PACK: Same product, distributor cost is for 1 unit, but Amazon title clearly sells a pack of N (set pack_multiplier to N).
+- REJECT: Wrong product, wrong size/variant, or obviously broken cost.
+- MANUAL_REVIEW: Only if genuinely ambiguous with insufficient info."""
+
+    for model_name in GEMINI_MODELS:
+        try:
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(temperature=0.0),
+            )
+            raw = (resp.text or "").strip()
+            raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I).strip()
+            data = json.loads(raw)
+            verdict = str(data.get("verdict") or "MANUAL_REVIEW").upper().strip()
+            if verdict not in ("APPROVE", "ADJUST_PACK", "REJECT", "MANUAL_REVIEW"):
+                verdict = "MANUAL_REVIEW"
+            pack_mult = max(1, int(data.get("pack_multiplier") or 1))
+            reason = str(data.get("reason") or "").strip()[:140]
+            return verdict, pack_mult, reason
+        except Exception as exc:
+            logger.warning("Gemini model %s error on %s: %s", model_name, asin, exc)
+            continue
+
+    return "MANUAL_REVIEW", 1, "Gemini API unavailable"
+
+
 def push_integrity_updates_to_sheet(updated_asins: List[str]) -> None:
-    """
-    Syncs updated verification tags and `[LOW SCORE - MANUAL MATCH]` downgrades
-    to Google Sheets without removing or deleting any lead rows.
-    """
     if not updated_asins:
         return
 
@@ -316,7 +398,7 @@ def push_integrity_updates_to_sheet(updated_asins: List[str]) -> None:
                 check=False,
                 timeout=300,
             )
-            logger.info("Auto-synced %d updated integrity/manual-review notes to Google Sheets.", len(updated_asins))
+            logger.info("Auto-synced %d updated integrity notes to Google Sheets.", len(updated_asins))
         except Exception as exc:
             logger.warning("Auto-sync verified hits notice: %s", exc)
 
@@ -325,6 +407,16 @@ def run_integrity_audit() -> None:
     if not DB_PATH.exists():
         logger.warning("Database not found; skipping integrity audit.")
         return
+
+    ai_client = None
+    if HAS_GENAI and GEMINI_API_KEY:
+        try:
+            ai_client = genai.Client(api_key=GEMINI_API_KEY)
+            logger.info("Gemini AI double-analysis enabled (models: %s).", ", ".join(GEMINI_MODELS))
+        except Exception as exc:
+            logger.warning("Could not initialize Gemini client: %s", exc)
+    else:
+        logger.warning("GEMINI_API_KEY or google-genai missing; >150% ROI fallback will be MANUAL_REVIEW.")
 
     cat_lookup, sig_lookup = load_catalog_lookup()
     conn = sqlite3.connect(str(DB_PATH), timeout=60.0)
@@ -356,11 +448,15 @@ def run_integrity_audit() -> None:
     downgraded = 0
     rejected_bad_cogs = 0
     verified_ok = 0
+    ai_approved = 0
+    ai_adjusted = 0
+    ai_calls = 0
     updated_asins: List[str] = []
 
     for r in rows:
         asin = r["asin"]
         amz_title = str(r["title"] or "")
+        vendor = str(r["vendor"] or "")
         bb = float(r["buy_box_price"] or 0.0)
         cogs = float(r["wholesale_cost"] or 0.0)
         roi = float(r["roi_percent"] or 0.0)
@@ -455,23 +551,95 @@ def run_integrity_audit() -> None:
                 updated_asins.append(asin)
             continue
 
-        # 4) Downgrade any remaining unverified >150% ROI / sub-25% COGS outlier to MANUAL_REVIEW for manual check
+        # 4) Gemini AI double-analysis for remaining >150% ROI / sub-25% COGS leads
         if is_high_roi:
+            # Skip re-calling Gemini if already AI-verified on a prior run
+            if "[AI VERIFIED:" in notes:
+                continue
+
+            if ai_client is None or ai_calls >= MAX_AI_CALLS_PER_RUN:
+                clean_notes = _strip_manual_tags(notes)
+                new_notes = f"[LOW SCORE - MANUAL MATCH: Verify Size/Pack] {clean_notes}".strip()
+                if cur_status != "MANUAL_REVIEW" or new_notes != notes:
+                    cur.execute(
+                        "UPDATE verified_deals SET status = 'MANUAL_REVIEW', notes = ? WHERE asin = ?",
+                        (new_notes, asin),
+                    )
+                    downgraded += 1
+                    updated_asins.append(asin)
+                continue
+
+            ai_calls += 1
+            verdict, pack_mult, reason = gemini_double_check(
+                client=ai_client,
+                asin=asin,
+                amz_title=amz_title,
+                sp_spec=sp,
+                vendor=vendor,
+                dist_text=dist_source_text,
+                cogs=cogs,
+                bb=bb,
+                roi=roi,
+                notes=notes,
+            )
             clean_notes = _strip_manual_tags(notes)
-            new_notes = f"[LOW SCORE - MANUAL MATCH: Verify Size/Pack] {clean_notes}".strip()
-            if cur_status != "MANUAL_REVIEW" or new_notes != notes:
+
+            if verdict == "APPROVE":
+                new_notes = f"[AI VERIFIED: {reason}] {clean_notes}".strip()
                 cur.execute(
-                    "UPDATE verified_deals SET status = 'MANUAL_REVIEW', notes = ? WHERE asin = ?",
+                    "UPDATE verified_deals SET status = 'ACTIVE', notes = ? WHERE asin = ?",
                     (new_notes, asin),
                 )
-                downgraded += 1
+                ai_approved += 1
                 updated_asins.append(asin)
+
+            elif verdict == "ADJUST_PACK" and pack_mult > 1:
+                adj_cogs = round(cogs * pack_mult, 2)
+                est_fba = round(min(7.50, max(3.68, bb * 0.18)), 2)
+                adj_net = round(bb * 0.85 - est_fba - adj_cogs, 2)
+                adj_roi = round((adj_net / max(0.01, adj_cogs)) * 100.0, 2)
+                ratio = adj_cogs / bb if bb > 0 else 0
+                if MIN_COGS_RATIO <= ratio <= MAX_COGS_RATIO and adj_net >= MIN_NET_PROFIT:
+                    new_notes = f"[AI VERIFIED AUTO-PACK: {pack_mult}x ${cogs:.2f} = ${adj_cogs:.2f} | {reason}] {clean_notes}".strip()
+                    cur.execute(
+                        "UPDATE verified_deals SET status = 'ACTIVE', wholesale_cost = ?, net_profit = ?, roi_percent = ?, notes = ? WHERE asin = ?",
+                        (adj_cogs, adj_net, adj_roi, new_notes, asin),
+                    )
+                    ai_adjusted += 1
+                else:
+                    new_notes = f"[REJECTED_BAD_COGS: AI {pack_mult}x -> ${adj_cogs:.2f} ({ratio:.1%}) | {reason}] {clean_notes}".strip()
+                    cur.execute(
+                        "UPDATE verified_deals SET status = 'REJECTED_BAD_COGS', wholesale_cost = ?, net_profit = ?, roi_percent = ?, notes = ? WHERE asin = ?",
+                        (adj_cogs, adj_net, adj_roi, new_notes, asin),
+                    )
+                    rejected_bad_cogs += 1
+                updated_asins.append(asin)
+
+            elif verdict == "REJECT":
+                new_notes = f"[REJECTED_BAD_COGS: AI {reason}] {clean_notes}".strip()
+                cur.execute(
+                    "UPDATE verified_deals SET status = 'REJECTED_BAD_COGS', notes = ? WHERE asin = ?",
+                    (new_notes, asin),
+                )
+                rejected_bad_cogs += 1
+                updated_asins.append(asin)
+
+            else:
+                new_notes = f"[LOW SCORE - MANUAL MATCH: AI {reason}] {clean_notes}".strip()
+                if cur_status != "MANUAL_REVIEW" or new_notes != notes:
+                    cur.execute(
+                        "UPDATE verified_deals SET status = 'MANUAL_REVIEW', notes = ? WHERE asin = ?",
+                        (new_notes, asin),
+                    )
+                    downgraded += 1
+                    updated_asins.append(asin)
 
     conn.commit()
     conn.close()
     logger.info(
-        f"Match Integrity Audit v2.4 (>150% ROI) complete: verified_ok={verified_ok}, "
-        f"downgraded_to_manual_review={downgraded}, rejected_bad_cogs={rejected_bad_cogs}."
+        f"Match Integrity Audit v2.5 (>150% ROI + Gemini AI) complete: "
+        f"verified_ok={verified_ok}, ai_approved={ai_approved}, ai_adjusted={ai_adjusted}, "
+        f"downgraded_to_manual_review={downgraded}, rejected_bad_cogs={rejected_bad_cogs}, ai_calls={ai_calls}."
     )
 
     push_integrity_updates_to_sheet(updated_asins=updated_asins)
