@@ -1,20 +1,16 @@
 #!/usr/bin/env python3
 """
-tools/scrape_msc_direct.py (v3.7 — Template Standard + MPN-First + Existing Parquet Sanitizer + Keepa Priority Lock)
-----------------------------------------------------------------------------------------------------------------------
-Standardized MSC Industrial Supply (mscdirect.com) B2B wholesale scraper built on scrape_template.py v3.7:
-- Reads shared global `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS` first, with optional `MSC_USER` / `MSC_PASS` fallback.
-- Routes Playwright through `RESIDENTIAL_PROXY` / `PLAYWRIGHT_PROXY` when set; skips blocked storefront
-  crawl cleanly when unset (unless `FORCE_NO_PROXY_SCRAPE=1`).
-- Built-in ingest hygiene: `html.unescape()`, shipping-warning stripping, trailing `(MPN)` extraction
-  from titles, tuple/regex MPN prefix stripping, and 12/13/14-digit UPC normalization.
-- Policy split: UPC is a bonus (`HAS_UPC`); rows pass cleanly via MPN/SKU (`ORDER_BY_MPN`).
-- Integrates `yield_if_catalog_priority` and `KeepaClient` (v2.0) to respect `/tmp/keepa_catalog_priority.lock`.
-- Writes canonical `MSC_Direct_Catalog.csv` and `indexed/msc_direct_normalized.csv/.parquet`
-  (no duplicate `msc_normalized.*`).
-- Auto-sanitizes existing `msc_direct_normalized.parquet` MPNs on startup.
-- Enqueues every SKU into SQLite `catalog_ingest_queue` and triggers `spapi_upc_matcher.py`
-  ONLY when UPCs exist, then cross-catalog daemon and 75-row sheet sync.
+tools/scrape_msc_direct.py (v3.8 — Word-Boundary Blocklist + --run-pipeline Fix + Vendor-First Creds)
+--------------------------------------------------------------------------------------------------------
+Upgrades in v3.8:
+- Fixes `is_blocked()` to use exact brand or word-boundary regex match on normalized brand only.
+- Strictly gates downstream `spapi_upc_matcher.py`, `auto_cross_catalog_matcher_daemon.py`, and
+  `push_full_backlog_to_sheet.py` behind explicit `--run-pipeline` flag.
+- Checks vendor-specific `MSC_USER` / `MSC_PASS` first before falling back to shared
+  `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS`.
+- Guards Parquet merge against legacy rows missing `mpn_clean` / `title` columns.
+- Preserves v3.7 MPN-first `order_method`, `yield_if_catalog_priority`, `KeepaClient` v2.0,
+  `clean_title()`, 13->12 EAN->UPC normalization, existing Parquet sanitizer, and SQLite enqueue.
 """
 
 import argparse
@@ -160,25 +156,16 @@ def get_playwright_proxy() -> Optional[Dict[str, str]]:
 
 def get_distributor_credentials(vendor_env_prefix: str = "MSC") -> Tuple[str, str]:
     """
-    Reads the shared global DISTRIBUTOR_USER / DISTRIBUTOR_PASS first,
-    with optional vendor-specific MSC_USER / MSC_PASS fallback.
+    Vendor-specific MSC_USER / MSC_PASS first, then shared global DISTRIBUTOR_USER / PASS.
     """
-    user = (
-        os.getenv("DISTRIBUTOR_USER")
-        or os.getenv("DISTRIBUTOR_EMAIL")
-        or os.getenv(f"{vendor_env_prefix}_USER")
-        or os.getenv(f"{vendor_env_prefix}_EMAIL")
-        or ""
-    ).strip().strip('"').strip("'")
+    def first(*names: str) -> str:
+        return next((v.strip().strip('"').strip("'") for n in names if (v := os.getenv(n))), "")
 
-    pwd = (
-        os.getenv("DISTRIBUTOR_PASS")
-        or os.getenv("DISTRIBUTOR_PASSWORD")
-        or os.getenv(f"{vendor_env_prefix}_PASS")
-        or os.getenv(f"{vendor_env_prefix}_PASSWORD")
-        or ""
-    ).strip().strip('"').strip("'")
-
+    user = first(f"{vendor_env_prefix}_USER", f"{vendor_env_prefix}_EMAIL")
+    pwd = first(f"{vendor_env_prefix}_PASS", f"{vendor_env_prefix}_PASSWORD")
+    if not (user and pwd):
+        user = first("DISTRIBUTOR_USER", "DISTRIBUTOR_EMAIL")
+        pwd = first("DISTRIBUTOR_PASS", "DISTRIBUTOR_PASSWORD")
     return user, pwd
 
 
@@ -247,13 +234,14 @@ def load_blocked_brands() -> Set[str]:
 
 
 def is_blocked(brand: str, blocked: Set[str]) -> bool:
+    """v3.8: Exact brand or word-boundary regex match on normalized brand only."""
     b = norm_brand(brand)
     if not b or b in (VENDOR_NAME, "UNKNOWN", "GENERIC", "NA") or b in blocked:
         return True
-    for blk in blocked:
-        if len(blk) >= 5 and (b == blk or b.startswith(blk + " ") or (" " + blk) in b):
-            return True
-    return False
+    return any(
+        len(blk) >= 4 and (b == blk or re.search(rf"\b{re.escape(blk)}\b", b))
+        for blk in blocked
+    )
 
 
 def normalize_upc(val: Any) -> str:
@@ -469,7 +457,7 @@ def harvest_catalog(
 
     user, pwd = get_distributor_credentials("MSC")
     if not user or not pwd:
-        raise RuntimeError("FAIL-CLOSED: Set DISTRIBUTOR_USER/DISTRIBUTOR_PASS (or MSC_USER/PASS) in .env")
+        raise RuntimeError("FAIL-CLOSED: Set MSC_USER/MSC_PASS (or DISTRIBUTOR_USER/PASS) in .env")
 
     try:
         from playwright.sync_api import sync_playwright
@@ -625,7 +613,9 @@ def run_ingestion(
             dfs = [df_new]
             if NORM_PQ.exists():
                 try:
-                    dfs.append(pd.read_parquet(NORM_PQ))
+                    old_df = pd.read_parquet(NORM_PQ)
+                    if "mpn_clean" in old_df.columns and "title" in old_df.columns:
+                        dfs.append(old_df)
                 except Exception:
                     pass
 
@@ -649,7 +639,7 @@ def run_ingestion(
             has_any_upc = False
             total_out = sanitized_existing
 
-        if not skip_pipeline and (run_pipeline or len(records) > 0 or sanitized_existing > 0):
+        if run_pipeline and not skip_pipeline and (len(records) > 0 or sanitized_existing > 0):
             pipeline_cmds: List[List[str]] = []
             if has_any_upc:
                 pipeline_cmds.append([
@@ -683,11 +673,11 @@ def run_ingestion(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=f"{VENDOR_DISPLAY} Catalog Scraper v3.7")
+    parser = argparse.ArgumentParser(description=f"{VENDOR_DISPLAY} Catalog Scraper v3.8")
     parser.add_argument("--max-items", type=int, default=0, help="Max items to harvest (0 = full catalog)")
     parser.add_argument("--max-pages", type=int, default=4, help="Max search pages per keyword")
     parser.add_argument("--inbound-per-unit", type=float, default=0.35, help="Estimated inbound shipping/prep per unit")
-    parser.add_argument("--run-pipeline", action="store_true", help="Run smart SP-API UPC matcher (if UPCs exist), daemon, and 75-row sheet sync")
+    parser.add_argument("--run-pipeline", action="store_true", help="Explicitly run smart SP-API UPC matcher (if UPCs exist), daemon, and 75-row sheet sync")
     parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape and enqueue to SQLite (skip matcher/sheet sync)")
     args = parser.parse_args()
 
