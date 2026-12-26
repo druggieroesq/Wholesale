@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """
-tools/scrape_atlantic_spice.py (v3.6 — MPN-First + 15% COGS Guard + Smart SP-API Hook + Keepa 20/min Pacing)
--------------------------------------------------------------------------------------------------------------
-- Authenticates to Atlantic Spice Co. (`atlanticspice.com`) using universal `DISTRIBUTOR_USER` and
-  `DISTRIBUTOR_PASS` environment variables (with optional `ATLANTIC_USER` / `ATLANTIC_PASS` fallback).
-- Policy aligned with v3.3 matcher & v20.86 sheet pusher:
-  * UPC is a BONUS (`[HAS UPC]`), NOT a requirement for Atlantic Spice — rows pass via MPN/SKU (`[ORDER BY MPN]`).
-  * Hard `COGS / Buy Box >= 15%` guard routes sub-15% anomalies to `QUARANTINED_PACK_CHECK`.
-- Harvests product URLs from `atlanticspice.com/sitemap.xml` with 3rd-party marketplace restriction
-  filtering, runs `clean_title()` (`html.unescape()` + shipping-warning stripping), merges with
-  existing indexed records, and writes canonical CSV/Parquet files.
-- Routes `requests.Session` through `RESIDENTIAL_PROXY` if set (runs directly from Railway when unset).
-- Smart SP-API hook: only triggers `spapi_upc_matcher.py` when UPCs actually exist, then
-  `auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py`.
+tools/scrape_atlantic_spice.py (v3.7 — Safe Upsert + Word-Boundary Blocklist + --run-pipeline Fix)
+--------------------------------------------------------------------------------------------------
+Upgrades in v3.7:
+- Replaces `INSERT OR REPLACE INTO verified_deals` with `upsert_verified_deal_safe()`
+  preserving terminal/audit statuses (`BLOCKED_IP_BRAND`, `REJECTED_*`, `FINALIZED`, etc.).
+- Strictly gates downstream `spapi_upc_matcher.py`, `auto_cross_catalog_matcher_daemon.py`,
+  and `push_full_backlog_to_sheet.py` behind explicit `--run-pipeline` flag.
+- Fixes `is_brand_blocked()` to use exact brand or word-boundary regex match on normalized brand only.
+- Checks vendor-specific `ATLANTIC_USER` / `ATLANTIC_PASS` first before falling back to shared
+  `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS`.
+- Guards Parquet merge in `flush_outputs()` against legacy rows missing `mpn` / `title`.
+- Preserves v3.6 MPN-first `order_method`, `COGS / Buy Box >= 15%` guard, sitemap crawl,
+  `clean_title()`, 13->12 EAN->UPC normalization, and `RESIDENTIAL_PROXY` support.
 """
 
 import argparse
@@ -55,7 +55,7 @@ MIN_VERIFIED_COGS_RATIO = float(os.getenv("MIN_VERIFIED_COGS_RATIO", "0.15"))
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] AtlanticSpiceScraper: %(message)s"
+    format="%(asctime)s [%(levelname)s] AtlanticSpiceScraper: %(message)s",
 )
 logger = logging.getLogger("AtlanticSpiceScraper")
 
@@ -87,18 +87,6 @@ WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
 BASE_URL = "https://www.atlanticspice.com"
 SITEMAP_URL = f"{BASE_URL}/sitemap.xml"
 XML_NS = {"ns": "http://www.sitemaps.org/schemas/sitemap/0.9"}
-DISTRIBUTOR_USER = (
-    os.getenv("DISTRIBUTOR_USER")
-    or os.getenv("ATLANTIC_USER")
-    or os.getenv("ATLANTIC_EMAIL")
-    or ""
-).strip().strip('"').strip("'")
-DISTRIBUTOR_PASS = (
-    os.getenv("DISTRIBUTOR_PASS")
-    or os.getenv("ATLANTIC_PASS")
-    or os.getenv("ATLANTIC_PASSWORD")
-    or ""
-).strip().strip('"').strip("'")
 KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "").strip()
 
 WEBHOOK_URL = os.getenv(
@@ -111,6 +99,19 @@ WEBHOOK_URL = os.getenv(
         ),
     ),
 ).strip()
+
+PRESERVED_STATUSES: Tuple[str, ...] = (
+    "REJECTED",
+    "REJECTED_BAD_COGS",
+    "REJECTED_PACK_AMBIGUOUS",
+    "BLOCKED_IP_BRAND",
+    "PO #1 FINALIZED",
+    "ZORO_PAUSED",
+    "PAUSED_VENDOR",
+    "LOW_VELOCITY_PRUNED",
+    "MANUAL_REVIEW",
+    "DISMISSED",
+)
 
 HEADERS = {
     "User-Agent": (
@@ -156,6 +157,19 @@ ATLANTIC_DISCOVERY_BRANDS = [
     "McCormick Culinary",
     "Penzy's",
 ]
+
+
+def get_distributor_credentials() -> Tuple[str, str]:
+    """Vendor-specific ATLANTIC_USER / PASS first, then shared DISTRIBUTOR_USER / PASS."""
+    def first(*names: str) -> str:
+        return next((v.strip().strip('"').strip("'") for n in names if (v := os.getenv(n))), "")
+
+    user = first("ATLANTIC_USER", "ATLANTIC_EMAIL")
+    pwd = first("ATLANTIC_PASS", "ATLANTIC_PASSWORD")
+    if not (user and pwd):
+        user = first("DISTRIBUTOR_USER", "DISTRIBUTOR_EMAIL")
+        pwd = first("DISTRIBUTOR_PASS", "DISTRIBUTOR_PASSWORD")
+    return user, pwd
 
 
 def get_requests_proxies() -> Optional[Dict[str, str]]:
@@ -222,6 +236,7 @@ def load_blocked_brands() -> Tuple[Set[str], List[str]]:
 
 
 def is_brand_blocked(brand: str, blocked: Set[str], multi_word: List[str]) -> bool:
+    """v3.7: Exact brand or word-boundary regex match on normalized brand only."""
     b = norm_brand(brand)
     if not b or len(b) < 3:
         return True
@@ -229,10 +244,31 @@ def is_brand_blocked(brand: str, blocked: Set[str], multi_word: List[str]) -> bo
         return False
     if b in blocked:
         return True
-    for entry in multi_word:
-        if b == entry or b.startswith(entry + " ") or (" " + entry) in b:
-            return True
-    return False
+    return any(
+        b == entry or re.search(rf"\b{re.escape(entry)}\b", b)
+        for entry in multi_word
+    )
+
+
+def upsert_verified_deal_safe(conn: sqlite3.Connection, row: Dict[str, Any]) -> int:
+    """v3.7: Safe upsert that never revives rejected, IP-blocked, or finalized rows."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(verified_deals)").fetchall()}
+    if not cols or not row.get("asin"):
+        return 0
+    row["updated_at"] = datetime.now(timezone.utc).isoformat()
+    use_cols = [c for c in row if c in cols]
+    if "asin" not in use_cols:
+        return 0
+    sets = ",".join(f"{c}=excluded.{c}" for c in use_cols if c != "asin")
+    preserved_sql = ", ".join(f"'{s}'" for s in PRESERVED_STATUSES)
+    cur = conn.execute(
+        f"INSERT INTO verified_deals ({','.join(use_cols)}) VALUES ({','.join('?' for _ in use_cols)}) "
+        f"ON CONFLICT(asin) DO UPDATE SET {sets} "
+        f"WHERE verified_deals.status NOT IN ({preserved_sql}) "
+        f"AND UPPER(COALESCE(verified_deals.notes, '')) NOT LIKE '%FINALIZED%'",
+        [row[c] for c in use_cols],
+    )
+    return cur.rowcount
 
 
 def create_atlantic_session() -> requests.Session:
@@ -241,7 +277,8 @@ def create_atlantic_session() -> requests.Session:
     req_proxies = get_requests_proxies()
     if req_proxies:
         session.proxies.update(req_proxies)
-    if DISTRIBUTOR_USER and DISTRIBUTOR_PASS:
+    dist_user, dist_pass = get_distributor_credentials()
+    if dist_user and dist_pass:
         try:
             login_url = f"{BASE_URL}/login.asp"
             r0 = session.get(login_url, timeout=20)
@@ -253,11 +290,11 @@ def create_atlantic_session() -> requests.Session:
                     for inp in form.find_all("input"):
                         if inp.get("name"):
                             payload[inp["name"]] = inp.get("value", "")
-                payload["email"] = DISTRIBUTOR_USER
-                payload["password"] = DISTRIBUTOR_PASS
+                payload["email"] = dist_user
+                payload["password"] = dist_pass
                 post_url = urljoin(BASE_URL, form["action"]) if (form and form.get("action")) else login_url
                 session.post(post_url, data=payload, headers={"Referer": login_url}, timeout=20, allow_redirects=True)
-                logger.info(f"Atlantic Spice wholesale login attempted for {DISTRIBUTOR_USER}.")
+                logger.info(f"Atlantic Spice wholesale login attempted for {dist_user}.")
         except Exception as exc:
             logger.warning(f"Atlantic Spice login skipped (using public storefront pricing): {exc}")
     return session
@@ -475,7 +512,6 @@ def match_catalog_against_candidate_cache(
 
     matched_leads: List[Dict[str, Any]] = []
     seen_asins: Set[str] = set()
-    vd_cols = {r[1] for r in cur.execute("PRAGMA table_info(verified_deals)").fetchall()}
     now_iso = datetime.now(timezone.utc).isoformat()
 
     for rec in records:
@@ -541,20 +577,12 @@ def match_catalog_against_candidate_cache(
         }
         matched_leads.append(lead)
 
-        if vd_cols:
-            row_map = {
-                **lead,
-                "roi_percent": roi_pct,
-                "created_at": now_iso,
-                "updated_at": now_iso,
-            }
-            use_cols = [c for c in vd_cols if c in row_map]
-            col_sql = ", ".join(use_cols)
-            q_sql = ", ".join("?" for _ in use_cols)
-            cur.execute(
-                f"INSERT OR REPLACE INTO verified_deals ({col_sql}) VALUES ({q_sql})",
-                [row_map[c] for c in use_cols],
-            )
+        upsert_verified_deal_safe(conn, {
+            **lead,
+            "roi_percent": roi_pct,
+            "created_at": now_iso,
+            "updated_at": now_iso,
+        })
 
     conn.commit()
     conn.close()
@@ -776,18 +804,14 @@ def run_atlantic_keepa_finder(blocked: Set[str], blocked_multi: List[str], pages
         conn = sqlite3.connect(DB_PATH, timeout=60.0)
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA busy_timeout = 60000")
-        cur = conn.cursor()
-        cols = {r[1] for r in cur.execute("PRAGMA table_info(verified_deals)").fetchall()}
         now_iso = datetime.now(timezone.utc).isoformat()
         for item in qualified:
-            row_map = {**item, "roi_percent": item["roi_pct"], "created_at": now_iso, "updated_at": now_iso}
-            use_cols = [c for c in cols if c in row_map]
-            col_sql = ", ".join(use_cols)
-            q_sql = ", ".join("?" for _ in use_cols)
-            cur.execute(
-                f"INSERT OR REPLACE INTO verified_deals ({col_sql}) VALUES ({q_sql})",
-                [row_map[c] for c in use_cols],
-            )
+            upsert_verified_deal_safe(conn, {
+                **item,
+                "roi_percent": item["roi_pct"],
+                "created_at": now_iso,
+                "updated_at": now_iso,
+            })
         conn.commit()
         conn.close()
 
@@ -878,7 +902,9 @@ def flush_outputs(approved_records: List[Dict[str, Any]], rejected_records: List
         dfs = [df_new]
         if NORM_PQ.exists():
             try:
-                dfs.append(pd.read_parquet(NORM_PQ))
+                old_df = pd.read_parquet(NORM_PQ)
+                if "mpn" in old_df.columns and "title" in old_df.columns:
+                    dfs.append(old_df)
             except Exception:
                 pass
         df = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["mpn", "title"], keep="first")
@@ -909,7 +935,7 @@ def run_atlantic_spice_ingestion(
         return 0, False
 
     try:
-        logger.info(f"Fetching Atlantic Spice sitemap (v3.6): {SITEMAP_URL}")
+        logger.info(f"Fetching Atlantic Spice sitemap (v3.7): {SITEMAP_URL}")
         session = create_atlantic_session()
         blocked_brands, blocked_multi = load_blocked_brands()
 
@@ -1003,12 +1029,12 @@ def trigger_downstream_match_and_sync(has_any_upc: bool = False):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Atlantic Spice Live Product Scraper + Title/Keepa Matcher v3.6")
+    parser = argparse.ArgumentParser(description="Atlantic Spice Live Product Scraper + Title/Keepa Matcher v3.7")
     parser.add_argument("--max-items", type=int, default=0, help="Max product pages to crawl (0 = all)")
     parser.add_argument("--freight-per-unit", type=float, default=0.65, help="Estimated inbound freight per unit")
     parser.add_argument("--delay", type=float, default=0.4, help="Delay in seconds between requests")
     parser.add_argument("--keepa-pages", type=int, default=3, help="Keepa Finder discovery pages")
-    parser.add_argument("--run-pipeline", action="store_true", help="Run SP-API UPC matcher, daemon, and Google Sheets sync")
+    parser.add_argument("--run-pipeline", action="store_true", help="Explicitly run SP-API UPC matcher, daemon, and Google Sheets sync")
     parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape/enqueue (skip Keepa/matcher/sheet sync)")
     args = parser.parse_args()
 
@@ -1019,6 +1045,6 @@ if __name__ == "__main__":
         keepa_pages=args.keepa_pages,
         skip_pipeline=args.skip_pipeline,
     )
-    if not args.skip_pipeline and (args.run_pipeline or count > 0):
+    if args.run_pipeline and not args.skip_pipeline and count > 0:
         trigger_downstream_match_and_sync(has_any_upc=has_upcs)
     sys.exit(0)
