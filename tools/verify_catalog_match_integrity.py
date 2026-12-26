@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-tools/verify_catalog_match_integrity.py (v2.5 — Gemini AI Double-Analysis for >150% ROI)
+tools/verify_catalog_match_integrity.py (v2.5 — Gemini AI Double-Analysis + WAL Lock Retry)
 -------------------------------------------------------------------------------------------------
 Actively verifies size, volume, weight, and pack count for ALL leads above 150% ROI:
 1. Deterministic checks first (zero AI tokens spent):
@@ -13,7 +13,9 @@ Actively verifies size, volume, weight, and pack count for ALL leads above 150% 
    - Calls Gemini (`gemini-3.5-flash-lite` -> `gemini-3.8-flash`) with Amazon + distributor details.
    - Verdicts: `APPROVE` (keep ACTIVE), `ADJUST_PACK` (multiply unit cost by N and re-check math),
      `REJECT` (`REJECTED_BAD_COGS`), or `MANUAL_REVIEW` (only if truly ambiguous / API unavailable).
-3. Automatically triggers `sync_verified_hits_to_sheets.py` so updated statuses and notes sync.
+3. SQLite concurrency hardened: `PRAGMA busy_timeout = 60000` + per-row `_exec_write` commit/retry
+   so it never clashes with `auto_cross_catalog_matcher_daemon.py` during HTTP/Gemini calls.
+4. Automatically triggers `sync_verified_hits_to_sheets.py` so updated statuses and notes sync.
 """
 
 import json
@@ -315,6 +317,19 @@ def _strip_manual_tags(notes: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+def _exec_write(conn: sqlite3.Connection, cur: sqlite3.Cursor, sql: str, params: tuple) -> None:
+    """Commit each write individually with retry/backoff to avoid WAL lock collisions."""
+    for attempt in range(6):
+        try:
+            cur.execute(sql, params)
+            conn.commit()
+            return
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc).lower() or attempt == 5:
+                raise
+            time.sleep(1.5 * (attempt + 1))
+
+
 def gemini_double_check(
     client: Any,
     asin: str,
@@ -327,11 +342,6 @@ def gemini_double_check(
     roi: float,
     notes: str,
 ) -> Tuple[str, int, str]:
-    """
-    Ask Gemini to double-check a >150% ROI lead.
-    Returns: (verdict, pack_multiplier, short_reason)
-      verdict in {"APPROVE", "ADJUST_PACK", "REJECT", "MANUAL_REVIEW"}
-    """
     if client is None:
         return "MANUAL_REVIEW", 1, "No Gemini client configured"
 
@@ -422,12 +432,14 @@ def run_integrity_audit() -> None:
     conn = sqlite3.connect(str(DB_PATH), timeout=60.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 60000")
     cur = conn.cursor()
 
     cols = {r[1] for r in cur.execute("PRAGMA table_info(verified_deals)").fetchall()}
     for col_name in ("upc", "mpn", "direct_url"):
         if col_name not in cols:
             cur.execute(f"ALTER TABLE verified_deals ADD COLUMN {col_name} TEXT")
+    conn.commit()
 
     rows = cur.execute("""
         SELECT asin, title, vendor, buy_box_price, wholesale_cost, net_profit, roi_percent, notes, status,
@@ -490,7 +502,8 @@ def run_integrity_audit() -> None:
                 clean_notes = _strip_manual_tags(notes)
                 new_notes = f"[LOW SCORE - MANUAL MATCH: Size Amz {amz_meas[2]} vs Dist {dist_meas[2]}] {clean_notes}".strip()
                 if cur_status != "MANUAL_REVIEW" or new_notes != notes:
-                    cur.execute(
+                    _exec_write(
+                        conn, cur,
                         "UPDATE verified_deals SET status = 'MANUAL_REVIEW', notes = ? WHERE asin = ?",
                         (new_notes, asin),
                     )
@@ -502,7 +515,8 @@ def run_integrity_audit() -> None:
                 clean_notes = _strip_manual_tags(notes)
                 new_notes = f"{proof} {clean_notes}".strip() if proof not in clean_notes else clean_notes
                 if cur_status == "MANUAL_REVIEW" or new_notes != notes:
-                    cur.execute(
+                    _exec_write(
+                        conn, cur,
                         "UPDATE verified_deals SET status = 'ACTIVE', notes = ? WHERE asin = ?",
                         (new_notes, asin),
                     )
@@ -518,7 +532,8 @@ def run_integrity_audit() -> None:
                 clean_notes = _strip_manual_tags(notes)
                 new_notes = f"[LOW SCORE - MANUAL MATCH: Weight Amz {amz_wt}lb vs Dist {dist_wt}lb] {clean_notes}".strip()
                 if cur_status != "MANUAL_REVIEW" or new_notes != notes:
-                    cur.execute(
+                    _exec_write(
+                        conn, cur,
                         "UPDATE verified_deals SET status = 'MANUAL_REVIEW', notes = ? WHERE asin = ?",
                         (new_notes, asin),
                     )
@@ -530,7 +545,8 @@ def run_integrity_audit() -> None:
                 clean_notes = _strip_manual_tags(notes)
                 new_notes = f"{proof} {clean_notes}".strip() if proof not in clean_notes else clean_notes
                 if cur_status == "MANUAL_REVIEW" or new_notes != notes:
-                    cur.execute(
+                    _exec_write(
+                        conn, cur,
                         "UPDATE verified_deals SET status = 'ACTIVE', notes = ? WHERE asin = ?",
                         (new_notes, asin),
                     )
@@ -543,7 +559,8 @@ def run_integrity_audit() -> None:
             clean_notes = _strip_manual_tags(notes)
             new_notes = f"[REJECTED_BAD_COGS: Sub-15% COGS / Pack Check] {clean_notes}".strip()
             if cur_status != "REJECTED_BAD_COGS" or new_notes != notes:
-                cur.execute(
+                _exec_write(
+                    conn, cur,
                     "UPDATE verified_deals SET status = 'REJECTED_BAD_COGS', notes = ? WHERE asin = ?",
                     (new_notes, asin),
                 )
@@ -553,15 +570,15 @@ def run_integrity_audit() -> None:
 
         # 4) Gemini AI double-analysis for remaining >150% ROI / sub-25% COGS leads
         if is_high_roi:
-            # Skip re-calling Gemini if already AI-verified on a prior run
-            if "[AI VERIFIED:" in notes:
+            if "[AI VERIFIED:" in notes or "[AI VERIFIED AUTO-PACK:" in notes:
                 continue
 
             if ai_client is None or ai_calls >= MAX_AI_CALLS_PER_RUN:
                 clean_notes = _strip_manual_tags(notes)
                 new_notes = f"[LOW SCORE - MANUAL MATCH: Verify Size/Pack] {clean_notes}".strip()
                 if cur_status != "MANUAL_REVIEW" or new_notes != notes:
-                    cur.execute(
+                    _exec_write(
+                        conn, cur,
                         "UPDATE verified_deals SET status = 'MANUAL_REVIEW', notes = ? WHERE asin = ?",
                         (new_notes, asin),
                     )
@@ -586,7 +603,8 @@ def run_integrity_audit() -> None:
 
             if verdict == "APPROVE":
                 new_notes = f"[AI VERIFIED: {reason}] {clean_notes}".strip()
-                cur.execute(
+                _exec_write(
+                    conn, cur,
                     "UPDATE verified_deals SET status = 'ACTIVE', notes = ? WHERE asin = ?",
                     (new_notes, asin),
                 )
@@ -601,14 +619,16 @@ def run_integrity_audit() -> None:
                 ratio = adj_cogs / bb if bb > 0 else 0
                 if MIN_COGS_RATIO <= ratio <= MAX_COGS_RATIO and adj_net >= MIN_NET_PROFIT:
                     new_notes = f"[AI VERIFIED AUTO-PACK: {pack_mult}x ${cogs:.2f} = ${adj_cogs:.2f} | {reason}] {clean_notes}".strip()
-                    cur.execute(
+                    _exec_write(
+                        conn, cur,
                         "UPDATE verified_deals SET status = 'ACTIVE', wholesale_cost = ?, net_profit = ?, roi_percent = ?, notes = ? WHERE asin = ?",
                         (adj_cogs, adj_net, adj_roi, new_notes, asin),
                     )
                     ai_adjusted += 1
                 else:
                     new_notes = f"[REJECTED_BAD_COGS: AI {pack_mult}x -> ${adj_cogs:.2f} ({ratio:.1%}) | {reason}] {clean_notes}".strip()
-                    cur.execute(
+                    _exec_write(
+                        conn, cur,
                         "UPDATE verified_deals SET status = 'REJECTED_BAD_COGS', wholesale_cost = ?, net_profit = ?, roi_percent = ?, notes = ? WHERE asin = ?",
                         (adj_cogs, adj_net, adj_roi, new_notes, asin),
                     )
@@ -617,7 +637,8 @@ def run_integrity_audit() -> None:
 
             elif verdict == "REJECT":
                 new_notes = f"[REJECTED_BAD_COGS: AI {reason}] {clean_notes}".strip()
-                cur.execute(
+                _exec_write(
+                    conn, cur,
                     "UPDATE verified_deals SET status = 'REJECTED_BAD_COGS', notes = ? WHERE asin = ?",
                     (new_notes, asin),
                 )
@@ -627,14 +648,14 @@ def run_integrity_audit() -> None:
             else:
                 new_notes = f"[LOW SCORE - MANUAL MATCH: AI {reason}] {clean_notes}".strip()
                 if cur_status != "MANUAL_REVIEW" or new_notes != notes:
-                    cur.execute(
+                    _exec_write(
+                        conn, cur,
                         "UPDATE verified_deals SET status = 'MANUAL_REVIEW', notes = ? WHERE asin = ?",
                         (new_notes, asin),
                     )
                     downgraded += 1
                     updated_asins.append(asin)
 
-    conn.commit()
     conn.close()
     logger.info(
         f"Match Integrity Audit v2.5 (>150% ROI + Gemini AI) complete: "
