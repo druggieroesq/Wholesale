@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 """
-AI Catalog Matcher (v1.4 - Resumable + Industrial MPN Verification + Dry Run)
+AI Catalog Matcher (v1.5 — .env Load + Word-Boundary Exclude + ISO-8601 UTC + Dry Run)
 GitHub path: tools/ai_catalog_matcher.py
 
 Solves missing UPCs / unmapped rows for Frontier Co-op, JB Tools, Atlantic Spice, etc. by:
 1. Batching 10 rows per Gemini call to extract clean {brand, real_mpn, keywords}
 2. Querying SP-API Catalog Items v2022-04-01 by keywords
 3. Verifying exact matches with Gemini + code-level checks before writing ASINs to catalog_ingest_queue
+
+Upgrades in v1.5:
+- Adds `load_dotenv(ROOT_DIR / ".env", override=False)` so cron/CLI runs always load keys & DB_PATH.
+- Explicitly excludes `ZORO` and `MIDLAND` vendors in both SQL and CLI vendor expansion.
+- Writes ISO-8601 UTC timestamps (`datetime.now(timezone.utc).isoformat()`) on `updated_at`.
 """
 
 import argparse
@@ -16,10 +21,16 @@ import os
 import re
 import sqlite3
 import time
+from datetime import datetime, timezone
+from pathlib import Path
 
 import requests
+from dotenv import load_dotenv
 from google import genai
 from google.genai import types
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(ROOT_DIR / ".env", override=False)
 
 DB_PATH = os.getenv("DB_PATH") or os.getenv("MRO_DB_PATH") or "/app/data/hunter_engine.db"
 GEMINI_MODEL = os.getenv("GEMINI_SCOUT_MODEL", "gemini-2.5-flash-lite")
@@ -128,7 +139,7 @@ def search_spapi_by_keywords(access_token: str, keywords: str):
         try:
             resp = requests.get(
                 f"{SPAPI_HOST}/catalog/2022-04-01/items",
-                headers={"x-amz-access-token": access_token, "User-Agent": "MROCatalogMatcher/1.4"},
+                headers={"x-amz-access-token": access_token, "User-Agent": "MROCatalogMatcher/1.5"},
                 params={
                     "marketplaceIds": MARKETPLACE_ID,
                     "keywords": words,
@@ -183,7 +194,6 @@ def _token(text) -> str:
 
 def reject_reason(vendor: str, dist_title: str, mpn: str, cand: dict) -> str:
     """Checks in code, so a confident model answer alone cannot create a match."""
-    # a supplier's "case of 12" is how they ship, not what one unit is
     unit_title = re.sub(r"\bcase\s+of\s+\d+\b|\b\d+\s*(?:/|per\s+)\s*case\b", "", dist_title, flags=re.I)
     want, got = _packs(unit_title), _packs(cand["title"])
     if want != got:
@@ -230,6 +240,15 @@ def run_matcher(
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY is missing.")
 
+    clean_vendors = [
+        v.strip().upper()
+        for v in vendors
+        if v.strip() and "ZORO" not in v.upper() and "MIDLAND" not in v.upper()
+    ]
+    if not clean_vendors:
+        print("[INFO] No eligible active vendors after excluding ZORO/MIDLAND.", flush=True)
+        return
+
     client = genai.Client(api_key=api_key)
     token, token_at = get_spapi_access_token(), time.time()
     conn = sqlite3.connect(DB_PATH, timeout=60.0)
@@ -238,22 +257,23 @@ def run_matcher(
     except sqlite3.OperationalError:
         pass
     conn.execute("PRAGMA busy_timeout=60000;")
-    # remember what was tried, so each run moves on instead of re-reading the same first rows
     conn.execute("CREATE TABLE IF NOT EXISTS ai_matcher_attempts (queue_id INTEGER PRIMARY KEY, at REAL)")
 
-    placeholders = ",".join("?" for _ in vendors)
+    placeholders = ",".join("?" for _ in clean_vendors)
     rows = conn.execute(f"""
         SELECT id, vendor, COALESCE(mpn, ''), COALESCE(title, '')
         FROM catalog_ingest_queue
         WHERE UPPER(vendor) IN ({placeholders})
+          AND UPPER(COALESCE(vendor, '')) NOT LIKE '%ZORO%'
+          AND UPPER(COALESCE(vendor, '')) NOT LIKE '%MIDLAND%'
           AND (asin IS NULL OR TRIM(asin) = '')
           AND title IS NOT NULL AND TRIM(title) != ''
           AND id NOT IN (SELECT queue_id FROM ai_matcher_attempts WHERE at > ?)
         ORDER BY id ASC
         LIMIT ?
-    """, (*[v.upper() for v in vendors], time.time() - retry_days * 86400, max_rows)).fetchall()
+    """, (*clean_vendors, time.time() - retry_days * 86400, max_rows)).fetchall()
 
-    print(f"[INFO] Loaded {len(rows)} untried rows for {vendors}{' (DRY RUN)' if dry_run else ''}", flush=True)
+    print(f"[INFO] Loaded {len(rows)} untried rows for {clean_vendors}{' (DRY RUN)' if dry_run else ''}", flush=True)
     matched_total = 0
 
     def tried(rid):
@@ -269,7 +289,7 @@ def run_matcher(
     for i in range(0, len(rows), BATCH_SIZE):
         number = i // BATCH_SIZE + 1
         row_map = {r[0]: r for r in rows[i:i + BATCH_SIZE]}
-        if time.time() - token_at > 3000:  # access tokens last about an hour
+        if time.time() - token_at > 3000:
             token, token_at = get_spapi_access_token(), time.time()
 
         try:
@@ -287,7 +307,7 @@ def run_matcher(
             row = row_map[rid]
             mpns[rid] = ni.get("real_mpn") or row[2]
             cands = search_spapi_by_keywords(token, (ni.get("keywords") or "").strip())
-            time.sleep(0.55)  # limit is 2 requests per second
+            time.sleep(0.55)
             if cands:
                 verify_input.append({
                     "id": rid,
@@ -308,6 +328,7 @@ def run_matcher(
                 decisions = []
             time.sleep(SLEEP_SEC)
             by_id = {v["id"]: v for v in verify_input}
+            now_iso = datetime.now(timezone.utc).isoformat()
             for d in decisions:
                 rid = as_id(d.get("id"))
                 if rid not in by_id:
@@ -323,8 +344,8 @@ def run_matcher(
                     continue
                 if not dry_run:
                     conn.execute("""UPDATE catalog_ingest_queue
-                        SET asin = ?, spapi_checked = 1, keepa_checked = 0, updated_at = datetime('now')
-                        WHERE id = ?""", (cand["asin"], rid))
+                        SET asin = ?, spapi_checked = 1, keepa_checked = 0, updated_at = ?
+                        WHERE id = ?""", (cand["asin"], now_iso, rid))
                 hits += 1
                 matched_total += 1
                 print(f"  [MATCH] id={rid} {item['distributor_title'][:50]!r} -> {cand['asin']} {cand['title'][:50]!r}", flush=True)
@@ -337,7 +358,7 @@ def run_matcher(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="AI Catalog Matcher v1.4 (Gemini + SP-API)")
+    parser = argparse.ArgumentParser(description="AI Catalog Matcher v1.5 (Gemini + SP-API)")
     parser.add_argument(
         "--vendors",
         nargs="+",
