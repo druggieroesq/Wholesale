@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-tools/scrape_template.py (v3.7 — Title MPN Extraction + Regex Prefix Strip + Keepa Priority Lock)
--------------------------------------------------------------------------------------------------
+tools/scrape_template.py (v3.9 — Explicit --run-pipeline Gate + Canonical Parquet Stem Guard)
+----------------------------------------------------------------------------------------------
 Standardized template for newly approved wholesale/B2B distributor scrapers:
-- Reads shared global `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS` first, with optional
-  vendor-specific `<VENDOR>_USER` / `<VENDOR>_PASS` fallback.
+- Reads vendor-specific <VENDOR>_USER / <VENDOR>_PASS first, with shared global
+  DISTRIBUTOR_USER / DISTRIBUTOR_PASS fallback.
 - Provides `get_playwright_proxy()` for optional `RESIDENTIAL_PROXY` / `PLAYWRIGHT_PROXY`
   support and a `REQUIRES_RESIDENTIAL_PROXY` flag to skip Akamai/Imperva-blocked portals.
 - Built-in ingest hygiene: `html.unescape()`, shipping-warning stripping, trailing `(MPN)`
@@ -16,11 +16,13 @@ Standardized template for newly approved wholesale/B2B distributor scrapers:
 - Uses shared `tools/keepa_client.py` (`KeepaClient` v2.0, `min_tokens_floor=5`, `pace_sleep_sec=15`)
   and `yield_if_catalog_priority` to respect `/tmp/keepa_catalog_priority.lock`.
 - Enforces NFD-normalized IP blocklist (`permanent_blocks` + structured entries).
-- Writes normalized CSV and Parquet files (`<Vendor>_Catalog.csv`, `<vendor_prefix>_normalized.csv/.parquet`)
+- Writes normalized CSV and Parquet files (`<Vendor>_Catalog.csv`, `<canonical_stem>_normalized.csv/.parquet`)
   to `incoming/` and `indexed/` with canonical `mpn_clean`, `upc_gtin14`, `unit_cost`, `pack_qty`, and `order_method`.
+- v3.9: Enforces canonical Parquet stems to prevent duplicate short-name files in `indexed/`.
+- v3.9: Only chains `spapi_upc_matcher.py` / `auto_cross_catalog_matcher_daemon.py` / sheet sync
+  when `--run-pipeline` is explicitly passed (prevents accidental Keepa token contention with Hunter v4.0).
 - Auto-sanitizes existing `NORM_PQ` MPNs on startup so historical rows stay clean.
 - Registers every SKU into SQLite `catalog_ingest_queue` (WAL + 60s busy_timeout + ISO-8601 UTC).
-- Automatically triggers `spapi_upc_matcher.py` ONLY when UPCs exist, then cross-catalog daemon and 75-row sheet sync.
 """
 
 import argparse
@@ -71,6 +73,15 @@ STRIP_MPN_PREFIX_REGEX: str = ""          # e.g. r"^JB[A-Z]{3}" for distributors
 EXCLUDED_VENDORS: Tuple[str, ...] = ("ZORO", "MIDLAND")
 UPC_REQUIRED_VENDORS: Set[str] = {"BCI"}
 
+CANONICAL_STEM_MAP: Dict[str, str] = {
+    "atlantic": "atlantic_spice",
+    "jb": "jb_tools",
+    "global": "global_industrial",
+    "lollicup": "lollicupstore",
+    "motion": "motion_industries",
+}
+CANONICAL_STEM = CANONICAL_STEM_MAP.get(VENDOR_PREFIX.lower(), VENDOR_PREFIX.lower())
+
 logging.basicConfig(
     level=logging.INFO,
     format=f"%(asctime)s [%(levelname)s] {VENDOR_PREFIX}Scraper: %(message)s",
@@ -93,10 +104,10 @@ INDEXED_DIR.mkdir(parents=True, exist_ok=True)
 
 OUT_CSV = INCOMING_DIR / CATALOG_FILENAME
 INDEXED_CSV = INDEXED_DIR / CATALOG_FILENAME
-NORM_CSV = INDEXED_DIR / f"{VENDOR_PREFIX.lower()}_normalized.csv"
-NORM_PQ = INDEXED_DIR / f"{VENDOR_PREFIX.lower()}_normalized.parquet"
+NORM_CSV = INDEXED_DIR / f"{CANONICAL_STEM}_normalized.csv"
+NORM_PQ = INDEXED_DIR / f"{CANONICAL_STEM}_normalized.parquet"
 IP_BLOCKLIST_FILE = DATA_DIR / "ip_blocklist.json"
-SCRAPER_LOCK = Path(f"/tmp/scrape_{VENDOR_PREFIX.lower()}.lock")
+SCRAPER_LOCK = Path(f"/tmp/scrape_{CANONICAL_STEM}.lock")
 KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "").strip()
 
 HEADERS = {
@@ -126,7 +137,7 @@ def get_playwright_proxy() -> Optional[Dict[str, str]]:
 
     parsed = urlparse(raw)
     if not parsed.hostname or not parsed.port:
-        logger.warning("Invalid RESIDENTIAL_PROXY format (expected http://[user:pass@]host:port): %s", raw)
+        logger.warning("Invalid RESIDENTIAL_PROXY format (expected http://[user:pass@]host:port)")
         return None
 
     proxy_cfg: Dict[str, str] = {
@@ -140,24 +151,17 @@ def get_playwright_proxy() -> Optional[Dict[str, str]]:
 
 def get_distributor_credentials(vendor_env_prefix: str = VENDOR_PREFIX) -> Tuple[str, str]:
     """
-    Reads the shared global DISTRIBUTOR_USER / DISTRIBUTOR_PASS first,
-    with optional vendor-specific <VENDOR>_USER / <VENDOR>_PASS fallback.
+    Reads vendor-specific <VENDOR>_USER / <VENDOR>_PASS first,
+    with optional fallback to shared global DISTRIBUTOR_USER / DISTRIBUTOR_PASS.
     """
-    user = (
-        os.getenv("DISTRIBUTOR_USER")
-        or os.getenv("DISTRIBUTOR_EMAIL")
-        or os.getenv(f"{vendor_env_prefix}_USER")
-        or os.getenv(f"{vendor_env_prefix}_EMAIL")
-        or ""
-    ).strip().strip('"').strip("'")
+    def first(*names: str) -> str:
+        return next((v.strip().strip('"').strip("'") for n in names if (v := os.getenv(n))), "")
 
-    pwd = (
-        os.getenv("DISTRIBUTOR_PASS")
-        or os.getenv("DISTRIBUTOR_PASSWORD")
-        or os.getenv(f"{vendor_env_prefix}_PASS")
-        or os.getenv(f"{vendor_env_prefix}_PASSWORD")
-        or ""
-    ).strip().strip('"').strip("'")
+    user = first(f"{vendor_env_prefix}_USER", f"{vendor_env_prefix}_EMAIL")
+    pwd = first(f"{vendor_env_prefix}_PASS", f"{vendor_env_prefix}_PASSWORD")
+    if not (user and pwd):
+        user = first("DISTRIBUTOR_USER", "DISTRIBUTOR_EMAIL")
+        pwd = first("DISTRIBUTOR_PASS", "DISTRIBUTOR_PASSWORD")
 
     return user, pwd
 
@@ -181,7 +185,11 @@ def clean_mpn(mpn: str, title: str = "") -> str:
         m_title = re.search(r"\(([A-Za-z0-9\-]{3,20})\)\s*$", str(title).strip())
         if m_title:
             extracted = re.sub(r"[^A-Za-z0-9]", "", m_title.group(1)).upper()
-            if extracted:
+            is_size = re.fullmatch(
+                r"(?:PACK|PK|SET|CASE|BOX)(?:OF)?\d+|\d+(?:PACK|PK|CT|COUNT|PCS|PC|OZ|LBS?|ML|MM|CM|IN|FT|GAL|V|W)",
+                extracted,
+            )
+            if any(c.isdigit() for c in extracted) and not is_size:
                 return extracted
 
     m = str(mpn or "").strip().upper()
@@ -268,6 +276,7 @@ def build_sku_record(
     pack_qty: int = 0,
     inbound_per_unit: float = 0.35,
     direct_url: str = "",
+    price_basis: str = "unit",  # "unit": price of the item as sold; "case": price of pack_qty items
 ) -> Optional[Dict[str, Any]]:
     sku_clean = str(sku or "").strip().upper()
     title_clean = clean_title(title)
@@ -275,8 +284,10 @@ def build_sku_record(
     brand_clean = norm_brand(brand)
     if len(sku_clean) < 2 or len(title_clean) < 4 or not (0.50 <= raw_price <= 1500.0):
         return None
-    qty = pack_qty if pack_qty >= 1 else extract_pack_count(title_clean)
-    unit_cogs = round((raw_price / qty) + inbound_per_unit, 4)
+    if price_basis == "case" and pack_qty < 2:
+        return None
+    qty = max(1, pack_qty)
+    unit_cogs = round((raw_price / qty if price_basis == "case" else raw_price) + inbound_per_unit, 4)
     mpn_alnum = re.sub(r"[^A-Z0-9]", "", mpn_clean_raw)
     upc_norm = normalize_upc(upc)
 
@@ -347,9 +358,12 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
             continue
 
         cur.execute("""
-            INSERT OR IGNORE INTO catalog_ingest_queue
+            INSERT INTO catalog_ingest_queue
             (vendor, gtin14, raw_upc, mpn, title, wholesale_cost, pack_qty, direct_url, asin, spapi_checked, keepa_checked, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 0, 0, ?, ?)
+            ON CONFLICT(vendor, gtin14) DO UPDATE SET
+                wholesale_cost = excluded.wholesale_cost, pack_qty = excluded.pack_qty,
+                title = excluded.title, direct_url = excluded.direct_url, updated_at = excluded.updated_at
         """, (
             VENDOR_NAME,
             gtin14,
@@ -481,7 +495,8 @@ def run_ingestion(
             has_any_upc = False
             total_out = sanitized_existing
 
-        if not skip_pipeline and (run_pipeline or len(records) > 0 or sanitized_existing > 0):
+        # v3.9: Only run downstream matcher/daemon when explicitly requested via --run-pipeline
+        if run_pipeline and not skip_pipeline:
             pipeline_cmds: List[List[str]] = []
             if has_any_upc:
                 pipeline_cmds.append([
@@ -515,10 +530,10 @@ def run_ingestion(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=f"{VENDOR_DISPLAY} Catalog Scraper v3.7")
+    parser = argparse.ArgumentParser(description=f"{VENDOR_DISPLAY} Catalog Scraper v3.9")
     parser.add_argument("--max-items", type=int, default=0, help="Max items to harvest (0 = full catalog)")
     parser.add_argument("--inbound-per-unit", type=float, default=0.35, help="Estimated inbound shipping/prep per unit")
-    parser.add_argument("--run-pipeline", action="store_true", help="Run smart SP-API UPC matcher (if UPCs exist), daemon, and 75-row sheet sync")
+    parser.add_argument("--run-pipeline", action="store_true", help="Explicitly run SP-API UPC matcher (if UPCs exist), daemon, and 75-row sheet sync")
     parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape and enqueue to SQLite (skip matcher/sheet sync)")
     args = parser.parse_args()
 
@@ -528,4 +543,4 @@ if __name__ == "__main__":
         run_pipeline=args.run_pipeline,
         skip_pipeline=args.skip_pipeline,
     )
-    sys.exit(0)
+    sys.exit(0 if count else 1)  # nothing harvested is a failure
