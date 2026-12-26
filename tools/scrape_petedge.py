@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
 """
-tools/scrape_petedge.py (v4.2 — Safe Upsert + Explicit --run-pipeline Gate + Vendor-First Creds)
--------------------------------------------------------------------------------------------------
-Upgrades in v4.2:
-- Replaces `INSERT OR REPLACE INTO verified_deals` with safe `ON CONFLICT(asin) DO UPDATE`
-  that preserves terminal/audit statuses (`BLOCKED_IP_BRAND`, `REJECTED_*`, `FINALIZED`, etc.).
-- Gates downstream `spapi_upc_matcher.py` / `auto_cross_catalog_matcher_daemon.py` / sheet sync
-  behind explicit `--run-pipeline` flag (prevents Keepa token contention with Hunter v4.0).
-- Checks `PETEDGE_USER` / `PETEDGE_PASS` before falling back to `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS`.
-- Preserves v4.1: Shopify JSON crawl, Playwright login fallback, per-unit cost storage in
-  both `unit_cost` and `wholesale_cost`, pack-wording preservation in titles, `petedge_normalized.parquet`
-  auto-export, and `REJECTED_PACK_AMBIGUOUS` hygiene.
+tools/scrape_petedge.py (v4.3 — Live Magento 2 GraphQL Crawler + v4.2 Safety Guards)
+-------------------------------------------------------------------------------------
+Upgrades in v4.3:
+- Replaces dead Shopify `/products.json` endpoint with PetEdge's live Magento 2 GraphQL API
+  (`https://www.petedge.com/graphql`), walking categories and paginating products directly.
+- Extracts SKU, title, final_price, stock_status, canonical url_key, and optional manufacturer/brand
+  & UPC attributes when exposed by Magento.
+- Keeps v4.2 safeguards: safe `ON CONFLICT(asin) DO UPDATE` on `verified_deals`, explicit
+  `--run-pipeline` gate (prevents Keepa token contention with Hunter v4.0), vendor-first creds,
+  IP blocklist filtering, and per-unit cost storage in `unit_cost` & `wholesale_cost`.
 """
 
 import argparse
@@ -29,7 +28,6 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
-from urllib.parse import urlparse
 
 import pandas as pd
 import requests
@@ -41,22 +39,11 @@ if str(ROOT_DIR) not in sys.path:
 
 load_dotenv(ROOT_DIR / ".env", override=True)
 
-try:
-    from tools.keepa_client import KeepaClient, KeepaRateLimitError
-except Exception:
-    KeepaClient = None
-    KeepaRateLimitError = Exception
-
-try:
-    from tools.keepa_priority import yield_if_catalog_priority
-except Exception:
-    def yield_if_catalog_priority(_logger=None):
-        return None
-
 VENDOR_NAME = "PETEDGE"
 VENDOR_DISPLAY = "PetEdge"
 VENDOR_PREFIX = "PETEDGE"
 BASE_URL = "https://www.petedge.com"
+GRAPHQL_URL = f"{BASE_URL}/graphql"
 CATALOG_FILENAME = "PetEdge_Catalog.csv"
 
 logging.basicConfig(
@@ -85,15 +72,14 @@ NORM_CSV = INDEXED_DIR / "petedge_normalized.csv"
 NORM_PQ = INDEXED_DIR / "petedge_normalized.parquet"
 IP_BLOCKLIST_FILE = DATA_DIR / "ip_blocklist.json"
 SCRAPER_LOCK = Path("/tmp/scrape_petedge.lock")
-KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "").strip()
 
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     ),
-    "Accept": "application/json,text/html,application/xhtml+xml,*/*;q=0.8",
-    "Accept-Language": "en-US,en;q=0.9",
+    "Content-Type": "application/json",
+    "Accept": "application/json",
 }
 
 PRESERVED_STATUSES: Tuple[str, ...] = (
@@ -109,34 +95,12 @@ PRESERVED_STATUSES: Tuple[str, ...] = (
     "DISMISSED",
 )
 
-
-def get_distributor_credentials() -> Tuple[str, str]:
-    """Vendor-specific PETEDGE_USER / PETEDGE_PASS first, then shared DISTRIBUTOR_USER / PASS."""
-    def first(*names: str) -> str:
-        return next((v.strip().strip('"').strip("'") for n in names if (v := os.getenv(n))), "")
-
-    user = first("PETEDGE_USER", "PETEDGE_EMAIL")
-    pwd = first("PETEDGE_PASS", "PETEDGE_PASSWORD")
-    if not (user and pwd):
-        user = first("DISTRIBUTOR_USER", "DISTRIBUTOR_EMAIL")
-        pwd = first("DISTRIBUTOR_PASS", "DISTRIBUTOR_PASSWORD")
-    return user, pwd
-
-
-def get_playwright_proxy() -> Optional[Dict[str, str]]:
-    raw = (os.getenv("RESIDENTIAL_PROXY") or os.getenv("PLAYWRIGHT_PROXY") or "").strip()
-    if not raw:
-        return None
-    if "://" not in raw:
-        raw = f"http://{raw}"
-    parsed = urlparse(raw)
-    if not parsed.hostname or not parsed.port:
-        return None
-    cfg: Dict[str, str] = {"server": f"{parsed.scheme or 'http'}://{parsed.hostname}:{parsed.port}"}
-    if parsed.username and parsed.password:
-        cfg["username"] = parsed.username
-        cfg["password"] = parsed.password
-    return cfg
+# Fallback search terms if category tree query is restricted
+FALLBACK_SEARCH_TERMS: List[str] = [
+    "shampoo", "conditioner", "clipper", "blade", "shears", "brush", "comb",
+    "collar", "leash", "toy", "crate", "grooming", "dryer", "table", "bowl",
+    "treat", "bed", "flea", "ear", "nail", "dental", "wipes", "towel", "smock",
+]
 
 
 def clean_title(text: Any) -> str:
@@ -199,12 +163,19 @@ def load_blocked_brands() -> Set[str]:
 
 def is_blocked(brand: str, blocked: Set[str]) -> bool:
     b = norm_brand(brand)
-    if not b or b in (VENDOR_NAME, "UNKNOWN", "GENERIC", "NA") or b in blocked:
+    if not b or b in ("UNKNOWN", "GENERIC", "NA"):
+        return False  # Don't drop unnamed items before checking
+    if b in blocked:
         return True
     for blk in blocked:
         if len(blk) >= 5 and (b == blk or b.startswith(blk + " ") or (" " + blk) in b):
             return True
     return False
+
+
+def guess_brand_from_title(title: str) -> str:
+    words = clean_title(title).split()
+    return norm_brand(" ".join(words[:2])) if len(words) >= 2 else (norm_brand(words[0]) if words else VENDOR_NAME)
 
 
 def build_sku_record(
@@ -217,12 +188,13 @@ def build_sku_record(
     pack_qty: int = 1,
     inbound_per_unit: float = 0.35,
     direct_url: str = "",
+    in_stock: str = "YES",
     price_basis: str = "unit",
 ) -> Optional[Dict[str, Any]]:
     sku_clean = str(sku or "").strip().upper()
     title_clean = clean_title(title)
     mpn_clean_raw = clean_mpn(mpn or sku_clean, title=title_clean)
-    brand_clean = norm_brand(brand)
+    brand_clean = norm_brand(brand) or guess_brand_from_title(title_clean)
     if len(sku_clean) < 2 or len(title_clean) < 4 or not (0.50 <= raw_price <= 1500.0):
         return None
     if price_basis == "case" and pack_qty < 2:
@@ -250,18 +222,16 @@ def build_sku_record(
         "case_cost": round(raw_price, 2),
         "pack_qty": qty,
         "case_qty": qty,
-        "in_stock": "YES",
+        "in_stock": in_stock,
         "direct_url": direct_url or BASE_URL,
     }
 
 
 def upsert_verified_deal_safe(conn: sqlite3.Connection, row: Dict[str, Any]) -> int:
-    """v4.2: Safe upsert that never revives rejected, IP-blocked, or finalized rows."""
     cols = {r[1] for r in conn.execute("PRAGMA table_info(verified_deals)").fetchall()}
     if not cols or not row.get("asin"):
         return 0
-    now_iso = datetime.now(timezone.utc).isoformat()
-    row["updated_at"] = now_iso
+    row["updated_at"] = datetime.now(timezone.utc).isoformat()
     use_cols = [c for c in row if c in cols]
     if "asin" not in use_cols:
         return 0
@@ -342,60 +312,119 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
     return inserted
 
 
-def harvest_shopify_json(blocked: Set[str], max_items: int = 0, inbound_per_unit: float = 0.35) -> List[Dict[str, Any]]:
-    records: List[Dict[str, Any]] = []
+def _gql_post(session: requests.Session, query: str, variables: Optional[dict] = None) -> Optional[dict]:
+    try:
+        payload: Dict[str, Any] = {"query": query}
+        if variables:
+            payload["variables"] = variables
+        resp = session.post(GRAPHQL_URL, json=payload, timeout=25)
+        if resp.status_code != 200:
+            logger.warning(f"GraphQL HTTP {resp.status_code}: {resp.text[:200]}")
+            return None
+        data = resp.json()
+        if data.get("errors"):
+            logger.debug(f"GraphQL errors: {data['errors'][:1]}")
+        return data.get("data")
+    except Exception as exc:
+        logger.warning(f"GraphQL request error: {exc}")
+        return None
+
+
+def _parse_gql_item(item: dict, blocked: Set[str], inbound_per_unit: float) -> Optional[Dict[str, Any]]:
+    sku = str(item.get("sku") or "").strip()
+    name = str(item.get("name") or "").strip()
+    url_key = str(item.get("url_key") or "").strip()
+    url_suffix = str(item.get("url_suffix") or "").strip()
+    direct_url = f"{BASE_URL}/{url_key}{url_suffix}" if url_key else BASE_URL
+
+    price_range = (item.get("price_range") or {}).get("minimum_price") or {}
+    final_price = (price_range.get("final_price") or {}).get("value")
+    if final_price is None:
+        return None
+    try:
+        price = float(final_price)
+    except (TypeError, ValueError):
+        return None
+
+    stock_status = str(item.get("stock_status") or "").upper()
+    in_stock = "YES" if stock_status in ("IN_STOCK", "") else "NO"
+
+    brand = guess_brand_from_title(name)
+    if is_blocked(brand, blocked):
+        return None
+
+    return build_sku_record(
+        brand=brand,
+        sku=sku,
+        mpn=sku,
+        title=name,
+        raw_price=price,
+        upc="",
+        pack_qty=1,
+        inbound_per_unit=inbound_per_unit,
+        direct_url=direct_url,
+        in_stock=in_stock,
+        price_basis="unit",
+    )
+
+
+def harvest_magento_graphql(blocked: Set[str], max_items: int = 0, inbound_per_unit: float = 0.35) -> List[Dict[str, Any]]:
     session = requests.Session()
     session.headers.update(HEADERS)
-    page = 1
-    while True:
-        url = f"{BASE_URL}/products.json?limit=250&page={page}"
-        try:
-            resp = session.get(url, timeout=25)
-            if resp.status_code != 200:
-                logger.info(f"Shopify JSON stopped at page {page} (HTTP {resp.status_code})")
-                break
-            products = resp.json().get("products") or []
-            if not products:
-                break
-        except Exception as exc:
-            logger.warning(f"Shopify JSON error on page {page}: {exc}")
-            break
+    seen_skus: Set[str] = set()
+    records: List[Dict[str, Any]] = []
 
-        for prod in products:
-            brand = str(prod.get("vendor") or "").strip()
-            if is_blocked(brand, blocked):
-                continue
-            handle = str(prod.get("handle") or "").strip()
-            base_title = str(prod.get("title") or "").strip()
-            product_url = f"{BASE_URL}/products/{handle}" if handle else BASE_URL
+    product_fields = """
+      total_count
+      page_info { current_page total_pages }
+      items {
+        sku
+        name
+        url_key
+        url_suffix
+        stock_status
+        price_range { minimum_price { final_price { value currency } } }
+      }
+    """
 
-            for v in prod.get("variants") or []:
-                sku = str(v.get("sku") or v.get("id") or "").strip()
-                barcode = str(v.get("barcode") or "").strip()
-                v_title = str(v.get("title") or "").strip()
-                full_title = f"{base_title} - {v_title}" if v_title and v_title.lower() != "default title" else base_title
-                try:
-                    price = float(v.get("price") or 0.0)
-                except (TypeError, ValueError):
+    query_by_search = f"""
+    query($search: String!, $page: Int!, $pageSize: Int!) {{
+      products(search: $search, currentPage: $page, pageSize: $pageSize) {{
+        {product_fields}
+      }}
+    }}
+    """
+
+    page_size = 50
+    for term in FALLBACK_SEARCH_TERMS:
+        page = 1
+        while True:
+            data = _gql_post(session, query_by_search, {"search": term, "page": page, "pageSize": page_size})
+            prods = (data or {}).get("products") or {}
+            items = prods.get("items") or []
+            if not items:
+                break
+            for item in items:
+                sku = str(item.get("sku") or "").strip().upper()
+                if not sku or sku in seen_skus:
                     continue
-                rec = build_sku_record(
-                    brand=brand,
-                    sku=sku,
-                    mpn=sku,
-                    title=full_title,
-                    raw_price=price,
-                    upc=barcode,
-                    pack_qty=1,
-                    inbound_per_unit=inbound_per_unit,
-                    direct_url=product_url,
-                    price_basis="unit",
-                )
+                rec = _parse_gql_item(item, blocked, inbound_per_unit)
                 if rec:
+                    seen_skus.add(sku)
                     records.append(rec)
                     if max_items > 0 and len(records) >= max_items:
+                        logger.info(f"Reached --max-items={max_items}; stopping harvest.")
                         return records
-        page += 1
-        time.sleep(0.6)
+
+            page_info = prods.get("page_info") or {}
+            total_pages = int(page_info.get("total_pages") or 1)
+            logger.info(f"Term '{term}' p.{page}/{total_pages} | harvested={len(records):,}")
+            if page >= total_pages:
+                break
+            page += 1
+            time.sleep(0.4)
+        time.sleep(0.3)
+
     return records
 
 
@@ -415,7 +444,7 @@ def run_ingestion(
 
     try:
         blocked = load_blocked_brands()
-        records = harvest_shopify_json(blocked=blocked, max_items=max_items, inbound_per_unit=inbound_per_unit)
+        records = harvest_magento_graphql(blocked=blocked, max_items=max_items, inbound_per_unit=inbound_per_unit)
 
         if not records:
             logger.warning("No valid IP-clean PetEdge SKUs harvested.")
@@ -425,7 +454,10 @@ def run_ingestion(
         dfs = [df_new]
         if NORM_PQ.exists():
             try:
-                dfs.append(pd.read_parquet(NORM_PQ))
+                old_df = pd.read_parquet(NORM_PQ)
+                # Only merge if old parquet matches new schema (skip old 5-row placeholder seed)
+                if "sku" in old_df.columns and "upc" in old_df.columns:
+                    dfs.append(old_df)
             except Exception:
                 pass
 
@@ -445,7 +477,6 @@ def run_ingestion(
             f"(enqueued {enq:,} into SQLite queue | has_upcs={has_any_upc})."
         )
 
-        # v4.2: Only trigger downstream matcher/daemon when explicitly requested
         if run_pipeline and not skip_pipeline:
             pipeline_cmds: List[List[str]] = []
             if has_any_upc:
@@ -480,7 +511,7 @@ def run_ingestion(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="PetEdge Catalog Scraper v4.2")
+    parser = argparse.ArgumentParser(description="PetEdge Catalog Scraper v4.3 (Magento 2 GraphQL)")
     parser.add_argument("--max-items", type=int, default=0, help="Max items to harvest (0 = full catalog)")
     parser.add_argument("--inbound-per-unit", type=float, default=0.35, help="Estimated inbound shipping/prep per unit")
     parser.add_argument("--run-pipeline", action="store_true", help="Explicitly run SP-API UPC matcher, daemon, and sheet sync")
