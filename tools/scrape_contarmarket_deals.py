@@ -1,21 +1,16 @@
 #!/usr/bin/env python3
 """
-tools/scrape_contarmarket_deals.py (v3.6 — MPN-First + Ingest Hygiene + SQLite Backfill + Smart SP-API Hook)
--------------------------------------------------------------------------------------------------------------
-Contarmarket Wholesale Catalog Scraper:
-- Authenticates using universal `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS` (with optional `CONTARMARKET_USER` /
-  `CONTARMARKET_PASS` fallback) in HTTP/1.1 Chromium.
-- Optional `RESIDENTIAL_PROXY` / `PLAYWRIGHT_PROXY` support (runs directly when unset).
-- Discovers Contarmarket SKUs via Shopify `/products.json?limit=250`, `/collections/<handle>/products.json`,
-  and XML sitemap fallback.
-- Policy aligned with v3.3 matcher & v20.86 sheet pusher:
-  * UPC is a BONUS (`HAS_UPC`), NOT a requirement — rows pass cleanly via MPN/SKU (`ORDER_BY_MPN`).
-  * Ingest hygiene: `clean_title()` (`html.unescape()` + shipping-warning strip) and 13->12 EAN->UPC normalization.
-- Exports canonical `incoming/Contarmarket_Catalog.csv`, `indexed/Contarmarket_Catalog.csv`, and
-  `indexed/contarmarket_normalized.csv/.parquet`, and registers SKUs in SQLite `catalog_ingest_queue`
-  with `raw_upc` backfill.
-- Smart SP-API hook: only calls `spapi_upc_matcher.py --vendors CONTARMARKET` when UPCs actually exist,
-  then `auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py`.
+tools/scrape_contarmarket_deals.py (v3.7 — Word-Boundary IP Shield + --run-pipeline Gate + Vendor-First Creds)
+----------------------------------------------------------------------------------------------------------------
+Upgrades in v3.7:
+- Fixes `is_blocked()` to use exact brand or word-boundary regex match on normalized brand only.
+- Gates downstream `spapi_upc_matcher.py`, `auto_cross_catalog_matcher_daemon.py`, and
+  `push_full_backlog_to_sheet.py` behind explicit `--run-pipeline` flag (prevents Keepa token contention).
+- Checks vendor-specific `CONTARMARKET_USER` / `CONTARMARKET_PASS` first before falling back to
+  shared `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS`.
+- Guards Parquet merge against legacy rows missing `sku` / `title` columns.
+- Preserves v3.6 Shopify `/products.json` discovery, `clean_title()`, 13->12 EAN->UPC normalization,
+  `order_method`, canonical CSV/Parquet export, and SQLite `raw_upc` backfill.
 """
 
 import argparse
@@ -31,15 +26,13 @@ import subprocess
 import sys
 import time
 import unicodedata
-import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 import pandas as pd
 import requests
-from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -81,9 +74,6 @@ NORM_PQ = INDEXED_DIR / "contarmarket_normalized.parquet"
 IP_BLOCKLIST_FILE = DATA_DIR / "ip_blocklist.json"
 SCRAPER_LOCK = Path("/tmp/scrape_contarmarket.lock")
 
-DISTRIBUTOR_USER = (os.getenv("DISTRIBUTOR_USER") or os.getenv("CONTARMARKET_USER") or "").strip().strip('"').strip("'")
-DISTRIBUTOR_PASS = (os.getenv("DISTRIBUTOR_PASS") or os.getenv("CONTARMARKET_PASS") or "").strip().strip('"').strip("'")
-
 BASE_SITE = "https://contarmarket.com"
 
 COLLECTION_HANDLES = [
@@ -102,6 +92,19 @@ HEADERS = {
     "Accept": "application/json,text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
 }
+
+
+def get_distributor_credentials() -> Tuple[str, str]:
+    """Vendor-specific CONTARMARKET_USER / PASS first, then shared DISTRIBUTOR_USER / PASS."""
+    def first(*names: str) -> str:
+        return next((v.strip().strip('"').strip("'") for n in names if (v := os.getenv(n))), "")
+
+    user = first("CONTARMARKET_USER", "CONTARMARKET_EMAIL")
+    pwd = first("CONTARMARKET_PASS", "CONTARMARKET_PASSWORD")
+    if not (user and pwd):
+        user = first("DISTRIBUTOR_USER", "DISTRIBUTOR_EMAIL")
+        pwd = first("DISTRIBUTOR_PASS", "DISTRIBUTOR_PASSWORD")
+    return user, pwd
 
 
 def clean_title(text: Any) -> str:
@@ -167,13 +170,14 @@ def load_blocked_brands() -> Set[str]:
 
 
 def is_blocked(brand: str, blocked: Set[str]) -> bool:
+    """v3.7: Exact brand or word-boundary regex match on normalized brand only."""
     b = norm_brand(brand)
     if not b or b in (VENDOR_NAME, "UNKNOWN", "GENERIC", "NA") or b in blocked:
         return True
-    for blk in blocked:
-        if len(blk) >= 5 and (b == blk or b.startswith(blk + " ") or (" " + blk) in b):
-            return True
-    return False
+    return any(
+        len(blk) >= 4 and (b == blk or re.search(rf"\b{re.escape(blk)}\b", b))
+        for blk in blocked
+    )
 
 
 def normalize_upc(val: Any) -> str:
@@ -239,7 +243,8 @@ def build_sku_record(
 
 
 def login_contarmarket_session(sess: requests.Session) -> requests.Session:
-    if not DISTRIBUTOR_USER or not DISTRIBUTOR_PASS:
+    dist_user, dist_pass = get_distributor_credentials()
+    if not dist_user or not dist_pass:
         return sess
     try:
         from playwright.sync_api import sync_playwright
@@ -259,14 +264,14 @@ def login_contarmarket_session(sess: requests.Session) -> requests.Session:
             email_loc = page.locator("input[type='email']:visible, input[name='customer[email]']:visible").first
             pass_loc = page.locator("input[type='password']:visible, input[name='customer[password]']:visible").first
             if email_loc.count() > 0 and pass_loc.count() > 0:
-                email_loc.fill(DISTRIBUTOR_USER, timeout=12000)
-                pass_loc.fill(DISTRIBUTOR_PASS, timeout=12000)
+                email_loc.fill(dist_user, timeout=12000)
+                pass_loc.fill(dist_pass, timeout=12000)
                 page.locator("button[type='submit']:visible, input[type='submit']:visible").first.click(timeout=12000)
                 page.wait_for_timeout(4500)
             for c in ctx.cookies():
                 sess.cookies.set(c["name"], c["value"], domain=c.get("domain", ".contarmarket.com"))
             browser.close()
-            logger.info("Authenticated Contarmarket B2B session for %s.", DISTRIBUTOR_USER)
+            logger.info("Authenticated Contarmarket B2B session for %s.", dist_user)
     except Exception as exc:
         logger.warning("Contarmarket Playwright login fallback (using public catalog): %s", exc)
     return sess
@@ -415,6 +420,7 @@ def run_contarmarket_ingestion(
     max_items: int = 15000,
     inbound_per_unit: float = 0.35,
     skip_pipeline: bool = False,
+    run_pipeline: bool = False,
 ) -> int:
     lock_fp = open(SCRAPER_LOCK, "w")
     try:
@@ -442,7 +448,9 @@ def run_contarmarket_ingestion(
         dfs = [df_new]
         if NORM_PQ.exists():
             try:
-                dfs.append(pd.read_parquet(NORM_PQ))
+                old_df = pd.read_parquet(NORM_PQ)
+                if "sku" in old_df.columns and "title" in old_df.columns:
+                    dfs.append(old_df)
             except Exception:
                 pass
 
@@ -462,7 +470,7 @@ def run_contarmarket_ingestion(
             len(df), INDEXED_CSV, NORM_PQ, enq, has_any_upc,
         )
 
-        if not skip_pipeline and len(records) > 0:
+        if run_pipeline and not skip_pipeline and len(records) > 0:
             pipeline_cmds: List[List[str]] = []
             if has_any_upc:
                 pipeline_cmds.append([
@@ -489,13 +497,15 @@ def run_contarmarket_ingestion(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Contarmarket Wholesale Catalog Scraper (v3.6)")
+    parser = argparse.ArgumentParser(description="Contarmarket Wholesale Catalog Scraper (v3.7)")
     parser.add_argument("--max-items", type=int, default=15000)
     parser.add_argument("--inbound-per-unit", type=float, default=0.35)
     parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape/enqueue (skip matcher & sheet sync)")
+    parser.add_argument("--run-pipeline", action="store_true", help="Explicitly run SP-API UPC matcher, daemon, and sheet backlog push")
     args = parser.parse_args()
     run_contarmarket_ingestion(
         max_items=args.max_items,
         inbound_per_unit=args.inbound_per_unit,
         skip_pipeline=args.skip_pipeline,
+        run_pipeline=args.run_pipeline,
     )
