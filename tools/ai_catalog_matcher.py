@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-AI Catalog Matcher (v1.1 - CLI + Free Tier 15 RPM + SP-API Keyword Fallback)
+AI Catalog Matcher (v1.3 - Resumable + Industrial MPN Verification + Dry Run)
 GitHub path: tools/ai_catalog_matcher.py
 
 Solves missing UPCs / unmapped rows for Frontier Co-op, JB Tools, Atlantic Spice, etc. by:
 1. Batching 10 rows per Gemini call to extract clean {brand, real_mpn, keywords}
 2. Querying SP-API Catalog Items v2022-04-01 by keywords
-3. Verifying exact matches with Gemini before writing ASINs to catalog_ingest_queue
+3. Verifying exact matches with Gemini + code-level checks before writing ASINs to catalog_ingest_queue
 """
 
 import argparse
@@ -22,12 +22,21 @@ from google import genai
 from google.genai import types
 
 DB_PATH = os.getenv("DB_PATH") or os.getenv("MRO_DB_PATH") or "/app/data/hunter_engine.db"
-GEMINI_MODEL = os.getenv("GEMINI_SCOUT_MODEL", "gemini-3.5-flash-lite")
+GEMINI_MODEL = os.getenv("GEMINI_SCOUT_MODEL", "gemini-2.5-flash-lite")
 BATCH_SIZE = int(os.getenv("MATCHER_BATCH_SIZE", "10"))
 SLEEP_SEC = float(os.getenv("MATCHER_SLEEP_SEC", "4.5"))  # ~13 RPM max (Free Tier safe)
 
 SPAPI_HOST = os.getenv("SPAPI_ENDPOINT", "https://sellingpartnerapi-na.amazon.com")
 MARKETPLACE_ID = os.getenv("SPAPI_MARKETPLACE_ID", "ATVPDKIKX0DER")
+
+MPN_CHECK_VENDORS = {
+    "JB TOOLS",
+    "GLOBAL INDUSTRIAL",
+    "MSC DIRECT",
+    "MOTION INDUSTRIES",
+    "FASTENAL",
+    "FERGUSON",
+}
 
 
 def get_spapi_access_token() -> str:
@@ -98,8 +107,9 @@ Normalize these wholesale distributor products into clean Amazon search queries.
 Rules:
 1. For JB TOOLS, strip internal SKU prefixes if the real manufacturer model/MPN is in the title (e.g., AHATF17CVT -> ATF17CVT, ALC40025 -> 40025).
 2. For FRONTIER CO-OP, preserve exact brand, flavor/scent/herb name, and unit size/weight (e.g., "11 oz", "16 oz", "1 lb") — ignore case counts.
-3. Remove shipping warnings, HTML noise, and fluff.
-4. Return ONLY valid JSON (no markdown fences) matching:
+3. For industrial vendors (Global Industrial, MSC Direct, Motion Industries, Fastenal, Ferguson), preserve exact brand and manufacturer part number (MPN).
+4. Remove shipping warnings, HTML noise, and fluff.
+5. Return ONLY valid JSON (no markdown fences) matching:
 {{"items": [{{"id": 123, "brand": "Brand", "real_mpn": "MPN or empty", "keywords": "concise amazon search query"}}]}}
 
 Input:
@@ -109,43 +119,85 @@ Input:
     return res.get("items", [])
 
 
-def search_spapi_by_keywords(access_token: str, keywords: str) -> list:
-    if not keywords:
+def search_spapi_by_keywords(access_token: str, keywords: str):
+    """Candidates list; [] means no results, None means the search failed (retry later)."""
+    words = " ".join(keywords.replace(",", " ").split())[:180]  # commas would split the query
+    if not words:
         return []
-    headers = {
-        "x-amz-access-token": access_token,
-        "User-Agent": "MROCatalogMatcher/1.0",
-    }
-    params = {
-        "marketplaceIds": MARKETPLACE_ID,
-        "keywords": keywords[:180],
-        "includedData": "summaries,identifiers",
-        "pageSize": 5,
-    }
-    resp = requests.get(
-        f"{SPAPI_HOST}/catalog/2022-04-01/items",
-        headers=headers,
-        params=params,
-        timeout=20,
-    )
-    if resp.status_code == 429:
-        time.sleep(2.0)
-        return []
-    if resp.status_code != 200:
-        return []
+    for attempt in range(1, 4):
+        try:
+            resp = requests.get(
+                f"{SPAPI_HOST}/catalog/2022-04-01/items",
+                headers={"x-amz-access-token": access_token, "User-Agent": "MROCatalogMatcher/1.3"},
+                params={
+                    "marketplaceIds": MARKETPLACE_ID,
+                    "keywords": words,
+                    "includedData": "summaries,identifiers",
+                    "pageSize": 5,
+                },
+                timeout=20,
+            )
+        except requests.RequestException as e:
+            print(f"  [SP-API] {type(e).__name__}", flush=True)
+            time.sleep(2 * attempt)
+            continue
+        if resp.status_code in (401, 403):
+            raise RuntimeError(f"SP-API rejected the request (HTTP {resp.status_code}). Check credentials and roles.")
+        if resp.status_code == 200:
+            out = []
+            for item in resp.json().get("items", []):
+                s0 = (item.get("summaries") or [{}])[0]
+                out.append({
+                    "asin": item.get("asin"),
+                    "title": s0.get("itemName", ""),
+                    "brand": s0.get("brand", ""),
+                    "part_number": s0.get("partNumber", ""),
+                    "model_number": s0.get("modelNumber", ""),
+                    "size": s0.get("size", ""),
+                    "package_quantity": s0.get("packageQuantity"),
+                })
+            return out
+        print(f"  [SP-API] HTTP {resp.status_code} (attempt {attempt}/3)", flush=True)
+        time.sleep(2 * attempt)
+    return None
 
-    out = []
-    for item in resp.json().get("items", []):
-        asin = item.get("asin")
-        summaries = item.get("summaries") or [{}]
-        s0 = summaries[0] if summaries else {}
-        out.append({
-            "asin": asin,
-            "title": s0.get("itemName", ""),
-            "brand": s0.get("brand", ""),
-            "part_number": s0.get("partNumber", ""),
-        })
-    return out
+
+def _packs(text: str) -> set:
+    pats = (r"\b(?:pack|case|bundle|set)\s+of\s+(\d+)\b", r"(?<![\d./])\b(\d+)\s*-?\s*(?:packs?|pk)\b")
+    return {int(m.group(1)) for p in pats for m in re.finditer(p, text or "", re.I) if int(m.group(1)) > 1}
+
+
+def _ounces(text: str) -> list:
+    return [
+        float(n) * (16 if u.lower().startswith(("lb", "pound")) else 1)
+        for n, u in re.findall(r"(\d*\.?\d+)\s*-?\s*(?:fl\.?\s*)?(oz|ounces?|lbs?|pounds?)\b", text or "", re.I)
+    ]
+
+
+def _token(text) -> str:
+    return re.sub(r"[^A-Z0-9]", "", str(text or "").upper())
+
+
+def reject_reason(vendor: str, dist_title: str, mpn: str, cand: dict) -> str:
+    """Checks in code, so a confident model answer alone cannot create a match."""
+    # a supplier's "case of 12" is how they ship, not what one unit is
+    unit_title = re.sub(r"\bcase\s+of\s+\d+\b|\b\d+\s*(?:/|per\s+)\s*case\b", "", dist_title, flags=re.I)
+    want, got = _packs(unit_title), _packs(cand["title"])
+    if want != got:
+        return f"pack mismatch {sorted(want) or [1]} vs {sorted(got) or [1]}"
+    pq = cand.get("package_quantity") or 1
+    if pq > 1 and pq not in want and not re.search(rf"\b{pq}\b", unit_title):
+        return f"Amazon package quantity is {pq}"
+    a, b = _ounces(unit_title), _ounces(f"{cand['title']} {cand.get('size', '')}")
+    if a and b and not any(abs(x - y) <= 0.03 * x for x in a for y in b):
+        return "size mismatch"
+    if vendor.upper() in MPN_CHECK_VENDORS:
+        want_mpn = _token(mpn)
+        have = {_token(cand.get("part_number")), _token(cand.get("model_number"))}
+        have |= {_token(w) for w in cand["title"].split()}
+        if len(want_mpn) < 4 or want_mpn not in have:
+            return "MPN not found on listing"
+    return ""
 
 
 def verify_matches_with_gemini(client: genai.Client, candidates_batch: list) -> list:
@@ -165,97 +217,124 @@ Input:
     return res.get("matches", [])
 
 
-def run_matcher(vendors=("JB TOOLS", "ATLANTIC SPICE"), max_rows: int = 200):
+def run_matcher(
+    vendors=("JB TOOLS", "ATLANTIC SPICE"),
+    max_rows: int = 200,
+    dry_run: bool = False,
+    retry_days: int = 30,
+):
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY is missing.")
 
     client = genai.Client(api_key=api_key)
-    token = get_spapi_access_token()
+    token, token_at = get_spapi_access_token(), time.time()
     conn = sqlite3.connect(DB_PATH, timeout=60.0)
     try:
         conn.execute("PRAGMA journal_mode=WAL;")
     except sqlite3.OperationalError:
         pass
     conn.execute("PRAGMA busy_timeout=60000;")
+    # remember what was tried, so each run moves on instead of re-reading the same first rows
+    conn.execute("CREATE TABLE IF NOT EXISTS ai_matcher_attempts (queue_id INTEGER PRIMARY KEY, at REAL)")
 
     placeholders = ",".join("?" for _ in vendors)
     rows = conn.execute(f"""
-        SELECT id, vendor, COALESCE(mpn, ''), COALESCE(title, ''), COALESCE(wholesale_cost, 0)
+        SELECT id, vendor, COALESCE(mpn, ''), COALESCE(title, '')
         FROM catalog_ingest_queue
         WHERE UPPER(vendor) IN ({placeholders})
           AND (asin IS NULL OR TRIM(asin) = '')
           AND title IS NOT NULL AND TRIM(title) != ''
+          AND id NOT IN (SELECT queue_id FROM ai_matcher_attempts WHERE at > ?)
         ORDER BY id ASC
         LIMIT ?
-    """, (*[v.upper() for v in vendors], max_rows)).fetchall()
+    """, (*[v.upper() for v in vendors], time.time() - retry_days * 86400, max_rows)).fetchall()
 
-    print(f"[INFO] Loaded {len(rows)} unmapped rows for {vendors}", flush=True)
+    print(f"[INFO] Loaded {len(rows)} untried rows for {vendors}{' (DRY RUN)' if dry_run else ''}", flush=True)
     matched_total = 0
 
-    for i in range(0, len(rows), BATCH_SIZE):
-        chunk = rows[i:i + BATCH_SIZE]
-        row_map = {r[0]: r for r in chunk}
+    def tried(rid):
+        if not dry_run:
+            conn.execute("INSERT OR REPLACE INTO ai_matcher_attempts VALUES (?, ?)", (rid, time.time()))
 
-        # 1. Batch normalize titles/MPNs with Gemini
-        norm_items = normalize_batch_with_gemini(client, chunk)
+    def as_id(value):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    for i in range(0, len(rows), BATCH_SIZE):
+        number = i // BATCH_SIZE + 1
+        row_map = {r[0]: r for r in rows[i:i + BATCH_SIZE]}
+        if time.time() - token_at > 3000:  # access tokens last about an hour
+            token, token_at = get_spapi_access_token(), time.time()
+
+        try:
+            norm_items = normalize_batch_with_gemini(client, list(row_map.values()))
+        except Exception as e:
+            print(f"[BATCH {number}] Gemini normalize failed, will retry next run: {e}", flush=True)
+            continue
         time.sleep(SLEEP_SEC)
 
-        # 2. Query SP-API for each normalized item
-        verify_input = []
+        verify_input, mpns = [], {}
         for ni in norm_items:
-            rid = ni.get("id")
-            if rid not in row_map:
+            rid = as_id(ni.get("id"))
+            if rid not in row_map or rid in mpns:
                 continue
-            kw = (ni.get("keywords") or "").strip()
-            cands = search_spapi_by_keywords(token, kw)
-            time.sleep(0.55)  # Stay under SP-API Catalog Items rate limit
+            row = row_map[rid]
+            mpns[rid] = ni.get("real_mpn") or row[2]
+            cands = search_spapi_by_keywords(token, (ni.get("keywords") or "").strip())
+            time.sleep(0.55)  # limit is 2 requests per second
             if cands:
-                r = row_map[rid]
                 verify_input.append({
                     "id": rid,
-                    "vendor": r[1],
-                    "distributor_mpn": ni.get("real_mpn") or r[2],
-                    "distributor_title": clean_title(r[3]),
+                    "vendor": row[1],
+                    "distributor_mpn": mpns[rid],
+                    "distributor_title": clean_title(row[3]),
                     "candidates": cands,
                 })
+            elif cands is not None:
+                tried(rid)
 
-        if not verify_input:
-            print(f"[BATCH {i // BATCH_SIZE + 1}] 0 SP-API candidates found.", flush=True)
-            continue
-
-        # 3. Verify exact matches with Gemini
-        decisions = verify_matches_with_gemini(client, verify_input)
-        time.sleep(SLEEP_SEC)
-
-        batch_hits = 0
-        allowed_asins = {
-            v["id"]: {c["asin"] for c in v["candidates"]}
-            for v in verify_input
-        }
-        for d in decisions:
-            rid = d.get("id")
-            asin = d.get("asin")
-            if rid in allowed_asins and asin in allowed_asins[rid]:
-                conn.execute("""
-                    UPDATE catalog_ingest_queue
-                    SET asin = ?, spapi_checked = 1, keepa_checked = 0,
-                        updated_at = datetime('now')
-                    WHERE id = ?
-                """, (asin, rid))
-                batch_hits += 1
+        hits = 0
+        if verify_input:
+            try:
+                decisions = verify_matches_with_gemini(client, verify_input)
+            except Exception as e:
+                print(f"[BATCH {number}] Gemini verify failed, will retry next run: {e}", flush=True)
+                decisions = []
+            time.sleep(SLEEP_SEC)
+            by_id = {v["id"]: v for v in verify_input}
+            for d in decisions:
+                rid = as_id(d.get("id"))
+                if rid not in by_id:
+                    continue
+                item = by_id.pop(rid)
+                tried(rid)
+                cand = next((c for c in item["candidates"] if c["asin"] == d.get("asin")), None)
+                if not cand:
+                    continue
+                why_not = reject_reason(item["vendor"], item["distributor_title"], mpns[rid], cand)
+                if why_not:
+                    print(f"  [BLOCKED] id={rid} -> {cand['asin']}: {why_not}", flush=True)
+                    continue
+                if not dry_run:
+                    conn.execute("""UPDATE catalog_ingest_queue
+                        SET asin = ?, spapi_checked = 1, keepa_checked = 0, updated_at = datetime('now')
+                        WHERE id = ?""", (cand["asin"], rid))
+                hits += 1
                 matched_total += 1
-                print(f"  [MATCH] id={rid} ({row_map[rid][1]}) -> {asin} ({d.get('reason','')})", flush=True)
+                print(f"  [MATCH] id={rid} {item['distributor_title'][:50]!r} -> {cand['asin']} {cand['title'][:50]!r}", flush=True)
 
         conn.commit()
-        print(f"[BATCH {i // BATCH_SIZE + 1}] Verified {batch_hits}/{len(verify_input)} matches (total: {matched_total})", flush=True)
+        print(f"[BATCH {number}] {hits}/{len(verify_input)} matched (total: {matched_total})", flush=True)
 
     conn.close()
-    print(f"[DONE] Total new ASIN matches written to catalog_ingest_queue: {matched_total}", flush=True)
+    print(f"[DONE] {matched_total} matches {'found, nothing written' if dry_run else 'written to catalog_ingest_queue'}", flush=True)
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="AI Catalog Matcher (Gemini + SP-API)")
+    parser = argparse.ArgumentParser(description="AI Catalog Matcher v1.3 (Gemini + SP-API)")
     parser.add_argument(
         "--vendors",
         nargs="+",
@@ -268,5 +347,12 @@ if __name__ == "__main__":
         default=200,
         help="Max unmapped rows to process in this run (default: 200)",
     )
+    parser.add_argument("--dry-run", action="store_true", help="Show matches without writing them")
+    parser.add_argument("--retry-days", type=int, default=30, help="Retry unmatched rows after this many days")
     args = parser.parse_args()
-    run_matcher(vendors=tuple(args.vendors), max_rows=args.max_rows)
+    run_matcher(
+        vendors=tuple(args.vendors),
+        max_rows=args.max_rows,
+        dry_run=args.dry_run,
+        retry_days=args.retry_days,
+    )
