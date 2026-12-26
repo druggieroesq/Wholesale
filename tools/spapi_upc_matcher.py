@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Universal Direct SP-API UPC Batch Matcher (v1.2)
+Universal Direct SP-API UPC Batch Matcher (v1.3)
 GitHub path: tools/spapi_upc_matcher.py
 
 Zero Gemini API calls — bypasses the 500/day Free Tier quota completely by
@@ -8,11 +8,12 @@ batching up to 20 normalized 12-digit UPCs per SP-API Catalog Items v2022-04-01
 request, applying a title-token sanity guardrail to block cross-brand UPC
 collisions, and writing verified ASINs straight to catalog_ingest_queue.
 
-v1.2 Fixes:
-- Makes --vendors / --all-vendors optional (defaults to all vendors when omitted),
-  so orchestrated calls like `spapi_upc_matcher.py --max-rows 15000` succeed cleanly.
-- Retries HTTP 429 / 403 on the same batch (up to 4 attempts) instead of skipping 20 UPCs.
-- Keeps Zoro permanently excluded and supports space- or comma-separated --vendors.
+v1.3 Upgrades:
+- Adds `load_dotenv(ROOT_DIR / ".env", override=False)` so cron/CLI runs always
+  load SP-API LWA credentials and `DB_PATH`.
+- Excludes `MIDLAND` alongside `ZORO` in both `expand_vendors()` and SQL queries.
+- Preserves v1.2 duplicate-UPC list mapping, optional `--vendors` / `--all-vendors`,
+  and same-batch HTTP 429/403 retry with LWA token refresh.
 """
 
 import argparse
@@ -22,9 +23,14 @@ import re
 import sqlite3
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import requests
+from dotenv import load_dotenv
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(ROOT_DIR / ".env", override=False)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -98,14 +104,14 @@ def title_tokens(text: str) -> Set[str]:
 
 
 def expand_vendors(vendors: Optional[Sequence[str]]) -> Optional[List[str]]:
-    """Support both space-separated and comma-separated vendor arguments; drop Zoro."""
+    """Support both space-separated and comma-separated vendor arguments; drop Zoro & Midland."""
     if not vendors:
         return None
     expanded = [
         item.strip().upper()
         for v in vendors
         for item in str(v).split(",")
-        if item.strip() and "ZORO" not in item.upper()
+        if item.strip() and "ZORO" not in item.upper() and "MIDLAND" not in item.upper()
     ]
     return list(dict.fromkeys(expanded)) if expanded else None
 
@@ -121,6 +127,7 @@ def load_unchecked_rows(
         WHERE (asin IS NULL OR TRIM(asin) = '')
           AND COALESCE(spapi_checked, 0) = 0
           AND UPPER(COALESCE(vendor, '')) NOT LIKE '%ZORO%'
+          AND UPPER(COALESCE(vendor, '')) NOT LIKE '%MIDLAND%'
           AND (
               (raw_upc IS NOT NULL AND LENGTH(TRIM(raw_upc)) >= 11)
               OR (gtin14 IS NOT NULL AND gtin14 NOT LIKE 'MPN:%' AND LENGTH(TRIM(gtin14)) >= 12)
@@ -163,7 +170,7 @@ def run_upc_matcher(
         return 0, 0
 
     token = get_spapi_access_token()
-    headers = {"x-amz-access-token": token, "User-Agent": "UniversalSpapiUPCMatcher/1.2"}
+    headers = {"x-amz-access-token": token, "User-Agent": "UniversalSpapiUPCMatcher/1.3"}
 
     matched_total = 0
     checked_total = 0
@@ -171,7 +178,6 @@ def run_upc_matcher(
 
     for i in range(0, len(rows), batch_size):
         chunk = rows[i : i + batch_size]
-        # Map 12-digit UPC -> list of (rid, vendor, title) in case duplicates share a UPC
         upc_map: Dict[str, List[Tuple[int, str, str]]] = {}
         identifiers: List[str] = []
         skipped_rids: List[int] = []
@@ -264,7 +270,6 @@ def run_upc_matcher(
                     for rid, vendor, dist_title in upc_map[upc]:
                         if rid in hit_rids:
                             continue
-                        # Guardrail: require at least 1 shared meaningful token to block cross-brand collisions
                         dist_tokens = title_tokens(dist_title)
                         if dist_tokens and amz_tokens and not (dist_tokens & amz_tokens):
                             continue
@@ -281,7 +286,6 @@ def run_upc_matcher(
                         matched_total += 1
                         hits_by_vendor[vendor] = hits_by_vendor.get(vendor, 0) + 1
 
-            # Mark misses as spapi_checked=1 so they aren't re-queried
             if not dry_run:
                 miss_rids = [
                     rid for rid, _, _, _, _ in chunk
@@ -310,7 +314,7 @@ def run_upc_matcher(
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Universal Direct SP-API UPC Batch Matcher v1.2")
+    parser = argparse.ArgumentParser(description="Universal Direct SP-API UPC Batch Matcher v1.3")
     group = parser.add_mutually_exclusive_group(required=False)
     group.add_argument(
         "--vendors",
