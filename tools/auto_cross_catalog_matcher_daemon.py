@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-tools/auto_cross_catalog_matcher_daemon.py (v3.9 — Per-Unit Cost Fix + Preventive COGS/Pack Guard + Keepa Priority Lock)
+tools/auto_cross_catalog_matcher_daemon.py (v3.10 — Per-Unit Cost Fix + Preventive COGS/Pack Guard + Keepa Priority Lock)
 ---------------------------------------------------------------------------------------------------------------------------
 Universal Cross-Catalog Matcher & Keepa Hydration Daemon:
 - v3.9 FIX: `unit_cost` in normalized Parquet catalogs is already per single unit.
@@ -194,6 +194,9 @@ def has_pack_signal(title: str) -> bool:
 
 
 def pack_already_applied(notes: str) -> int:
+    covered = re.search(r"\[COST COVERS (\d+)-PACK\]", notes or "")
+    if covered:
+        return int(covered.group(1))
     m = re.search(r"(?:AUTO-PACK:\s*|->[^|]*\|\s*)(\d+)x \$", notes or "")
     return int(m.group(1)) if m else 1
 
@@ -625,16 +628,17 @@ def hydrate_staged_keepa_leads(conn: sqlite3.Connection, max_asins: int = 300) -
                 msold = int(prod.get("monthlySold") or 0)
                 vel = msold if msold > 0 else (max(1, round((d90 / 3.0) * 1.15)) if d90 > 0 else 0)
 
-                fba_offers = int(stats.get("offerCountFBA") or 0)
-                fbm_offers = int(stats.get("offerCountFBM") or 0)
-                total_sellers = max(2, fba_offers + fbm_offers)
+                # offerCountFBA/FBM need `offers=`; current[11] (all new offers) does not
+                curr_counts = stats.get("current") or []
+                new_offers = curr_counts[11] if len(curr_counts) > 11 else -1
+                total_sellers = max(1, new_offers) if new_offers >= 0 else 10  # unknown: assume crowded
                 our_share = max(1, round(vel / float(total_sellers + 1)))
 
                 fba_fees_obj = prod.get("fbaFees") or {}
                 fba_fee = round(float(fba_fees_obj.get("pickAndPackFee") or 0) / 100.0, 2) if isinstance(fba_fees_obj, dict) else 0.0
                 if fba_fee <= 0.50:
                     fba_fee = round(min(7.50, max(3.68, bb * 0.16)), 2) if bb > 0 else 4.25
-                ref_pct = float(prod.get("referralFeePercent") or 15.0)
+                ref_pct = float(prod.get("referralFeePercentage") or prod.get("referralFeePercent") or 15.0)
                 if ref_pct > 1.0:
                     ref_pct /= 100.0
 
@@ -867,6 +871,11 @@ def run_cross_catalog_match() -> int:
             if not candidates:
                 continue
 
+            title_pack = extract_pack_count(title)
+            if amz_pack > 1 and title_pack > 1 and amz_pack != title_pack:
+                continue  # cache and title disagree: do not guess
+            amz_pack = max(amz_pack, title_pack)
+
             best_offer = None
             for match_type, sku in candidates:
                 cat_pack = max(1, int(sku.get("pack_qty") or 1))
@@ -874,7 +883,11 @@ def run_cross_catalog_match() -> int:
                 # Multiply by `amz_pack` when Amazon sells a multi-pack; never divide by `cat_pack`.
                 raw_unit_cost = float(sku["unit_cost"])
                 eff_unit = raw_unit_cost
-                bundle_cogs = round(raw_unit_cost * amz_pack, 2) if amz_pack > 1 else round(raw_unit_cost, 2)
+                sup_pack = extract_pack_count(sku["title"])  # supplier item may itself be a multipack
+                if amz_pack % sup_pack:
+                    continue
+                units = amz_pack // sup_pack
+                bundle_cogs = round(raw_unit_cost * units, 2)
 
                 if bundle_cogs <= 0.05:
                     continue
@@ -911,6 +924,7 @@ def run_cross_catalog_match() -> int:
                         "sku": sku,
                         "cat_pack": cat_pack,
                         "eff_unit": eff_unit,
+                        "units": units,
                         "bundle_cogs": bundle_cogs,
                         "net_profit": net_profit,
                         "roi_pct": roi_pct,
@@ -964,6 +978,8 @@ def run_cross_catalog_match() -> int:
             )
             if guard_note:
                 notes = f"{guard_note} {notes}".strip()
+            if amz_pack > 1:
+                notes = f"[COST COVERS {amz_pack}-PACK] [{best_offer['units']} supplier units] {notes}"
 
             cur.execute(f"""
                 INSERT INTO verified_deals (
@@ -1040,7 +1056,7 @@ def run_cross_catalog_match() -> int:
 
 
 def run_daemon(interval_seconds: int = 1800) -> None:
-    logger.info(f"Auto Cross-Catalog Matcher & Hydrator Daemon v3.9 ACTIVE (interval: {interval_seconds}s)...")
+    logger.info(f"Auto Cross-Catalog Matcher & Hydrator Daemon v3.10 ACTIVE (interval: {interval_seconds}s)...")
     while True:
         try:
             run_cross_catalog_match()
@@ -1053,7 +1069,7 @@ def run_daemon(interval_seconds: int = 1800) -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Universal Cross-Catalog Matcher & Keepa Hydrator Daemon v3.9")
+    parser = argparse.ArgumentParser(description="Universal Cross-Catalog Matcher & Keepa Hydrator Daemon v3.10")
     parser.add_argument("--run-once", action="store_true", help="Run a single match + hydration pass and exit")
     parser.add_argument("--interval", type=int, default=1800, help="Loop interval in seconds")
     args = parser.parse_args()
@@ -1062,4 +1078,3 @@ if __name__ == "__main__":
         run_cross_catalog_match()
     else:
         run_daemon(interval_seconds=args.interval)
-EOF
