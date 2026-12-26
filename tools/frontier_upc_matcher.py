@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Frontier Co-op Direct SP-API UPC Batch Matcher (v1.1)
+Frontier Co-op Direct SP-API UPC Batch Matcher (v1.2)
 GitHub path: tools/frontier_upc_matcher.py
 
 Zero Gemini API calls — batches up to 20 normalized 12-digit UPCs per
@@ -8,10 +8,11 @@ SP-API Catalog Items v2022-04-01 request, applies a title-token sanity
 guardrail to block cross-brand UPC collisions, and writes verified ASINs
 straight to catalog_ingest_queue.
 
-v1.1 Fixes:
-- Retries HTTP 429 / 403 on the same batch instead of skipping 20 UPCs.
-- Supports optional --vendors filter (defaults to FRONTIER).
-- Falls back to gtin14 when raw_upc is empty and pads 11-digit UPCs.
+v1.2 Fixes:
+- Maps each UPC to a list of `(rid, title)` tuples so duplicate UPCs in
+  the same batch all receive the matched ASIN instead of dropping earlier rows.
+- Loads `.env` automatically for CLI/cron runs.
+- Aligns DB_PATH resolution with the rest of the pipeline.
 """
 
 import argparse
@@ -22,9 +23,14 @@ import re
 import sqlite3
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Dict, List, Set, Tuple
 
 import requests
+from dotenv import load_dotenv
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(ROOT_DIR / ".env", override=True)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -32,7 +38,15 @@ logging.basicConfig(
 )
 logger = logging.getLogger("FrontierUPC")
 
-DB_PATH = os.getenv("DB_PATH") or os.getenv("MRO_DB_PATH") or "/app/data/hunter_engine.db"
+_env_data_dir = os.getenv("DATA_DIR", "").strip()
+if _env_data_dir and Path(_env_data_dir).exists():
+    DATA_DIR = Path(_env_data_dir)
+elif Path("/app/data").exists():
+    DATA_DIR = Path("/app/data")
+else:
+    DATA_DIR = ROOT_DIR / "data"
+
+DB_PATH = os.getenv("DB_PATH") or os.getenv("MRO_DB_PATH") or str(DATA_DIR / "hunter_engine.db")
 SPAPI_HOST = os.getenv("SPAPI_ENDPOINT", "https://sellingpartnerapi-na.amazon.com")
 MARKETPLACE_ID = os.getenv("SPAPI_MARKETPLACE_ID", "ATVPDKIKX0DER")
 
@@ -128,16 +142,16 @@ def run_upc_matcher(vendors: str = "FRONTIER", max_rows: int = 8500, batch_size:
 
     matched = 0
     checked = 0
-    headers = {"x-amz-access-token": token, "User-Agent": "FrontierUPCMatcher/1.1"}
+    headers = {"x-amz-access-token": token, "User-Agent": "FrontierUPCMatcher/1.2"}
 
     for i in range(0, len(rows), batch_size):
         chunk = rows[i : i + batch_size]
-        upc_map: Dict[str, Tuple[int, str]] = {}
+        upc_map: Dict[str, List[Tuple[int, str]]] = {}
         identifiers: List[str] = []
         for rid, raw_upc, gtin14, title in chunk:
             upc = normalize_upc12(raw_upc) or normalize_upc12(gtin14)
             if upc:
-                upc_map[upc] = (rid, title)
+                upc_map.setdefault(upc, []).append((rid, title))
                 identifiers.append(upc)
 
         if not identifiers:
@@ -209,8 +223,7 @@ def run_upc_matcher(vendors: str = "FRONTIER", max_rows: int = 8500, batch_size:
                         item_ids.append(val)
 
             for upc in set(item_ids):
-                if upc in upc_map:
-                    rid, dist_title = upc_map[upc]
+                for rid, dist_title in upc_map.get(upc, []):
                     if rid in hit_rids:
                         continue
                     dist_tokens = title_tokens(dist_title)
@@ -245,7 +258,7 @@ def run_upc_matcher(vendors: str = "FRONTIER", max_rows: int = 8500, batch_size:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Direct SP-API UPC batch matcher (v1.1)")
+    parser = argparse.ArgumentParser(description="Direct SP-API UPC batch matcher (v1.2)")
     parser.add_argument("--vendors", type=str, default="FRONTIER", help="Comma-separated vendor filter")
     parser.add_argument("--max-rows", type=int, default=8500, help="Max unchecked rows to scan (default: 8500)")
     parser.add_argument("--batch-size", type=int, default=20, help="UPCs per SP-API request (max 20)")
