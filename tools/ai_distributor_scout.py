@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """
-AI Unmapped-Lead Distributor Scout Bot (v2.1 - Guarded Attempts Query + Safer Model Default)
+AI Unmapped-Lead Distributor Scout Bot (v2.2 — .env Load + Word-Boundary Blocklist + ISO-8601 UTC + Wawak/WeinersLtd)
 GitHub path: tools/ai_distributor_scout.py
 
-Updates in v2.1:
-- Safer default `GEMINI_SCOUT_MODEL` (`gemini-2.5-flash-lite`, still overridable via .env).
-- Wrapped `ai_scout_attempts` lookup in `fetch_unmapped_brand_batches()` with `try/except sqlite3.OperationalError`.
-- Preserves v2.0/v1.9: higher throughput (`max_brands=50`), relaxed `verify_domain_live()` (HTTP 200-499),
-  detailed drop logging, anti-hallucination free-tier mode, WAL mode, 60s busy_timeout, and webhook lock.
+Upgrades in v2.2:
+- Adds `load_dotenv(ROOT_DIR / ".env", override=False)` so cron/CLI runs always load API keys & DB_PATH.
+- Adds `wawak` / `wawak.com` and `weinersltd` / `weinersltd.com` to `BASELINE_EXISTING_DISTRIBUTORS`.
+- Upgrades IP blocklist check in `fetch_unmapped_brand_batches()` to exact/word-boundary regex matching.
+- Uses ISO-8601 UTC timestamps (`datetime.now(timezone.utc).isoformat()`) for `discovered_at`.
+- Preserves v2.1 safer `gemini-2.5-flash-lite` default, guarded `ai_scout_attempts` lookup,
+  relaxed `verify_domain_live()` (HTTP 200-499), detailed drop logging, WAL mode, 60s busy_timeout,
+  and webhook lock.
 """
 
 import fcntl
@@ -17,12 +20,17 @@ import re
 import sqlite3
 import time
 from datetime import datetime, timezone
-from typing import Tuple
+from pathlib import Path
+from typing import Set, Tuple
 from urllib.parse import urlparse
 
 import requests
+from dotenv import load_dotenv
 from google import genai
 from google.genai import types
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(ROOT_DIR / ".env", override=False)
 
 DB_PATH = os.getenv("DB_PATH") or os.getenv("MRO_DB_PATH") or "/app/data/hunter_engine.db"
 DEALER_PROFILE_PATH = os.getenv("DEALER_PROFILE_PATH", "/app/data/dealer_profile.json")
@@ -59,7 +67,8 @@ BASELINE_EXISTING_DISTRIBUTORS = {
     "contour abrasives", "contarmarket", "contarmarket.com",
     "fastenal", "fastenal.com", "imperial dade", "imperialdade.com",
     "affirma", "affirma distributors", "ee distribution", "eedistribution.com",
-    "clearbrand", "clearbrand.com", "lollicup", "lollicupstore.com"
+    "clearbrand", "clearbrand.com", "lollicup", "lollicupstore.com",
+    "wawak", "wawak.com", "weinersltd", "weiners ltd", "weinersltd.com"
 }
 
 DOMAIN_CACHE = {}
@@ -75,6 +84,17 @@ def normalize_domain(url_or_domain: str) -> str:
     if host.startswith("www."):
         host = host[4:]
     return host
+
+
+def is_brand_blocked(brand: str, blocked_brands: Set[str]) -> bool:
+    """v2.2: Exact brand or word-boundary regex match on normalized brand only."""
+    b_up = re.sub(r"\s+", " ", re.sub(r"[^A-Z0-9&+\s-]", " ", (brand or "").upper())).strip()
+    if not b_up or b_up in blocked_brands:
+        return True if not b_up else True
+    return any(
+        len(blk) >= 4 and (b_up == blk or re.search(rf"\b{re.escape(blk)}\b", b_up))
+        for blk in blocked_brands
+    )
 
 
 def verify_domain_live(domain: str, timeout: float = 8.0) -> Tuple[bool, str]:
@@ -230,7 +250,7 @@ def enforce_catalog_price_precedence(conn: sqlite3.Connection):
 
 
 def fetch_unmapped_brand_batches(conn: sqlite3.Connection, max_brands: int = DEFAULT_MAX_BRANDS, reps_per_brand: int = 2):
-    blocked_brands = set()
+    blocked_brands: Set[str] = set()
     if os.path.exists(IP_BLOCKLIST_PATH):
         try:
             with open(IP_BLOCKLIST_PATH, "r", encoding="utf-8") as f:
@@ -305,7 +325,7 @@ def fetch_unmapped_brand_batches(conn: sqlite3.Connection, max_brands: int = DEF
         if not asin or asin in seen_asins:
             continue
         b_key = (brand or "").strip()
-        if not b_key or b_key.upper() in blocked_brands or b_key.upper() in recent:
+        if not b_key or is_brand_blocked(b_key, blocked_brands) or b_key.upper() in recent:
             continue
         seen_asins.add(asin)
         brand_groups.setdefault(b_key, []).append({
@@ -540,7 +560,7 @@ def run_scout_cycle(max_brands: int = DEFAULT_MAX_BRANDS, sleep_sec: float = DEF
     excluded_tokens, excluded_domains = load_existing_distributor_exclusions(conn)
     batches = fetch_unmapped_brand_batches(conn, max_brands=max_brands, reps_per_brand=2)
     print(
-        f"[INFO] v2.1 | Mode={mode_label} | Model={GEMINI_MODEL} | max_brands={max_brands} | "
+        f"[INFO] v2.2 | Mode={mode_label} | Model={GEMINI_MODEL} | max_brands={max_brands} | "
         f"sleep={sleep_sec}s | Loaded {len(batches)} brand batches (excluding {len(excluded_domains)} domains).",
         flush=True
     )
@@ -554,7 +574,7 @@ def run_scout_cycle(max_brands: int = DEFAULT_MAX_BRANDS, sleep_sec: float = DEF
         "gemini_errors": 0,
     }
 
-    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    now_iso = datetime.now(timezone.utc).isoformat()
     for brand, rep_skus, sibling_skus in batches:
         brand_distributor_votes = {}
         answered = False
@@ -625,7 +645,7 @@ def run_scout_cycle(max_brands: int = DEFAULT_MAX_BRANDS, sleep_sec: float = DEF
     )
     sync_discoveries_to_sheet(conn)
     conn.close()
-    print("[DONE] AI Distributor Scout v2.1 cycle completed.", flush=True)
+    print("[DONE] AI Distributor Scout v2.2 cycle completed.", flush=True)
 
 
 if __name__ == "__main__":
