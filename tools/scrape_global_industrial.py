@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """
-tools/scrape_global_industrial.py (v3.8 — Safe Upsert + Explicit --run-pipeline Gate + Vendor-First Creds)
+tools/scrape_global_industrial.py (v3.9 — Fixed is_blocked() Word-Boundary Matching + v3.8 Safe Upsert & Gate)
 -----------------------------------------------------------------------------------------------------------
-Upgrades in v3.8:
-- Replaces `INSERT OR REPLACE INTO verified_deals` with safe `ON CONFLICT(asin) DO UPDATE`
-  that preserves terminal/audit statuses (`BLOCKED_IP_BRAND`, `REJECTED_*`, `FINALIZED`, etc.).
-- Gates downstream `spapi_upc_matcher.py`, `auto_cross_catalog_matcher_daemon.py`, and
-  `push_full_backlog_to_sheet.py` behind explicit `--run-pipeline` flag (prevents Keepa token contention).
-- Checks `GLOBAL_INDUSTRIAL_USER` / `GLOBAL_INDUSTRIAL_PASS` first before falling back to
-  shared `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS`.
-- Preserves v3.7: Playwright + RESIDENTIAL_PROXY support, Keepa MRO Discovery fallback,
-  canonical `global_industrial_normalized.parquet` auto-export, COGS/Buy Box >= 15% guard,
+Upgrades in v3.9:
+- Fixes false-positive substring matching inside `is_blocked()`: now matches exact brand
+  or word-boundary against `brand` only (never raw substring against `title`), preventing
+  blocked short brand words (e.g. "RING", "ECHO", "TILE") from dropping unrelated MRO leads.
+Preserves v3.8:
+- Safe `ON CONFLICT(asin) DO UPDATE` on `verified_deals` preserving terminal/audit statuses.
+- Explicit `--run-pipeline` gate preventing Keepa token contention.
+- Vendor-first `GLOBAL_INDUSTRIAL_USER` / `GLOBAL_INDUSTRIAL_PASS` credential resolution.
+- Playwright + `RESIDENTIAL_PROXY` support, Keepa MRO Discovery fallback, canonical
+  `global_industrial_normalized.parquet` auto-export, COGS/Buy Box >= 15% guard,
   `clean_title()`, and 13->12 EAN->UPC normalization.
 """
 
@@ -241,11 +242,14 @@ def load_blocked_brands() -> Set[str]:
 
 
 def is_blocked(brand: str, title: str, blocked: Set[str]) -> bool:
+    """v3.9: Matches exact brand or word-boundary against brand only (no false-positive title substrings)."""
     b_up = (brand or "").strip().upper()
-    t_up = (title or "").strip().upper()
     if not b_up or b_up in (VENDOR_NAME, "UNKNOWN", "GENERIC") or b_up in blocked:
         return True
-    return any(b and len(b) >= 4 and (b == b_up or b in t_up) for b in blocked)
+    return any(
+        b and len(b) >= 4 and (b == b_up or re.search(rf"\b{re.escape(b)}\b", b_up))
+        for b in blocked
+    )
 
 
 def normalize_upc(val: Any) -> str:
@@ -913,7 +917,7 @@ def run_global_keepa_finder(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Global Industrial Full B2B Scraper + Keepa MRO Discovery (v3.8)")
+    parser = argparse.ArgumentParser(description="Global Industrial Full B2B Scraper + Keepa MRO Discovery (v3.9)")
     parser.add_argument("--max-items", type=int, default=15000)
     parser.add_argument("--max-pages", type=int, default=8)
     parser.add_argument("--keepa-pages", type=int, default=3)
@@ -1094,9 +1098,8 @@ def main() -> None:
                 _, k_upc_flag = save_catalog(keepa_records)
                 has_any_upc = has_any_upc or k_upc_flag
 
-        logger.info("Global Industrial v3.8 complete: portal_skus=%d, has_upcs=%s, keepa_leads=%d", len(rows), has_any_upc, keepa_leads)
+        logger.info("Global Industrial v3.9 complete: portal_skus=%d, has_upcs=%s, keepa_leads=%d", len(rows), has_any_upc, keepa_leads)
 
-        # v3.8: Only trigger downstream matcher/daemon when explicitly requested
         if args.run_pipeline and not args.skip_pipeline and (len(rows) > 0 or keepa_leads > 0):
             pipeline_cmds: List[List[str]] = []
             if has_any_upc:
