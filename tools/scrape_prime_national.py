@@ -1,20 +1,18 @@
 #!/usr/bin/env python3
 """
-tools/scrape_prime_national.py (v3.5 — MPN-First + 15% COGS Guard + Smart SP-API Hook + Keepa 20/min Pacing)
---------------------------------------------------------------------------------------------------------------
-- Authenticates to Prime National Distribution (`primenationaldistribution.com`) using universal
-  `DISTRIBUTOR_USER` and `DISTRIBUTOR_PASS` environment variables (with optional `PRIME_NATIONAL_USER` /
-  `PRIME_NATIONAL_PASS` fallback) in HTTP/1.1 Chromium.
-- Routes Playwright through `RESIDENTIAL_PROXY` if set (runs directly from Railway when unset).
-- Policy aligned with v3.3 matcher & v20.86 sheet pusher:
-  * UPC is a BONUS (`[HAS UPC]`), NOT a requirement for Prime National — rows pass via MPN/SKU (`[ORDER BY MPN]`).
-  * Hard `COGS / Buy Box >= 15%` guard routes sub-15% anomalies to `QUARANTINED_PACK_CHECK`.
-- Crawls 8 core category pages + 24 high-ROI search terms across `page=1..max_pages`.
-- Merges newly scraped SKUs with existing indexed rows and exports canonical `Prime_National_Catalog.csv`
-  and `indexed/prime_national_normalized.csv/.parquet`.
-- Runs Keepa Reverse-Discovery tuned for a 20 tokens/min bucket (`perPage=100`, `tokensLeft <= 5` throttle),
-  and automatically triggers `spapi_upc_matcher.py` (only if UPCs exist), `auto_cross_catalog_matcher_daemon.py`,
-  and `push_full_backlog_to_sheet.py`.
+tools/scrape_prime_national.py (v3.7 — Safe Upsert + Word-Boundary Blocklist + --run-pipeline Fix)
+----------------------------------------------------------------------------------------------------
+Upgrades in v3.7:
+- Replaces `INSERT OR REPLACE INTO verified_deals` with `upsert_verified_deal_safe()`
+  preserving terminal/audit statuses (`BLOCKED_IP_BRAND`, `REJECTED_*`, `FINALIZED`, etc.).
+- Fixes `is_blocked()` to use exact brand or word-boundary regex match on normalized brand only.
+- Strictly gates downstream `spapi_upc_matcher.py`, `auto_cross_catalog_matcher_daemon.py`,
+  `push_full_backlog_to_sheet.py`, and `multipack_reverse_upc_hunter.py` behind explicit `--run-pipeline`.
+- Checks vendor-specific `PRIME_NATIONAL_USER` / `PRIME_NATIONAL_PASS` first before falling back
+  to shared `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS`.
+- Guards Parquet merge against legacy rows missing `mpn` / `title` columns.
+- Preserves v3.5 MPN-first `order_method`, `COGS / Buy Box >= 15%` guard, `clean_title()`,
+  13->12 EAN->UPC normalization, and `RESIDENTIAL_PROXY` support.
 """
 
 import argparse
@@ -54,7 +52,7 @@ MIN_VERIFIED_COGS_RATIO = float(os.getenv("MIN_VERIFIED_COGS_RATIO", "0.15"))
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] PrimeNationalScraper: %(message)s"
+    format="%(asctime)s [%(levelname)s] PrimeNationalScraper: %(message)s",
 )
 logger = logging.getLogger("PrimeNationalScraper")
 
@@ -82,18 +80,6 @@ WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
 SCRAPER_LOCK = Path("/tmp/scrape_prime_national.lock")
 
 BASE_URL = "https://www.primenationaldistribution.com"
-DISTRIBUTOR_USER = (
-    os.getenv("DISTRIBUTOR_USER")
-    or os.getenv("PRIME_NATIONAL_USER")
-    or os.getenv("PRIME_NATIONAL_EMAIL")
-    or ""
-).strip().strip('"').strip("'")
-DISTRIBUTOR_PASS = (
-    os.getenv("DISTRIBUTOR_PASS")
-    or os.getenv("PRIME_NATIONAL_PASS")
-    or os.getenv("PRIME_NATIONAL_PASSWORD")
-    or ""
-).strip().strip('"').strip("'")
 KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "").strip()
 
 WEBHOOK_URL = os.getenv(
@@ -106,6 +92,19 @@ WEBHOOK_URL = os.getenv(
         ),
     ),
 ).strip()
+
+PRESERVED_STATUSES: Tuple[str, ...] = (
+    "REJECTED",
+    "REJECTED_BAD_COGS",
+    "REJECTED_PACK_AMBIGUOUS",
+    "BLOCKED_IP_BRAND",
+    "PO #1 FINALIZED",
+    "ZORO_PAUSED",
+    "PAUSED_VENDOR",
+    "LOW_VELOCITY_PRUNED",
+    "MANUAL_REVIEW",
+    "DISMISSED",
+)
 
 PRIME_CATEGORY_URLS = [
     f"{BASE_URL}/janitorial-sanitation",
@@ -174,6 +173,19 @@ HEADERS = {
 }
 
 
+def get_distributor_credentials() -> Tuple[str, str]:
+    """Vendor-specific PRIME_NATIONAL_USER / PASS first, then shared DISTRIBUTOR_USER / PASS."""
+    def first(*names: str) -> str:
+        return next((v.strip().strip('"').strip("'") for n in names if (v := os.getenv(n))), "")
+
+    user = first("PRIME_NATIONAL_USER", "PRIME_NATIONAL_EMAIL")
+    pwd = first("PRIME_NATIONAL_PASS", "PRIME_NATIONAL_PASSWORD")
+    if not (user and pwd):
+        user = first("DISTRIBUTOR_USER", "DISTRIBUTOR_EMAIL")
+        pwd = first("DISTRIBUTOR_PASS", "DISTRIBUTOR_PASSWORD")
+    return user, pwd
+
+
 def get_playwright_proxy() -> Optional[Dict[str, str]]:
     """Parses RESIDENTIAL_PROXY (or PLAYWRIGHT_PROXY) into Playwright's dict format."""
     raw = (
@@ -236,13 +248,35 @@ def load_blocked_brands() -> Set[str]:
 
 
 def is_blocked(brand: str, blocked: Set[str]) -> bool:
+    """v3.7: Exact brand or word-boundary regex match on normalized brand only."""
     b = norm_brand(brand)
     if not b or b in ("PRIME NATIONAL", "UNKNOWN", "GENERIC", "NA") or b in blocked:
         return True
-    for blk in blocked:
-        if len(blk) >= 5 and (b == blk or b.startswith(blk + " ") or (" " + blk) in b):
-            return True
-    return False
+    return any(
+        len(blk) >= 4 and (b == blk or re.search(rf"\b{re.escape(blk)}\b", b))
+        for blk in blocked
+    )
+
+
+def upsert_verified_deal_safe(conn: sqlite3.Connection, row: Dict[str, Any]) -> int:
+    """v3.7: Safe upsert that never revives rejected, IP-blocked, or finalized rows."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(verified_deals)").fetchall()}
+    if not cols or not row.get("asin"):
+        return 0
+    row["updated_at"] = datetime.now(timezone.utc).isoformat()
+    use_cols = [c for c in row if c in cols]
+    if "asin" not in use_cols:
+        return 0
+    sets = ",".join(f"{c}=excluded.{c}" for c in use_cols if c != "asin")
+    preserved_sql = ", ".join(f"'{s}'" for s in PRESERVED_STATUSES)
+    cur = conn.execute(
+        f"INSERT INTO verified_deals ({','.join(use_cols)}) VALUES ({','.join('?' for _ in use_cols)}) "
+        f"ON CONFLICT(asin) DO UPDATE SET {sets} "
+        f"WHERE verified_deals.status NOT IN ({preserved_sql}) "
+        f"AND UPPER(COALESCE(verified_deals.notes, '')) NOT LIKE '%FINALIZED%'",
+        [row[c] for c in use_cols],
+    )
+    return cur.rowcount
 
 
 def load_seen_asins() -> Set[str]:
@@ -452,6 +486,7 @@ def harvest_prime_national_playwright(
         logger.warning("Playwright not installed; skipping Prime National portal scrape.")
         return []
 
+    dist_user, dist_pass = get_distributor_credentials()
     records: List[Dict[str, Any]] = []
     seen_skus: Set[str] = set()
 
@@ -502,7 +537,7 @@ def harvest_prime_national_playwright(
             page.goto(BASE_URL, wait_until="domcontentloaded", timeout=45000)
             page.wait_for_timeout(3000)
 
-            if DISTRIBUTOR_USER and DISTRIBUTOR_PASS:
+            if dist_user and dist_pass:
                 for login_path in ("/login.aspx", "/login", "/account/login", "/customer/account/login"):
                     try:
                         resp = page.goto(f"{BASE_URL}{login_path}", wait_until="domcontentloaded", timeout=30000)
@@ -512,13 +547,13 @@ def harvest_prime_national_playwright(
                         u_inp = page.locator("input[type='email']:visible, input[name*='user' i]:visible, input[name*='email' i]:visible").first
                         p_inp = page.locator("input[type='password']:visible").first
                         if u_inp.count() > 0 and p_inp.count() > 0:
-                            u_inp.fill(DISTRIBUTOR_USER, timeout=10000)
-                            p_inp.fill(DISTRIBUTOR_PASS, timeout=10000)
+                            u_inp.fill(dist_user, timeout=10000)
+                            p_inp.fill(dist_pass, timeout=10000)
                             btn = page.locator("button[type='submit']:visible, input[type='submit']:visible").first
                             if btn.count() > 0:
                                 btn.click(timeout=10000)
                                 page.wait_for_timeout(4000)
-                                logger.info(f"Prime National B2B login submitted ({DISTRIBUTOR_USER}).")
+                                logger.info(f"Prime National B2B login submitted ({dist_user}).")
                                 break
                     except Exception:
                         continue
@@ -901,7 +936,6 @@ def save_candidates_to_sqlite(
     conn.execute("PRAGMA busy_timeout = 60000")
     cur = conn.cursor()
 
-    vd_cols = {r[1] for r in cur.execute("PRAGMA table_info(verified_deals)").fetchall()}
     cc_cols = {r[1] for r in cur.execute("PRAGMA table_info(candidate_cache)").fetchall()}
 
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -958,36 +992,28 @@ def save_candidates_to_sqlite(
             if lead_status != "QUARANTINED_PACK_CHECK":
                 verified_promoted.append(item)
 
-            if vd_cols:
-                row_map = {
-                    "asin": item["asin"],
-                    "title": item["title"],
-                    "brand": item["brand"],
-                    "vendor": "PRIME NATIONAL",
-                    "confidence_tier": conf_tier,
-                    "mpn": item.get("mpn", ""),
-                    "upc": item.get("upc", ""),
-                    "wholesale_cost": landed,
-                    "buy_box_price": bb,
-                    "net_profit": net_profit,
-                    "roi_pct": roi_pct,
-                    "roi_percent": roi_pct,
-                    "monthly_velocity": vel,
-                    "monthly_profit_pool": item["monthly_profit_pool"],
-                    "sales_rank": item["sales_rank"],
-                    "notes": f"{order_tag} {cost_note} ({roi_pct:.1f}% ROI) | Your Pool ${your_pool:.2f}/mo | {item['direct_url']}",
-                    "direct_url": item["direct_url"],
-                    "status": lead_status,
-                    "created_at": now_iso,
-                    "updated_at": now_iso,
-                }
-                use_cols = [c for c in vd_cols if c in row_map]
-                col_sql = ", ".join(use_cols)
-                q_sql = ", ".join("?" for _ in use_cols)
-                cur.execute(
-                    f"INSERT OR REPLACE INTO verified_deals ({col_sql}) VALUES ({q_sql})",
-                    [row_map[c] for c in use_cols],
-                )
+            upsert_verified_deal_safe(conn, {
+                "asin": item["asin"],
+                "title": item["title"],
+                "brand": item["brand"],
+                "vendor": "PRIME NATIONAL",
+                "confidence_tier": conf_tier,
+                "mpn": item.get("mpn", ""),
+                "upc": item.get("upc", ""),
+                "wholesale_cost": landed,
+                "buy_box_price": bb,
+                "net_profit": net_profit,
+                "roi_pct": roi_pct,
+                "roi_percent": roi_pct,
+                "monthly_velocity": vel,
+                "monthly_profit_pool": item["monthly_profit_pool"],
+                "sales_rank": item["sales_rank"],
+                "notes": f"{order_tag} {cost_note} ({roi_pct:.1f}% ROI) | Your Pool ${your_pool:.2f}/mo | {item['direct_url']}",
+                "direct_url": item["direct_url"],
+                "status": lead_status,
+                "created_at": now_iso,
+                "updated_at": now_iso,
+            })
 
         if cc_cols:
             cc_map = {
@@ -1063,7 +1089,7 @@ def push_to_sheets(verified_leads: List[Dict[str, Any]]) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Prime National Full B2B Catalog Scraper + Keepa Finder v3.5")
+    parser = argparse.ArgumentParser(description="Prime National Full B2B Catalog Scraper + Keepa Finder v3.7")
     parser.add_argument("--brands", type=str, default=",".join(DEFAULT_BRANDS))
     parser.add_argument("--max-pages", type=int, default=5, help="Max storefront search pages per keyword")
     parser.add_argument("--per-page", type=int, default=100)
@@ -1074,7 +1100,7 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape/enqueue to SQLite (skip Keepa/matcher/sheet sync)")
     parser.add_argument("--run-upc-hunter", action="store_true", help="Chain multipack_reverse_upc_hunter.py --vendors 'Prime National'")
-    parser.add_argument("--run-pipeline", action="store_true", help="Run cross-catalog matcher and Google Sheets sync")
+    parser.add_argument("--run-pipeline", action="store_true", help="Explicitly run SP-API UPC matcher, daemon, and Google Sheets sync")
     args = parser.parse_args()
 
     lock_fp = open(SCRAPER_LOCK, "w")
@@ -1108,7 +1134,9 @@ def main() -> None:
             dfs = [df_new]
             if NORM_PQ.exists():
                 try:
-                    dfs.append(pd.read_parquet(NORM_PQ))
+                    old_df = pd.read_parquet(NORM_PQ)
+                    if "mpn" in old_df.columns and "title" in old_df.columns:
+                        dfs.append(old_df)
                 except Exception:
                     pass
             df = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["mpn", "title"], keep="first")
@@ -1176,12 +1204,12 @@ def main() -> None:
             push_to_sheets(verified_to_push)
             logger.info(f"Pushed {len(verified_to_push)} Prime National MRO leads to Google Sheets.")
 
-        if args.run_upc_hunter and not args.dry_run and cat_records:
+        if args.run_upc_hunter and args.run_pipeline and not args.dry_run and not args.skip_pipeline and cat_records:
             hunter_script = ROOT_DIR / "tools" / "multipack_reverse_upc_hunter.py"
             if hunter_script.exists():
                 subprocess.run([sys.executable, str(hunter_script), "--vendors", "Prime National"], check=False)
 
-        if not args.dry_run and (len(cat_records) > 0 or len(verified_to_push) > 0):
+        if args.run_pipeline and not args.dry_run and not args.skip_pipeline and (len(cat_records) > 0 or len(verified_to_push) > 0):
             pipeline_cmds: List[List[str]] = []
             if has_any_upc:
                 pipeline_cmds.append([
