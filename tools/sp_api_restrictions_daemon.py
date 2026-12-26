@@ -2,14 +2,17 @@
 """
 tools/sp_api_restrictions_daemon.py
 -----------------------------------
-SP-API All-Ecosystem Distributor Gating & Restrictions Daemon (v2.2)
+SP-API All-Ecosystem Distributor Gating & Restrictions Daemon (v2.3)
 - Single-instance lock via `/tmp/sp_api_restrictions.lock` and shared Google Apps Script
   coordination via `/tmp/sheet_webhook.lock` (`fcntl.flock`).
-- Pass 1 (All Ecosystem Distributors): Dynamically queries EVERY verified distributor
-  in `verified_deals` (Grainger, Contarmarket, Contour, Zoro, Prime National, MSC Direct,
-  Midland Metal, Motion Industries, BCI, Imperial Dade, Fastenal, Ferguson, Frontier Co-op,
-  Atlantic Spice, Marlo Beauty, Affirma, PetEdge, JB Tools, EE Distribution, and any future
-  auto-ingested vendor), ordered by highest ROI % descending.
+- Upgrades in v2.3:
+  - Uses `load_dotenv(ROOT_DIR / ".env", override=False)` so shell overrides are preserved.
+  - Excludes `ZORO` and `MIDLAND` vendors in Pass 1 and cached-ungated promotions.
+  - Protects all terminal/audit statuses (`PRESERVED_STATUSES`) and `FINALIZED` rows from
+    being overwritten to `READY_TO_BUY`.
+  - Sets `WAL` + `busy_timeout=60000` on `gating_cache.db` writes as well.
+- Pass 1 (All Ecosystem Distributors): Dynamically queries every active verified distributor
+  in `verified_deals`, ordered by highest ROI % descending.
 - Promotes ungated `verified_deals` rows to `status = 'READY_TO_BUY'` + `[UNGATED]` in `notes`,
   updates `candidate_cache.gating_status`, mirrors to `data/gating_cache.db`, and pushes
   ASIN-level `UPDATE_GATING_STATUS` to Google Sheets so `Ungated Confirmed? = YES` rows
@@ -18,16 +21,17 @@ SP-API All-Ecosystem Distributor Gating & Restrictions Daemon (v2.2)
   into `brand_gating_state` (7-day TTL).
 """
 
+import argparse
+import fcntl
+import logging
 import os
+import sqlite3
 import sys
 import time
-import fcntl
-import sqlite3
-import logging
-import argparse
-from pathlib import Path
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import List, Optional, Tuple
+
 import requests
 from dotenv import load_dotenv
 
@@ -35,11 +39,11 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-load_dotenv(ROOT_DIR / ".env", override=True)
+load_dotenv(ROOT_DIR / ".env", override=False)
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] RestrictionsDaemon: %(message)s"
+    format="%(asctime)s [%(levelname)s] RestrictionsDaemon: %(message)s",
 )
 logger = logging.getLogger("RestrictionsDaemon")
 
@@ -58,8 +62,8 @@ WEBHOOK_URL = os.getenv(
     "SHEET_WEBHOOK_URL",
     os.getenv(
         "BUY_LIST_WEBHOOK_URL",
-        "https://script.google.com/macros/s/AKfycbwwRsM3DWfYtE0D_Tr6cmayvo-twV8gXMLo0MzT8bvqbqsIRFbWIJpoQRW7TzDcxR9Y/exec"
-    )
+        "https://script.google.com/macros/s/AKfycbwwRsM3DWfYtE0D_Tr6cmayvo-twV8gXMLo0MzT8bvqbqsIRFbWIJpoQRW7TzDcxR9Y/exec",
+    ),
 ).strip()
 
 DAEMON_LOCK = Path("/tmp/sp_api_restrictions.lock")
@@ -70,6 +74,25 @@ SP_API_CLIENT_SECRET = (os.getenv("SP_API_CLIENT_SECRET") or os.getenv("LWA_CLIE
 SP_API_REFRESH_TOKEN = (os.getenv("SP_API_REFRESH_TOKEN") or os.getenv("LWA_REFRESH_TOKEN") or "").strip()
 SP_API_MARKETPLACE_ID = (os.getenv("SP_API_MARKETPLACE_ID") or os.getenv("AMAZON_MARKETPLACE_ID") or "ATVPDKIKX0DER").strip()
 SP_API_SELLER_ID = (os.getenv("SP_API_SELLER_ID") or os.getenv("AMAZON_SELLER_ID") or "A3FZGGQJ2I2IW8").strip()
+
+PRESERVED_STATUSES: Tuple[str, ...] = (
+    "REJECTED",
+    "REJECTED_BAD_COGS",
+    "REJECTED_PACK_AMBIGUOUS",
+    "BLOCKED_IP_BRAND",
+    "PO #1 FINALIZED",
+    "ZORO_PAUSED",
+    "PAUSED_VENDOR",
+    "BCI_RESTRICTED",
+    "BCI_OOS_DISCONTINUED",
+    "LOW_VELOCITY_PRUNED",
+    "QUARANTINED_PACK_CHECK",
+    "QUARANTINED_MISSING_UPC",
+    "MANUAL_REVIEW",
+    "DISMISSED",
+    "READY_TO_BUY",
+)
+PRESERVED_SQL = ", ".join(f"'{s}'" for s in PRESERVED_STATUSES)
 
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
@@ -103,7 +126,9 @@ def mirror_to_gating_cache_db(records: List[Tuple[str, str, str, str]]) -> None:
     if not records:
         return
     try:
-        c = sqlite3.connect(GATING_CACHE_DB, timeout=15.0)
+        c = sqlite3.connect(GATING_CACHE_DB, timeout=60.0)
+        c.execute("PRAGMA journal_mode = WAL")
+        c.execute("PRAGMA busy_timeout = 60000")
         c.execute("""
             CREATE TABLE IF NOT EXISTS gating_records (
                 asin TEXT PRIMARY KEY,
@@ -229,10 +254,10 @@ def post_gating_updates_safely(updates: List[dict]) -> None:
 
 
 def sync_cached_ungated_to_verified_deals(conn: sqlite3.Connection) -> int:
-    """Promotes any ASIN already marked UNGATED/UNRESTRICTED in candidate_cache into verified_deals."""
+    """Promotes eligible ASINs marked UNGATED/UNRESTRICTED in candidate_cache into verified_deals."""
     cur = conn.cursor()
     now_iso = datetime.now(timezone.utc).isoformat()
-    cur.execute("""
+    cur.execute(f"""
         UPDATE verified_deals
         SET status = 'READY_TO_BUY',
             notes = CASE
@@ -245,7 +270,10 @@ def sync_cached_ungated_to_verified_deals(conn: sqlite3.Connection) -> int:
             SELECT UPPER(TRIM(asin)) FROM candidate_cache
             WHERE UPPER(COALESCE(gating_status, '')) IN ('UNGATED', 'UNRESTRICTED', 'AUTO_UNGATED', 'APPROVED', 'YES')
         )
-        AND UPPER(COALESCE(status, 'ACTIVE')) NOT IN ('REJECTED', 'READY_TO_BUY')
+        AND UPPER(COALESCE(vendor, '')) NOT LIKE '%ZORO%'
+        AND UPPER(COALESCE(vendor, '')) NOT LIKE '%MIDLAND%'
+        AND UPPER(COALESCE(status, 'ACTIVE')) NOT IN ({PRESERVED_SQL})
+        AND UPPER(COALESCE(notes, '')) NOT LIKE '%FINALIZED%'
     """, (now_iso,))
     promoted = cur.rowcount
     conn.commit()
@@ -258,7 +286,7 @@ def run_restrictions_audit(max_brands: int = 350) -> int:
         return 0
 
     budget = max(max_brands, 350)
-    logger.info(f"Auditing SP-API gating across ALL ecosystem distributors (budget: {budget} checks, Seller ID: {SP_API_SELLER_ID})...")
+    logger.info(f"Auditing SP-API gating across ALL active ecosystem distributors (budget: {budget} checks, Seller ID: {SP_API_SELLER_ID})...")
 
     conn = sqlite3.connect(DB_PATH, timeout=60.0)
     conn.row_factory = sqlite3.Row
@@ -282,7 +310,7 @@ def run_restrictions_audit(max_brands: int = 350) -> int:
     now_iso = datetime.now(timezone.utc).isoformat()
     stale_cutoff = now_ts - (7 * 86400)
 
-    # PASS 1: Check ALL verified ecosystem distributors in verified_deals (no vendor whitelist/exclusion),
+    # PASS 1: Check all active verified ecosystem distributors (excluding ZORO / MIDLAND),
     # ordered purely by highest ROI % descending, then monthly profit pool descending.
     priority_asins: List[Tuple[str, str, str]] = []
     seen_asins = set()
@@ -303,11 +331,14 @@ def run_restrictions_audit(max_brands: int = 350) -> int:
             FROM verified_deals v
             {join_cc}
             WHERE LENGTH(TRIM(v.asin)) = 10
-              AND UPPER(COALESCE(v.status, 'ACTIVE')) NOT IN ('REJECTED', 'BLOCKED_IP_BRAND')
+              AND UPPER(COALESCE(v.status, 'ACTIVE')) NOT IN ({PRESERVED_SQL})
+              AND UPPER(COALESCE(v.notes, '')) NOT LIKE '%FINALIZED%'
               AND TRIM(COALESCE(v.vendor, '')) != ''
               AND UPPER(TRIM(COALESCE(v.vendor, ''))) NOT IN ('UNKNOWN', 'NONE', 'LOCAL HUB', 'DISTRIBUTOR CATALOG')
               AND UPPER(COALESCE(v.vendor, '')) NOT LIKE '%UNMAPPED%'
               AND UPPER(COALESCE(v.vendor, '')) NOT LIKE 'TARGET BRAND:%'
+              AND UPPER(COALESCE(v.vendor, '')) NOT LIKE '%ZORO%'
+              AND UPPER(COALESCE(v.vendor, '')) NOT LIKE '%MIDLAND%'
               {gate_filter}
             ORDER BY roi DESC, pool DESC
             LIMIT ?
@@ -362,7 +393,6 @@ def run_restrictions_audit(max_brands: int = 350) -> int:
         ungated_found = 0
         gated_found = 0
 
-        # Execute Pass 1: All ecosystem distributor ASINs
         if priority_asins:
             logger.info(
                 f"Pass 1: Checking {len(priority_asins)} distributor ASINs across {len(active_vendors)} vendors "
@@ -396,7 +426,7 @@ def run_restrictions_audit(max_brands: int = 350) -> int:
 
             if is_ungated:
                 ungated_found += 1
-                cur.execute("""
+                cur.execute(f"""
                     UPDATE verified_deals
                     SET status = 'READY_TO_BUY',
                         notes = CASE
@@ -406,7 +436,8 @@ def run_restrictions_audit(max_brands: int = 350) -> int:
                         END,
                         updated_at = ?
                     WHERE UPPER(TRIM(asin)) = ?
-                      AND UPPER(COALESCE(status, 'ACTIVE')) != 'REJECTED'
+                      AND UPPER(COALESCE(status, 'ACTIVE')) NOT IN ({PRESERVED_SQL})
+                      AND UPPER(COALESCE(notes, '')) NOT LIKE '%FINALIZED%'
                 """, (now_iso, asin))
             else:
                 gated_found += 1
@@ -424,7 +455,6 @@ def run_restrictions_audit(max_brands: int = 350) -> int:
                 logger.info(f"  Ecosystem Pass 1: {idx}/{len(priority_asins)} checked (UNGATED={ungated_found}, GATED={gated_found})")
             time.sleep(0.30)
 
-        # Execute Pass 2: General brand sample audit
         for b, sample_asin in brand_samples:
             if time.time() - token_ts > 2700:
                 access_token = get_lwa_access_token() or access_token
@@ -479,7 +509,7 @@ def run_daemon(max_brands: int = 350, interval_seconds: int = 420) -> None:
         return
 
     try:
-        logger.info(f"SP-API All-Ecosystem Restrictions Daemon v2.2 ACTIVE (interval: {interval_seconds}s, budget: {max(max_brands, 350)})...")
+        logger.info(f"SP-API All-Ecosystem Restrictions Daemon v2.3 ACTIVE (interval: {interval_seconds}s, budget: {max(max_brands, 350)})...")
         time.sleep(15)
         while True:
             try:
@@ -498,7 +528,7 @@ def run_daemon(max_brands: int = 350, interval_seconds: int = 420) -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="SP-API All-Ecosystem Gating & Restrictions Daemon")
+    parser = argparse.ArgumentParser(description="SP-API All-Ecosystem Gating & Restrictions Daemon v2.3")
     parser.add_argument("--loop", action="store_true", help="Run continuously on interval")
     parser.add_argument("--max-brands", type=int, default=350, help="Max ASINs/brands to check per cycle")
     parser.add_argument("--interval", type=int, default=420, help="Sleep seconds between cycles (default 420s)")
