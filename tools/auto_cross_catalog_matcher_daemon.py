@@ -60,12 +60,20 @@ UPC_REQUIRED_VENDORS: Set[str] = {"BCI"}
 
 ASIN_RE = re.compile(r"^B0[A-Z0-9]{8}$")
 
+# STRONG = sellable-unit multipliers; safe to multiply a per-unit cost by.
 PACK_PATTERNS = [
-    r"(?:pack|set|box|case|bundle)\s+of\s+(\d+)\b",
-    r"\b(\d+)\s*[- ]*(?:pack|pk|ct|count|pcs|pieces)\b",
-    r"\b(?:lot|qty|quantity)\s*[:\-]?\s*(\d+)\b",
-    r"\((\d+)\s*(?:pack|pk|ct|count)\)",
+    r"\b(?:pack|bundle|lot|case)\s+of\s+(\d{1,4})\b",
+    r"(?<![\d./])\b(\d{1,4})\s*-?\s*(?:packs?|pk)\b",
+    r"\b(?:qty|quantity)\s*[:\-]?\s*(\d{1,4})\b",
 ]
+# WEAK = may describe contents (100 count, 40 piece set). Never used to multiply.
+WEAK_PACK_PATTERNS = [
+    r"\b(?:set|box)\s+of\s+(\d{1,4})\b",
+    r"(?<![\d./])\b(\d{1,4})\s*-?\s*(?:ct|count|pcs?|pieces?)\b",
+    r"\b(\d{1,4})\s*(?:/|per\s+)(?:case|cs|box|bx|pack|pk)\b",
+]
+WORD_PACKS = {r"\btwin[\s-]?pack\b": 2, r"\btriple[\s-]?pack\b": 3}
+MAX_PACK_QTY = 144
 
 logging.basicConfig(
     level=logging.INFO,
@@ -145,6 +153,7 @@ PRESERVED_STATUSES: Tuple[str, ...] = (
     "BCI_OOS_DISCONTINUED",
     "LOW_VELOCITY_PRUNED",
     "QUARANTINED_PACK_CHECK",
+    "REJECTED_PACK_AMBIGUOUS",
     "QUARANTINED_MISSING_UPC",
     "MANUAL_REVIEW",
     "DISMISSED",
@@ -157,14 +166,41 @@ NOISE_MPN_TOKENS: Set[str] = {
 }
 
 
-def extract_pack_count(title: str) -> int:
-    for pat in PACK_PATTERNS:
-        m = re.search(pat, title or "", re.I)
-        if m:
+def _pack_values(title: str, patterns: List[str]) -> Set[int]:
+    found: Set[int] = set()
+    for pat in patterns:
+        for m in re.finditer(pat, title or "", re.I):
             val = int(m.group(1))
-            if 2 <= val <= 48:
-                return val
-    return 1
+            if val >= 2:
+                found.add(val)
+    return found
+
+
+def _strong_pack_values(title: str) -> Set[int]:
+    found = _pack_values(title, PACK_PATTERNS)
+    for pat, qty in WORD_PACKS.items():
+        if re.search(pat, title or "", re.I):
+            found.add(qty)
+    return found
+
+
+def extract_pack_count(title: str) -> int:
+    """Sellable-unit multiplier; 1 if absent, conflicting, or out of range."""
+    found = _strong_pack_values(title)
+    if len(found) != 1:
+        return 1
+    qty = found.pop()
+    return qty if qty <= MAX_PACK_QTY else 1
+
+
+def has_pack_signal(title: str) -> bool:
+    return bool(_strong_pack_values(title) or _pack_values(title, WEAK_PACK_PATTERNS))
+
+
+def pack_already_applied(notes: str) -> int:
+    """Multiplier already baked into a stored wholesale_cost, read from its notes."""
+    m = re.search(r"(?:AUTO-PACK:\s*|->[^|]*\|\s*)(\d+)x \$", notes or "")
+    return int(m.group(1)) if m else 1
 
 
 def has_valid_upc(val: Optional[object]) -> bool:
@@ -180,44 +216,60 @@ def validate_and_normalize_deal(
     vendor: str = "",
     ref_pct: float = 0.15,
     fba_fee: float = 0.0,
+    applied_pack: int = 1,
 ) -> Tuple[bool, float, str, str]:
     """
-    Preventive COGS/Pack/UPC guard run BEFORE inserting or promoting deals.
+    COGS/Pack/UPC guard run BEFORE inserting or promoting deals.
+    applied_pack: multiplier already included in wholesale_cost (never multiplied twice).
     Returns: (is_valid, adjusted_cost, status_override, note)
     """
-    if wholesale_cost <= 0.05 or buy_box_price < 12.0:
-        return False, wholesale_cost, "REJECTED_BAD_COGS", "[GUARD: Corrupt/placeholder price]"
+    try:
+        cost, bb = float(wholesale_cost), float(buy_box_price)
+        ref_pct, fba_fee = float(ref_pct), float(fba_fee or 0.0)
+    except (TypeError, ValueError):
+        return False, 0.0, "REJECTED_BAD_COGS", "[GUARD: Non-numeric price]"
+
+    if not cost > 0.05 or not bb >= 12.0 or cost in (9999.0, 9999.99, 99999.0):
+        return False, cost, "REJECTED_BAD_COGS", "[GUARD: Corrupt/placeholder price or BB < $12]"
 
     if ref_pct > 1.0:
         ref_pct /= 100.0
-    if fba_fee <= 0.50:
-        fba_fee = round(min(7.50, max(3.68, buy_box_price * 0.15)), 2)
+    if not fba_fee > 0.50:
+        fba_fee = round(min(7.50, max(3.68, bb * 0.18)), 2)
 
-    adj_cost = wholesale_cost
-    note = ""
-    ratio = wholesale_cost / buy_box_price
+    adj_cost, note = cost, ""
+    title_pack = extract_pack_count(title)
+    strong = _strong_pack_values(title)
 
-    # 1. Auto-adjust obvious multipack titles when COGS/BB is suspiciously low (<15%)
+    # 1. Pack reconciliation
+    if applied_pack > 1:
+        if title_pack > 1 and title_pack != applied_pack:
+            return False, cost, "REJECTED_PACK_AMBIGUOUS", f"[GUARD: Cost uses {applied_pack}x, title says {title_pack}x]"
+    elif title_pack > 1:
+        candidate = round(cost * title_pack, 2)
+        if cost / bb < MIN_VERIFIED_COGS_RATIO:
+            adj_cost = candidate
+            note = f"[GUARD AUTO-PACK: {title_pack}x ${cost:.2f} = ${adj_cost:.2f}]"
+        else:
+            worst_net = bb * (1 - ref_pct) - fba_fee - candidate
+            if candidate / bb > MAX_VERIFIED_COGS_RATIO or worst_net < MIN_VERIFIED_NET_PROFIT:
+                return False, cost, "REJECTED_PACK_AMBIGUOUS", f"[GUARD: Unprofitable if ${cost:.2f} is per unit of {title_pack}]"
+            note = f"[VERIFY: is ${cost:.2f} per unit or per {title_pack}-pack?]"
+    elif len(strong) > 1:
+        return False, cost, "REJECTED_PACK_AMBIGUOUS", f"[GUARD: Conflicting pack counts {sorted(strong)}]"
+
+    # 2. COGS band
+    ratio = adj_cost / bb
     if ratio < MIN_VERIFIED_COGS_RATIO:
-        pack_qty = extract_pack_count(title)
-        if pack_qty > 1:
-            candidate_cost = round(wholesale_cost * pack_qty, 2)
-            candidate_ratio = candidate_cost / buy_box_price
-            if MIN_VERIFIED_COGS_RATIO <= candidate_ratio <= MAX_VERIFIED_COGS_RATIO:
-                adj_cost = candidate_cost
-                ratio = candidate_ratio
-                note = f"[GUARD AUTO-PACK: {pack_qty}x ${wholesale_cost:.2f}=${adj_cost:.2f}]"
-
-    # 2. Hard reject unresolved sub-15% or >75% COGS ratios
-    if ratio < MIN_VERIFIED_COGS_RATIO:
-        return False, wholesale_cost, "REJECTED_BAD_COGS", f"[GUARD: Sub-15% COGS ({ratio:.1%})]"
+        status = "REJECTED_PACK_AMBIGUOUS" if has_pack_signal(title) else "REJECTED_BAD_COGS"
+        return False, adj_cost, status, f"[GUARD: Sub-15% COGS ({ratio:.1%})]"
     if ratio > MAX_VERIFIED_COGS_RATIO:
-        return False, adj_cost, "REJECTED_BAD_COGS", f"[GUARD: High COGS ({ratio:.1%})]"
+        return False, adj_cost, "REJECTED_BAD_COGS", f"[GUARD: High COGS ({ratio:.1%})] {note}".strip()
 
-    # 3. Minimum net profit floor
-    net_profit = round(buy_box_price - (buy_box_price * ref_pct) - fba_fee - adj_cost, 2)
+    # 3. Net profit floor
+    net_profit = round(bb - (bb * ref_pct) - fba_fee - adj_cost, 2)
     if net_profit < MIN_VERIFIED_NET_PROFIT:
-        return False, adj_cost, "REJECTED_BAD_COGS", f"[GUARD: Net profit ${net_profit:.2f} < ${MIN_VERIFIED_NET_PROFIT:.2f}]"
+        return False, adj_cost, "REJECTED_BAD_COGS", f"[GUARD: Net profit ${net_profit:.2f} < ${MIN_VERIFIED_NET_PROFIT:.2f}] {note}".strip()
 
     # 4. Require valid UPC for BCI
     if str(vendor or "").upper() in UPC_REQUIRED_VENDORS and not has_valid_upc(upc):
@@ -636,7 +688,6 @@ def hydrate_staged_keepa_leads(conn: sqlite3.Connection, max_asins: int = 300) -
                     pruned += 1
                     continue
 
-                # --- Preventive COGS / Pack / UPC Guard ---
                 is_valid, adj_cogs, guard_status, guard_note = validate_and_normalize_deal(
                     title=title,
                     wholesale_cost=cogs,
@@ -645,6 +696,7 @@ def hydrate_staged_keepa_leads(conn: sqlite3.Connection, max_asins: int = 300) -
                     vendor=vendor_up,
                     ref_pct=ref_pct,
                     fba_fee=fba_fee,
+                    applied_pack=pack_already_applied(rec.get("notes")),
                 )
 
                 net_profit = round(bb - (bb * ref_pct) - fba_fee - adj_cogs, 2)
@@ -658,7 +710,7 @@ def hydrate_staged_keepa_leads(conn: sqlite3.Connection, max_asins: int = 300) -
                         "UPDATE verified_deals SET status = ?, wholesale_cost = ?, buy_box_price = ?, net_profit = ?, roi_pct = ?, roi_percent = ?, sales_rank = ?, monthly_velocity = ?, monthly_profit_pool = ?, upc = COALESCE(NULLIF(?, ''), upc), notes = ?, updated_at = ? WHERE asin = ?",
                         (guard_status, adj_cogs, bb, net_profit, roi_pct, roi_pct, bsr, vel, monthly_pool, upc_val, clean_notes, now_iso, asin),
                     )
-                    if guard_status == "REJECTED_BAD_COGS":
+                    if guard_status in ("REJECTED_BAD_COGS", "REJECTED_PACK_AMBIGUOUS"):
                         rejected_bad_cogs += 1
                     else:
                         quarantined += 1
@@ -883,24 +935,33 @@ def run_cross_catalog_match() -> int:
                 if bundle_cogs <= 0.05:
                     continue
 
+                is_valid, guard_status, guard_note = True, "ACTIVE", ""
                 if bb > 0:
-                    if bb < 12.0 or bundle_cogs >= bb:
+                    if bb < 12.0:
                         continue
                     ref_pct = float(row["referral_pct"] or 0.15)
                     if ref_pct > 1.0:
                         ref_pct /= 100.0
                     fba_fee = float(row["fba_fee"] or 0.0) or max(3.50, bb * 0.18)
+                    is_valid, bundle_cogs, guard_status, guard_note = validate_and_normalize_deal(
+                        title=title,
+                        wholesale_cost=bundle_cogs,
+                        buy_box_price=bb,
+                        upc=sku["gtin14"] or gtin14,
+                        vendor=sku["vendor"],
+                        ref_pct=ref_pct,
+                        fba_fee=fba_fee,
+                        applied_pack=amz_pack,
+                    )
                     net_profit = round(bb - (bb * ref_pct) - fba_fee - bundle_cogs, 2)
-                    if net_profit < float(MIN_VERIFIED_NET_PROFIT):
-                        continue
                     roi_pct = round((net_profit / bundle_cogs) * 100.0, 2)
-                    if roi_pct < 25.0 or roi_pct > 350.0:
+                    if is_valid and roi_pct < 25.0:
                         continue
                 else:
                     net_profit = round(float(MIN_VERIFIED_NET_PROFIT), 2)
                     roi_pct = 35.0
 
-                if best_offer is None or net_profit > best_offer["net_profit"]:
+                if best_offer is None or (is_valid, net_profit) > (best_offer["is_valid"], best_offer["net_profit"]):
                     best_offer = {
                         "match_type": match_type,
                         "sku": sku,
@@ -909,6 +970,9 @@ def run_cross_catalog_match() -> int:
                         "bundle_cogs": bundle_cogs,
                         "net_profit": net_profit,
                         "roi_pct": roi_pct,
+                        "is_valid": is_valid,
+                        "guard_status": guard_status,
+                        "guard_note": guard_note,
                     }
 
             if not best_offer:
@@ -922,38 +986,20 @@ def run_cross_catalog_match() -> int:
             monthly_pool = round(vel * best_offer["net_profit"], 2) if vel > 0 else 0.0
             your_pool = round(our_share * best_offer["net_profit"], 2) if vel > 0 else 0.0
 
-            if vel > 0 and your_pool < float(MIN_VERIFIED_PROFIT_POOL):
+            if best_offer["is_valid"] and vel > 0 and your_pool < float(MIN_VERIFIED_PROFIT_POOL):
                 skipped_low_velocity += 1
                 continue
 
             rank = int(row["sales_rank"] or 0)
             vendor_up = str(best_offer["sku"]["vendor"] or "").upper()
             resolved_upc = best_offer["sku"]["gtin14"] or gtin14
-            guard_note = ""
+            guard_note = best_offer["guard_note"]
 
-            if bb >= 12.0:
-                ref_pct = float(row["referral_pct"] or 0.15)
-                if ref_pct > 1.0:
-                    ref_pct /= 100.0
-                fba_fee = float(row["fba_fee"] or 0.0) or max(3.50, bb * 0.18)
-                is_valid, adj_cost, guard_status, guard_note = validate_and_normalize_deal(
-                    title=title,
-                    wholesale_cost=best_offer["bundle_cogs"],
-                    buy_box_price=bb,
-                    upc=resolved_upc,
-                    vendor=vendor_up,
-                    ref_pct=ref_pct,
-                    fba_fee=fba_fee,
-                )
-                best_offer["bundle_cogs"] = adj_cost
-                if not is_valid:
-                    target_status = guard_status
-                elif vel >= int(MIN_VERIFIED_VELOCITY):
-                    target_status = "ACTIVE"
-                else:
-                    target_status = "NEEDS_KEEPA_HYDRATION"
-                    unhydrated_queued += 1
-            elif vendor_up in UPC_REQUIRED_VENDORS and not has_valid_upc(resolved_upc):
+            if not best_offer["is_valid"]:
+                target_status = best_offer["guard_status"]
+            elif bb >= 12.0 and vel >= int(MIN_VERIFIED_VELOCITY):
+                target_status = "ACTIVE"
+            elif bb < 12.0 and vendor_up in UPC_REQUIRED_VENDORS and not has_valid_upc(resolved_upc):
                 target_status = "QUARANTINED_MISSING_UPC"
             else:
                 target_status = "NEEDS_KEEPA_HYDRATION"
