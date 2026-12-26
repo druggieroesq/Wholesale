@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """
-tools/scrape_motion_industries.py (v3.7 — MPN-First + 15% COGS Guard + SQLite Enqueue + Smart SP-API Hook)
------------------------------------------------------------------------------------------------------------
-- Authenticates to Motion Industries (`motion.com`) using universal `DISTRIBUTOR_USER` and
-  `DISTRIBUTOR_PASS` environment variables (with optional `MOTION_USER` / `MOTION_PASS` fallback).
-- Routes Playwright through `RESIDENTIAL_PROXY` (if set) to bypass Cloudflare HTTP 403; if unset, skips
-  the blocked storefront crawl cleanly (unless `FORCE_NO_PROXY_SCRAPE=1`) and goes straight to Keepa MRO discovery.
-- Policy aligned with v3.3 matcher & v20.86 sheet pusher:
-  * UPC is a BONUS (`[HAS UPC]`), NOT a requirement for Motion Industries — rows pass via MPN/SKU (`[ORDER BY MPN]`).
-  * Hard `COGS / Buy Box >= 15%` guard routes sub-15% anomalies to `QUARANTINED_PACK_CHECK`.
-- Ingest Hygiene: `clean_title()` (`html.unescape()` + shipping-warning strip) and 13->12 EAN->UPC normalization.
-- Exports canonical `Motion_Industries_Catalog.csv` and `indexed/motion_industries_normalized.csv/.parquet`
-  (no longer writes duplicate `motion_normalized.*`) and enqueues SKUs into SQLite `catalog_ingest_queue`.
-- Automatically chains `spapi_upc_matcher.py` ONLY when UPCs exist, then
-  `auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py`.
+tools/scrape_motion_industries.py (v3.8 — Safe Upsert + Word-Boundary Blocklist + --run-pipeline Fix)
+-----------------------------------------------------------------------------------------------------
+Upgrades in v3.8:
+- Replaces `INSERT OR REPLACE INTO verified_deals` with `upsert_verified_deal_safe()`
+  preserving terminal/audit statuses (`BLOCKED_IP_BRAND`, `REJECTED_*`, `FINALIZED`, etc.).
+- Fixes `is_blocked()` to use exact brand or word-boundary regex match on normalized brand only
+  (removes raw substring matching against `title` to avoid false-positive drops).
+- Strictly gates downstream `spapi_upc_matcher.py`, `auto_cross_catalog_matcher_daemon.py`,
+  and `push_full_backlog_to_sheet.py` behind explicit `--run-pipeline` flag.
+- Checks vendor-specific `MOTION_USER` / `MOTION_PASS` first before falling back to
+  shared `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS`.
+- Guards Parquet merge in `save_catalog()` against legacy rows missing `mpn_clean` / `title` columns.
+- Preserves v3.7 MPN-first `order_method`, `COGS / Buy Box >= 15%` guard, `clean_title()`,
+  13->12 EAN->UPC normalization, `raw_upc` backfill, and `RESIDENTIAL_PROXY` support.
 """
 
 import argparse
@@ -29,7 +29,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote_plus, urljoin, urlparse
 
 import pandas as pd
@@ -66,8 +66,6 @@ INCOMING_DIR.mkdir(parents=True, exist_ok=True)
 INDEXED_DIR.mkdir(parents=True, exist_ok=True)
 
 BASE_URL = "https://www.motion.com"
-DISTRIBUTOR_USER = (os.getenv("DISTRIBUTOR_USER") or os.getenv("MOTION_USER") or "").strip()
-DISTRIBUTOR_PASS = (os.getenv("DISTRIBUTOR_PASS") or os.getenv("MOTION_PASS") or "").strip()
 KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "").strip()
 SEEN_ASINS_FILE = DATA_DIR / "motion_industries_keepa_seen_asins.json"
 SCRAPER_LOCK = Path("/tmp/scrape_motion_industries.lock")
@@ -83,6 +81,19 @@ WEBHOOK_URL = os.getenv(
         ),
     ),
 ).strip()
+
+PRESERVED_STATUSES: Tuple[str, ...] = (
+    "REJECTED",
+    "REJECTED_BAD_COGS",
+    "REJECTED_PACK_AMBIGUOUS",
+    "BLOCKED_IP_BRAND",
+    "PO #1 FINALIZED",
+    "ZORO_PAUSED",
+    "PAUSED_VENDOR",
+    "LOW_VELOCITY_PRUNED",
+    "MANUAL_REVIEW",
+    "DISMISSED",
+)
 
 SEARCH_TERMS = [
     "timken bearing",
@@ -137,6 +148,19 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+
+def get_distributor_credentials() -> Tuple[str, str]:
+    """Vendor-specific MOTION_USER / PASS first, then shared DISTRIBUTOR_USER / PASS."""
+    def first(*names: str) -> str:
+        return next((v.strip().strip('"').strip("'") for n in names if (v := os.getenv(n))), "")
+
+    user = first("MOTION_USER", "MOTION_EMAIL")
+    pwd = first("MOTION_PASS", "MOTION_PASSWORD")
+    if not (user and pwd):
+        user = first("DISTRIBUTOR_USER", "DISTRIBUTOR_EMAIL")
+        pwd = first("DISTRIBUTOR_PASS", "DISTRIBUTOR_PASSWORD")
+    return user, pwd
 
 
 def clean_title(text: Any) -> str:
@@ -197,11 +221,35 @@ def load_blocked_brands() -> Set[str]:
 
 
 def is_blocked(brand: str, title: str, blocked: Set[str]) -> bool:
+    """v3.8: Exact brand or word-boundary regex match on normalized brand only."""
     b_up = (brand or "").strip().upper()
-    t_up = (title or "").strip().upper()
     if not b_up or b_up in ("MOTION", VENDOR_NAME, "UNKNOWN", "GENERIC") or b_up in blocked:
         return True
-    return any(b and len(b) >= 4 and (b == b_up or b in t_up) for b in blocked)
+    return any(
+        b and len(b) >= 4 and (b == b_up or re.search(rf"\b{re.escape(b)}\b", b_up))
+        for b in blocked
+    )
+
+
+def upsert_verified_deal_safe(conn: sqlite3.Connection, row: Dict[str, Any]) -> int:
+    """v3.8: Safe upsert that never revives rejected, IP-blocked, or finalized rows."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(verified_deals)").fetchall()}
+    if not cols or not row.get("asin"):
+        return 0
+    row["updated_at"] = datetime.now(timezone.utc).isoformat()
+    use_cols = [c for c in row if c in cols]
+    if "asin" not in use_cols:
+        return 0
+    sets = ",".join(f"{c}=excluded.{c}" for c in use_cols if c != "asin")
+    preserved_sql = ", ".join(f"'{s}'" for s in PRESERVED_STATUSES)
+    cur = conn.execute(
+        f"INSERT INTO verified_deals ({','.join(use_cols)}) VALUES ({','.join('?' for _ in use_cols)}) "
+        f"ON CONFLICT(asin) DO UPDATE SET {sets} "
+        f"WHERE verified_deals.status NOT IN ({preserved_sql}) "
+        f"AND UPPER(COALESCE(verified_deals.notes, '')) NOT LIKE '%FINALIZED%'",
+        [row[c] for c in use_cols],
+    )
+    return cur.rowcount
 
 
 def normalize_upc(val: Any) -> str:
@@ -342,7 +390,7 @@ def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[D
     return found
 
 
-def harvest_rendered_cards(html_doc: str, blocked: Set[str]) -> tuple[List[Dict[str, Any]], List[str]]:
+def harvest_rendered_cards(html_doc: str, blocked: Set[str]) -> Tuple[List[Dict[str, Any]], List[str]]:
     soup = BeautifulSoup(html_doc, "html.parser")
     cards_found: List[Dict[str, Any]] = []
     pdp_urls: List[str] = []
@@ -486,7 +534,9 @@ def save_catalog(rows: List[Dict[str, Any]]) -> None:
     pq_path = INDEXED_DIR / "motion_industries_normalized.parquet"
     if pq_path.exists():
         try:
-            existing_dfs.append(pd.read_parquet(pq_path))
+            old_df = pd.read_parquet(pq_path)
+            if "mpn_clean" in old_df.columns and "title" in old_df.columns:
+                existing_dfs.append(old_df)
         except Exception:
             pass
 
@@ -735,11 +785,9 @@ def run_motion_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float],
         conn = sqlite3.connect(DB_PATH, timeout=60.0)
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA busy_timeout = 60000")
-        cur = conn.cursor()
-        cols = {r[1] for r in cur.execute("PRAGMA table_info(verified_deals)").fetchall()}
         now_iso = datetime.now(timezone.utc).isoformat()
         for item in qualified:
-            row_map = {
+            upsert_verified_deal_safe(conn, {
                 "asin": item["asin"],
                 "title": item["title"],
                 "brand": item["brand"],
@@ -760,14 +808,7 @@ def run_motion_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float],
                 "status": item["status"],
                 "created_at": now_iso,
                 "updated_at": now_iso,
-            }
-            use_cols = [c for c in cols if c in row_map]
-            col_sql = ", ".join(use_cols)
-            q_sql = ", ".join("?" for _ in use_cols)
-            cur.execute(
-                f"INSERT OR REPLACE INTO verified_deals ({col_sql}) VALUES ({q_sql})",
-                [row_map[c] for c in use_cols],
-            )
+            })
         conn.commit()
         conn.close()
 
@@ -779,11 +820,11 @@ def run_motion_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float],
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Motion Industries Full B2B Scraper + Keepa MRO Discovery (v3.7)")
+    parser = argparse.ArgumentParser(description="Motion Industries Full B2B Scraper + Keepa MRO Discovery (v3.8)")
     parser.add_argument("--max-items", type=int, default=15000)
     parser.add_argument("--max-pages", type=int, default=6)
     parser.add_argument("--keepa-pages", type=int, default=3)
-    parser.add_argument("--run-pipeline", action="store_true")
+    parser.add_argument("--run-pipeline", action="store_true", help="Explicitly run SP-API UPC matcher, daemon, and Google Sheets sync")
     parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape/enqueue (skip Keepa/matcher/sheet sync)")
     args = parser.parse_args()
 
@@ -797,6 +838,7 @@ def main() -> None:
 
     try:
         blocked = load_blocked_brands()
+        dist_user, dist_pass = get_distributor_credentials()
         records_by_key: Dict[str, Dict[str, Any]] = {}
 
         def _add_records(items: List[Dict[str, Any]]) -> int:
@@ -857,16 +899,16 @@ def main() -> None:
 
                     page.on("response", _on_response)
 
-                    if DISTRIBUTOR_USER and DISTRIBUTOR_PASS:
+                    if dist_user and dist_pass:
                         try:
-                            logger.info("Authenticating to Motion Industries portal as %s...", DISTRIBUTOR_USER)
+                            logger.info("Authenticating to Motion Industries portal as %s...", dist_user)
                             page.goto(f"{BASE_URL}/login", timeout=30000, wait_until="domcontentloaded")
                             page.wait_for_timeout(1500)
                             user_el = page.locator("input[type='text'], input[type='email'], input[name*='user' i], input[name*='email' i]").first
                             pass_el = page.locator("input[type='password']").first
                             if user_el.count() > 0 and pass_el.count() > 0:
-                                user_el.fill(DISTRIBUTOR_USER)
-                                pass_el.fill(DISTRIBUTOR_PASS)
+                                user_el.fill(dist_user)
+                                pass_el.fill(dist_pass)
                                 pass_el.press("Enter")
                                 page.wait_for_timeout(3000)
                                 logger.info("Motion Industries login submitted; current URL: %s", page.url)
@@ -939,9 +981,9 @@ def main() -> None:
         keepa_leads = 0
         if not args.skip_pipeline:
             keepa_leads = run_motion_keepa_finder(blocked, catalog_lookup, pages=args.keepa_pages)
-        logger.info("Motion Industries v3.7 complete: portal_skus=%d, has_upcs=%s, keepa_leads=%d", len(rows), has_any_upc, keepa_leads)
+        logger.info("Motion Industries v3.8 complete: portal_skus=%d, has_upcs=%s, keepa_leads=%d", len(rows), has_any_upc, keepa_leads)
 
-        if not args.skip_pipeline and (len(rows) > 0 or keepa_leads > 0):
+        if args.run_pipeline and not args.skip_pipeline and (len(rows) > 0 or keepa_leads > 0):
             pipeline_cmds: List[List[str]] = []
             if has_any_upc:
                 pipeline_cmds.append([
