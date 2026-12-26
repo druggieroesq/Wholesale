@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """
-tools/ungating_and_coverage_bot.py
-----------------------------------
-South Florida Zero-Loss Ungating & Distributor Coverage Analyzer (v1.2):
-- Evaluates all gated brands across active indexed distributors in SQLite `verified_deals`.
-- Enforces NFD-normalized sub-brand IP blocklist matching (aligned with Code.gs & push_full_backlog_to_sheet.py v20.83).
-- Excludes QUARANTINED_PACK_CHECK / reverify_queue rows so flagged pack-size mismatches are never used as unlock anchors.
-- Supports true zero-loss break-even unlock anchors (net_profit >= $0.00) with South Florida will-call prioritization
-  (Fastenal Margate/Miramar/Miami, Midland Metal, Contarmarket Doral, Prime National, BCI, Affirma, Marlo Beauty).
-- Persists JSON + Markdown battle plans to `/app/data/reports/`.
+tools/ungating_and_coverage_bot.py (v1.3 — Word-Boundary Blocklist + Excluded Vendor Shield + Terminal Status Guard)
+----------------------------------------------------------------------------------------------------------------------
+South Florida Zero-Loss Ungating & Distributor Coverage Analyzer (v1.3):
+- Upgrades in v1.3:
+  - Uses `load_dotenv(ROOT_DIR / ".env", override=False)` so cron/CLI shell overrides are preserved.
+  - Upgrades `is_brand_blocked()` to exact match or word-boundary regex (`\b...\b`) on normalized brand only.
+  - Excludes `ZORO` and `MIDLAND` (including `MIDLAND METAL` removed from `SOUTH_FL_LOCAL_VENDORS`)
+    so parked/excluded vendors never appear as unlock anchors.
+  - Excludes all terminal/audit statuses (`REJECTED_BAD_COGS`, `REJECTED_PACK_AMBIGUOUS`, `BCI_RESTRICTED`,
+    `BCI_OOS_DISCONTINUED`, `ZORO_PAUSED`, `PAUSED_VENDOR`, `LOW_VELOCITY_PRUNED`, `QUARANTINED_MISSING_UPC`).
+- Preserves v1.2 zero-loss break-even unlock anchors, South FL will-call prioritization, WAL + 60s busy_timeout,
+  ISO-8601 UTC timestamps, and JSON + Markdown battle plans in `/app/data/reports/`.
 """
 
 import argparse
@@ -22,7 +25,7 @@ import unicodedata
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Set
+from typing import Any, Set, Tuple
 
 from dotenv import load_dotenv
 
@@ -30,7 +33,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-load_dotenv(ROOT_DIR / ".env", override=True)
+load_dotenv(ROOT_DIR / ".env", override=False)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -54,6 +57,8 @@ REPORTS_DIR.mkdir(parents=True, exist_ok=True)
 OUT_JSON = REPORTS_DIR / "ungating_battle_plan.json"
 OUT_MD = REPORTS_DIR / "ungating_battle_plan.md"
 
+EXCLUDED_VENDORS: Tuple[str, ...] = ("ZORO", "MIDLAND", "CONTOUR")
+
 SOUTH_FL_LOCAL_VENDORS = {
     "CONTARMARKET",
     "PRIME NATIONAL",
@@ -62,8 +67,23 @@ SOUTH_FL_LOCAL_VENDORS = {
     "MARLO BEAUTY",
     "MARLO BEAUTY SUPPLY",
     "FASTENAL",
-    "MIDLAND METAL",
 }
+
+EXCLUDED_STATUSES: Tuple[str, ...] = (
+    "REJECTED",
+    "REJECTED_BAD_COGS",
+    "REJECTED_PACK_AMBIGUOUS",
+    "BLOCKED_IP_BRAND",
+    "DISMISSED",
+    "QUARANTINED_PACK_CHECK",
+    "QUARANTINED_MISSING_UPC",
+    "BCI_RESTRICTED",
+    "BCI_OOS_DISCONTINUED",
+    "ZORO_PAUSED",
+    "PAUSED_VENDOR",
+    "LOW_VELOCITY_PRUNED",
+)
+EXCLUDED_STATUS_SQL = ", ".join(f"'{s}'" for s in EXCLUDED_STATUSES)
 
 
 def norm_brand(text: Any) -> str:
@@ -97,15 +117,14 @@ def load_blocked_brands() -> Set[str]:
 
 
 def is_brand_blocked(brand: Any, blocked: Set[str]) -> bool:
+    """v1.3: Exact brand or word-boundary regex match on normalized brand only."""
     b = norm_brand(brand)
-    if not b:
+    if not b or b in blocked:
         return True
-    if b in blocked:
-        return True
-    for blk in blocked:
-        if len(blk) >= 5 and (b == blk or b.startswith(blk + " ") or (" " + blk) in b):
-            return True
-    return False
+    return any(
+        len(blk) >= 4 and (b == blk or re.search(rf"\b{re.escape(blk)}\b", b))
+        for blk in blocked
+    )
 
 
 def run_ungating_analysis(
@@ -170,9 +189,9 @@ def run_ungating_analysis(
         {join_sql}
         WHERE COALESCE(v.wholesale_cost, 0) > 0.10
           AND COALESCE(v.net_profit, 0) >= ?
-          AND UPPER(TRIM(COALESCE(v.status, 'ACTIVE'))) NOT IN (
-              'REJECTED', 'BLOCKED_IP_BRAND', 'DISMISSED', 'QUARANTINED_PACK_CHECK'
-          )
+          AND UPPER(TRIM(COALESCE(v.status, 'ACTIVE'))) NOT IN ({EXCLUDED_STATUS_SQL})
+          AND UPPER(COALESCE(v.vendor, '')) NOT LIKE '%ZORO%'
+          AND UPPER(COALESCE(v.vendor, '')) NOT LIKE '%MIDLAND%'
     """, (min_net_per_unit,))
 
     brand_groups = defaultdict(list)
@@ -184,7 +203,12 @@ def run_ungating_analysis(
             continue
 
         vendor = str(r["vendor"] or "").strip()
-        if not vendor or vendor.startswith("TARGET BRAND:") or "UNMAPPED" in vendor or "CONTOUR" in vendor:
+        if (
+            not vendor
+            or vendor.startswith("TARGET BRAND:")
+            or "UNMAPPED" in vendor
+            or any(ex in vendor for ex in EXCLUDED_VENDORS)
+        ):
             continue
 
         brand = str(r["brand"] or "").strip()
@@ -248,7 +272,6 @@ def run_ungating_analysis(
 
     ranked_brands = []
     for _, items in brand_groups.items():
-        # Prefer South FL local will-call + fast sell-through (>=15 u/mo share) + cheapest 10-unit zero-loss invoice
         items_by_cost = sorted(
             items,
             key=lambda x: (
@@ -312,7 +335,7 @@ def run_ungating_analysis(
     OUT_JSON.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
     md_lines = [
-        "# South Florida Zero-Loss Ungating & Distributor Coverage Plan (v1.2)",
+        "# South Florida Zero-Loss Ungating & Distributor Coverage Plan (v1.3)",
         f"Generated: {report['generated_utc']}",
         "",
         "## 1. Active Distributor Coverage",
@@ -347,7 +370,7 @@ def run_ungating_analysis(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="South Florida Zero-Loss Ungating & Coverage Analyzer (v1.2)")
+    parser = argparse.ArgumentParser(description="South Florida Zero-Loss Ungating & Coverage Analyzer (v1.3)")
     parser.add_argument("--min-net", type=float, default=0.00, help="Minimum net profit per unit ($, default 0.00 break-even)")
     parser.add_argument("--max-invoice", type=float, default=650.0, help="Max 10-unit invoice cost ($)")
     parser.add_argument("--min-share-vel", type=float, default=15.0, help="Preferred min monthly share velocity (units/mo)")
