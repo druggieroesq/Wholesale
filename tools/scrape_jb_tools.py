@@ -1,24 +1,18 @@
 #!/usr/bin/env python3
 """
-tools/scrape_jb_tools.py (v3.7 — Real MPN Extraction + Existing Parquet Sanitizer + Smart SP-API Hook)
-------------------------------------------------------------------------------------------------------
-- Fixes JB Tools' internal `JB` + 3-letter brand code prefix (e.g., `JBCLOJNC660` -> `JNC660`,
-  `JBSTL75375` -> `75375`) and extracts explicit trailing `(MPN)` from product titles.
-- Auto-sanitizes existing `indexed/jb_tools_normalized.parquet` rows on startup even when
-  `RESIDENTIAL_PROXY` is unset, ensuring all 9,165+ existing SKUs permanently carry clean MPNs.
-- Authenticates into JB Tools (`jbtools.com`) using universal `DISTRIBUTOR_USER` and `DISTRIBUTOR_PASS`
-  environment variables (with optional `JB_USER` / `JB_PASS` fallback) so wholesale pricing unlocks.
-- Routes `requests.Session` through `RESIDENTIAL_PROXY` (if set) to bypass Cloudflare HTTP 403; if unset,
-  skips the blocked storefront crawl cleanly (unless `FORCE_NO_PROXY_SCRAPE=1`).
-- Policy aligned with v3.3 matcher & v20.86 sheet pusher:
-  - UPC is a BONUS (`[HAS UPC]`), NOT a requirement for JB Tools — rows pass via MPN/SKU (`[ORDER BY MPN]`).
-  - Hard `COGS / Buy Box >= 15%` guard routes sub-15% anomalies to `QUARANTINED_PACK_CHECK`.
-- Ingest Hygiene: `html.unescape()`, shipping-warning strip, 11/12/13/14-digit UPC normalization,
-  internal SKU prefix stripping (`JB[A-Z]{3}`, `AH`, `ALC`, `JBT`), and `raw_upc` backfill in SQLite.
-- Exports canonical `Jb_Tools_Catalog.csv` and `indexed/jb_tools_normalized.csv/.parquet`
-  (no longer writes duplicate `jb_normalized.parquet`).
-- Smart SP-API hook: only triggers `spapi_upc_matcher.py` when UPCs actually exist, then
-  `auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py`.
+tools/scrape_jb_tools.py (v3.8 — Safe Upsert + Word-Boundary Blocklist + --run-pipeline Gate)
+---------------------------------------------------------------------------------------------
+Upgrades in v3.8:
+- Replaces `INSERT OR REPLACE INTO verified_deals` with `upsert_verified_deal_safe()`
+  preserving terminal/audit statuses (`BLOCKED_IP_BRAND`, `REJECTED_*`, `FINALIZED`, etc.).
+- Fixes `is_blocked()` to use exact brand or word-boundary regex match on normalized brand only.
+- Gates downstream `spapi_upc_matcher.py`, `auto_cross_catalog_matcher_daemon.py`,
+  `push_full_backlog_to_sheet.py`, and `multipack_reverse_upc_hunter.py` behind explicit `--run-pipeline`.
+- Checks vendor-specific `JB_USER` / `JB_PASS` first before falling back to shared
+  `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS`.
+- Guards Parquet merge against legacy rows missing `brand` / `mpn_clean` columns.
+- Preserves v3.7 real MPN extraction (`JB[A-Z]{3}` stripping + title `(MPN)`), existing Parquet
+  sanitizer, `clean_title()`, 13->12 EAN->UPC normalization, and `RESIDENTIAL_PROXY` support.
 """
 
 import argparse
@@ -62,7 +56,7 @@ STRIP_MPN_PREFIXES: Tuple[str, ...] = ("AH", "ALC", "JBT")
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] JBToolsScraper: %(message)s"
+    format="%(asctime)s [%(levelname)s] JBToolsScraper: %(message)s",
 )
 logger = logging.getLogger("JBToolsScraper")
 
@@ -90,18 +84,6 @@ SCRAPER_LOCK = Path("/tmp/scrape_jb_tools.lock")
 WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
 
 BASE_URL = "https://www.jbtools.com"
-DISTRIBUTOR_USER = (
-    os.getenv("DISTRIBUTOR_USER")
-    or os.getenv("JB_USER")
-    or os.getenv("JB_EMAIL")
-    or ""
-).strip().strip('"').strip("'")
-DISTRIBUTOR_PASS = (
-    os.getenv("DISTRIBUTOR_PASS")
-    or os.getenv("JB_PASS")
-    or os.getenv("JB_PASSWORD")
-    or ""
-).strip().strip('"').strip("'")
 KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "").strip()
 
 WEBHOOK_URL = os.getenv(
@@ -114,6 +96,19 @@ WEBHOOK_URL = os.getenv(
         ),
     ),
 ).strip()
+
+PRESERVED_STATUSES: Tuple[str, ...] = (
+    "REJECTED",
+    "REJECTED_BAD_COGS",
+    "REJECTED_PACK_AMBIGUOUS",
+    "BLOCKED_IP_BRAND",
+    "PO #1 FINALIZED",
+    "ZORO_PAUSED",
+    "PAUSED_VENDOR",
+    "LOW_VELOCITY_PRUNED",
+    "MANUAL_REVIEW",
+    "DISMISSED",
+)
 
 JB_TOOLS_BRANDS = [
     "Lisle",
@@ -154,6 +149,19 @@ HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
     "Referer": f"{BASE_URL}/",
 }
+
+
+def get_distributor_credentials() -> Tuple[str, str]:
+    """Vendor-specific JB_USER / PASS first, then shared DISTRIBUTOR_USER / PASS."""
+    def first(*names: str) -> str:
+        return next((v.strip().strip('"').strip("'") for n in names if (v := os.getenv(n))), "")
+
+    user = first("JB_USER", "JB_EMAIL")
+    pwd = first("JB_PASS", "JB_PASSWORD")
+    if not (user and pwd):
+        user = first("DISTRIBUTOR_USER", "DISTRIBUTOR_EMAIL")
+        pwd = first("DISTRIBUTOR_PASS", "DISTRIBUTOR_PASSWORD")
+    return user, pwd
 
 
 def get_requests_proxies() -> Optional[Dict[str, str]]:
@@ -232,13 +240,35 @@ def load_blocked_brands() -> Set[str]:
 
 
 def is_blocked(brand: str, blocked: Set[str]) -> bool:
+    """v3.8: Exact brand or word-boundary regex match on normalized brand only."""
     b = norm_brand(brand)
     if not b or b in (VENDOR_NAME, "UNKNOWN", "GENERIC", "NA") or b in blocked:
         return True
-    for blk in blocked:
-        if len(blk) >= 5 and (b == blk or b.startswith(blk + " ") or (" " + blk) in b):
-            return True
-    return False
+    return any(
+        len(blk) >= 4 and (b == blk or re.search(rf"\b{re.escape(blk)}\b", b))
+        for blk in blocked
+    )
+
+
+def upsert_verified_deal_safe(conn: sqlite3.Connection, row: Dict[str, Any]) -> int:
+    """v3.8: Safe upsert that never revives rejected, IP-blocked, or finalized rows."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(verified_deals)").fetchall()}
+    if not cols or not row.get("asin"):
+        return 0
+    row["updated_at"] = datetime.now(timezone.utc).isoformat()
+    use_cols = [c for c in row if c in cols]
+    if "asin" not in use_cols:
+        return 0
+    sets = ",".join(f"{c}=excluded.{c}" for c in use_cols if c != "asin")
+    preserved_sql = ", ".join(f"'{s}'" for s in PRESERVED_STATUSES)
+    cur = conn.execute(
+        f"INSERT INTO verified_deals ({','.join(use_cols)}) VALUES ({','.join('?' for _ in use_cols)}) "
+        f"ON CONFLICT(asin) DO UPDATE SET {sets} "
+        f"WHERE verified_deals.status NOT IN ({preserved_sql}) "
+        f"AND UPPER(COALESCE(verified_deals.notes, '')) NOT LIKE '%FINALIZED%'",
+        [row[c] for c in use_cols],
+    )
+    return cur.rowcount
 
 
 def normalize_upc(val: Any) -> str:
@@ -261,28 +291,29 @@ def extract_pack_count(text: str) -> int:
 
 def create_jb_session(proxies: Optional[Dict[str, str]] = None) -> Tuple[requests.Session, str]:
     """
-    Authenticates into JB Tools (`DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS`) if configured
-    and auto-discovers the live SearchSpring `siteId` from `jbtools.com` HTML.
+    Authenticates into JB Tools (`JB_USER` / `JB_PASS`, then `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS`)
+    if configured and auto-discovers the live SearchSpring `siteId` from `jbtools.com` HTML.
     """
     session = requests.Session()
     session.headers.update(HEADERS)
     if proxies:
         session.proxies.update(proxies)
 
-    if DISTRIBUTOR_USER and DISTRIBUTOR_PASS:
+    dist_user, dist_pass = get_distributor_credentials()
+    if dist_user and dist_pass:
         login_url = f"{BASE_URL}/login.php"
         post_url = f"{BASE_URL}/login.php?action=check_login"
         try:
             r0 = session.get(login_url, timeout=20)
             if r0.status_code == 200:
                 soup = BeautifulSoup(r0.text, "html.parser")
-                payload: Dict[str, str] = {"login_email": DISTRIBUTOR_USER, "login_pass": DISTRIBUTOR_PASS}
+                payload: Dict[str, str] = {"login_email": dist_user, "login_pass": dist_pass}
                 for inp in soup.select("form input[type='hidden']"):
                     if inp.get("name"):
                         payload[inp["name"]] = inp.get("value", "")
                 resp = session.post(post_url, data=payload, headers={"Referer": login_url}, timeout=20, allow_redirects=True)
                 if "sign out" in resp.text.lower() or "account.php" in resp.url.lower():
-                    logger.info(f"JB Tools wholesale/dealer session verified ({DISTRIBUTOR_USER}).")
+                    logger.info(f"JB Tools wholesale/dealer session verified ({dist_user}).")
         except Exception as exc:
             logger.warning(f"JB Tools HTTP login notice ({exc}); continuing...")
 
@@ -857,39 +888,32 @@ def run_jb_keepa_finder(
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA busy_timeout = 60000")
         cur = conn.cursor()
-        vd_cols = {r[1] for r in cur.execute("PRAGMA table_info(verified_deals)").fetchall()}
         cc_cols = {r[1] for r in cur.execute("PRAGMA table_info(candidate_cache)").fetchall()}
         now_iso = datetime.now(timezone.utc).isoformat()
 
-        if vd_cols:
-            for item in promoted_leads:
-                row_map = {
-                    "asin": item["asin"],
-                    "title": item["title"],
-                    "brand": item["brand"],
-                    "vendor": VENDOR_NAME,
-                    "confidence_tier": item["confidence_tier"],
-                    "mpn": item["mpn"],
-                    "upc": item["upc"],
-                    "wholesale_cost": item["wholesale_cost"],
-                    "buy_box_price": item["buy_box_price"],
-                    "net_profit": item["net_profit"],
-                    "roi_pct": item["roi_pct"],
-                    "roi_percent": item["roi_pct"],
-                    "monthly_velocity": item["monthly_velocity"],
-                    "monthly_profit_pool": item["monthly_profit_pool"],
-                    "sales_rank": item["sales_rank"],
-                    "notes": item["notes"],
-                    "direct_url": item["direct_url"],
-                    "status": item["status"],
-                    "created_at": now_iso,
-                    "updated_at": now_iso,
-                }
-                use_cols = [c for c in vd_cols if c in row_map]
-                cur.execute(
-                    f"INSERT OR REPLACE INTO verified_deals ({','.join(use_cols)}) VALUES ({','.join('?' for _ in use_cols)})",
-                    [row_map[c] for c in use_cols],
-                )
+        for item in promoted_leads:
+            upsert_verified_deal_safe(conn, {
+                "asin": item["asin"],
+                "title": item["title"],
+                "brand": item["brand"],
+                "vendor": VENDOR_NAME,
+                "confidence_tier": item["confidence_tier"],
+                "mpn": item["mpn"],
+                "upc": item["upc"],
+                "wholesale_cost": item["wholesale_cost"],
+                "buy_box_price": item["buy_box_price"],
+                "net_profit": item["net_profit"],
+                "roi_pct": item["roi_pct"],
+                "roi_percent": item["roi_pct"],
+                "monthly_velocity": item["monthly_velocity"],
+                "monthly_profit_pool": item["monthly_profit_pool"],
+                "sales_rank": item["sales_rank"],
+                "notes": item["notes"],
+                "direct_url": item["direct_url"],
+                "status": item["status"],
+                "created_at": now_iso,
+                "updated_at": now_iso,
+            })
 
         if cc_cols:
             for item in unmapped_candidates:
@@ -932,7 +956,11 @@ def run_jb_keepa_finder(
     return len(promoted_leads)
 
 
-def run_jb_tools_ingestion(max_items: int = 0, skip_pipeline: bool = False) -> int:
+def run_jb_tools_ingestion(
+    max_items: int = 0,
+    skip_pipeline: bool = False,
+    run_pipeline: bool = False,
+) -> int:
     lock_fp = open(SCRAPER_LOCK, "w")
     try:
         fcntl.flock(lock_fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -942,7 +970,7 @@ def run_jb_tools_ingestion(max_items: int = 0, skip_pipeline: bool = False) -> i
         return 0
 
     try:
-        logger.info("Starting full-catalog hybrid JB Tools & Keepa sourcing ingestion (v3.7)...")
+        logger.info("Starting full-catalog hybrid JB Tools & Keepa sourcing ingestion (v3.8)...")
         blocked = load_blocked_brands()
 
         proxies = get_requests_proxies()
@@ -1010,7 +1038,9 @@ def run_jb_tools_ingestion(max_items: int = 0, skip_pipeline: bool = False) -> i
             dfs = [df_new]
             if NORM_PQ.exists():
                 try:
-                    dfs.append(pd.read_parquet(NORM_PQ))
+                    old_df = pd.read_parquet(NORM_PQ)
+                    if "brand" in old_df.columns and "mpn_clean" in old_df.columns:
+                        dfs.append(old_df)
                 except Exception:
                     pass
             df = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["brand", "mpn_clean"], keep="first")
@@ -1031,7 +1061,7 @@ def run_jb_tools_ingestion(max_items: int = 0, skip_pipeline: bool = False) -> i
         if not skip_pipeline:
             keepa_leads = run_jb_keepa_finder(blocked, catalog_lookup=catalog_lookup, per_page=100, pages=3)
 
-        if not skip_pipeline and (len(ss_records) > 0 or sanitized_existing > 0 or keepa_leads > 0):
+        if run_pipeline and not skip_pipeline and (len(ss_records) > 0 or sanitized_existing > 0 or keepa_leads > 0):
             pipeline_cmds: List[List[str]] = []
             if has_any_upc:
                 pipeline_cmds.append([
@@ -1058,14 +1088,19 @@ def run_jb_tools_ingestion(max_items: int = 0, skip_pipeline: bool = False) -> i
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="JB Tools Full-Catalog Storefront + Keepa Sourcing Engine v3.7")
+    parser = argparse.ArgumentParser(description="JB Tools Full-Catalog Storefront + Keepa Sourcing Engine v3.8")
     parser.add_argument("--max-items", "--max-urls", dest="max_items", type=int, default=0, help="Max catalog items to fetch (0 = all)")
     parser.add_argument("--workers", type=int, default=8, help="Compatibility flag")
     parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape/enqueue (skip Keepa/matcher/sheet sync)")
+    parser.add_argument("--run-pipeline", action="store_true", help="Explicitly run SP-API UPC matcher, daemon, and Google Sheets sync")
     parser.add_argument("--run-upc-hunter", action="store_true", help="Chain multipack_reverse_upc_hunter.py --vendors 'JB Tools'")
     args = parser.parse_args()
-    count = run_jb_tools_ingestion(max_items=args.max_items, skip_pipeline=args.skip_pipeline)
-    if args.run_upc_hunter and count > 0 and not args.skip_pipeline:
+    count = run_jb_tools_ingestion(
+        max_items=args.max_items,
+        skip_pipeline=args.skip_pipeline,
+        run_pipeline=args.run_pipeline,
+    )
+    if args.run_upc_hunter and args.run_pipeline and count > 0 and not args.skip_pipeline:
         hunter_script = ROOT_DIR / "tools" / "multipack_reverse_upc_hunter.py"
         if hunter_script.exists():
             subprocess.run([sys.executable, str(hunter_script), "--vendors", "JB Tools"], check=False)
