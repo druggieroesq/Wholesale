@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 """
-tools/auto_cross_catalog_matcher_daemon.py (v3.7 — Preserves REJECTED_BAD_COGS + Direct ASIN Index + Keepa Priority Lock)
+tools/auto_cross_catalog_matcher_daemon.py (v3.8 — Preventive COGS/Pack Guard + Direct ASIN Index + Keepa Priority Lock)
 ---------------------------------------------------------------------------------------------------------------------------
 Universal Cross-Catalog Matcher & Keepa Hydration Daemon:
 - Dynamically loads normalized distributor catalogs from data/catalogs/wholesale_catalogs/indexed/
   (*.parquet / *.csv), skipping Zoro, Midland Metal, and older short-name duplicate Parquet files.
 - Builds a direct `asin_index` for catalogs carrying Amazon ASINs (e.g., `clearbrand_normalized.parquet`
   where `mpn_clean` holds `B0...` ASINs). Match priority: `EXACT_ASIN` -> `EXACT_UPC` -> `BRAND_MPN`.
-- Adds WAWAK and WEINERS LTD to VENDOR_ALIASES and LOW_VELOCITY_PRUNED + REJECTED_BAD_COGS to PRESERVED_STATUSES.
+- Preventive Ingest Guard (`validate_and_normalize_deal`):
+  - Auto-adjusts obvious multipack titles when COGS/BB < 15% if `cost * pack_qty` lands cleanly
+    in 15% <= COGS/BB <= 75% with net_profit >= $2.50.
+  - Hard-rejects corrupt/placeholder pricing and unresolved sub-15% or >75% COGS directly to
+    `REJECTED_BAD_COGS` at ingest time (preventing quarantine backlog buildup).
 - Policy split:
-  - BCI: requires valid UPC/GTIN + COGS/Buy Box >= 15% to promote to ACTIVE (otherwise QUARANTINED_MISSING_UPC).
-  - All other distributors (JB Tools, Atlantic Spice, LollicupStore, Ferguson, Marlo, Frontier, Wawak, WeinersLtd, etc.):
-    UPC is a BONUS (`[HAS UPC]`), NOT a requirement — rows pass via ASIN/MPN/SKU (`[ORDER BY MPN]`)
-    as long as COGS/Buy Box >= 15% and profit/velocity floors are met.
+  - BCI: requires valid UPC/GTIN + valid COGS to promote to ACTIVE (otherwise QUARANTINED_MISSING_UPC).
+  - All other distributors: UPC is a BONUS (`[HAS UPC]`), NOT a requirement — rows pass via ASIN/MPN/SKU.
 - Hydrates staged `NEEDS_KEEPA_HYDRATION` rows in batches of 100 via Keepa API with clean 429 early-exit.
 - Yields automatically before spending Keepa tokens when `multipack_reverse_upc_hunter.py` holds
   `/tmp/keepa_catalog_priority.lock` (via `tools/keepa_priority.py`).
@@ -51,11 +53,19 @@ MIN_VERIFIED_VELOCITY = 30
 MIN_VERIFIED_NET_PROFIT = 2.50
 MIN_VERIFIED_PROFIT_POOL = 100.00
 MIN_VERIFIED_COGS_RATIO = float(os.getenv("MIN_VERIFIED_COGS_RATIO", "0.15"))
+MAX_VERIFIED_COGS_RATIO = float(os.getenv("MAX_VERIFIED_COGS_RATIO", "0.75"))
 
 # Only these distributors require a valid UPC/GTIN to promote to ACTIVE
 UPC_REQUIRED_VENDORS: Set[str] = {"BCI"}
 
 ASIN_RE = re.compile(r"^B0[A-Z0-9]{8}$")
+
+PACK_PATTERNS = [
+    r"(?:pack|set|box|case|bundle)\s+of\s+(\d+)\b",
+    r"\b(\d+)\s*[- ]*(?:pack|pk|ct|count|pcs|pieces)\b",
+    r"\b(?:lot|qty|quantity)\s*[:\-]?\s*(\d+)\b",
+    r"\((\d+)\s*(?:pack|pk|ct|count)\)",
+]
 
 logging.basicConfig(
     level=logging.INFO,
@@ -116,7 +126,6 @@ VENDOR_ALIASES: Dict[str, str] = {
 
 EXCLUDED_VENDORS = ("ZORO", "MIDLAND")
 
-# Skip older short-name duplicate stems when the full canonical stem exists
 DUPLICATE_STEM_PREFERENCES: Dict[str, str] = {
     "atlantic_normalized": "atlantic_spice_normalized",
     "jb_normalized": "jb_tools_normalized",
@@ -137,6 +146,7 @@ PRESERVED_STATUSES: Tuple[str, ...] = (
     "LOW_VELOCITY_PRUNED",
     "QUARANTINED_PACK_CHECK",
     "QUARANTINED_MISSING_UPC",
+    "MANUAL_REVIEW",
     "DISMISSED",
 )
 
@@ -147,15 +157,79 @@ NOISE_MPN_TOKENS: Set[str] = {
 }
 
 
-def clean_title(text: object) -> str:
-    t = html.unescape(str(text or ""))
-    t = re.sub(r"May melt during shipment.*$", "", t, flags=re.IGNORECASE)
-    return re.sub(r"\s+", " ", t).strip()
+def extract_pack_count(title: str) -> int:
+    for pat in PACK_PATTERNS:
+        m = re.search(pat, title or "", re.I)
+        if m:
+            val = int(m.group(1))
+            if 2 <= val <= 48:
+                return val
+    return 1
 
 
 def has_valid_upc(val: Optional[object]) -> bool:
     digits = re.sub(r"\D", "", str(val or ""))
-    return len(digits) >= 11 and len(set(digits)) > 1
+    return len(digits) in (12, 13, 14) and len(set(digits)) > 1
+
+
+def validate_and_normalize_deal(
+    title: str,
+    wholesale_cost: float,
+    buy_box_price: float,
+    upc: str = "",
+    vendor: str = "",
+    ref_pct: float = 0.15,
+    fba_fee: float = 0.0,
+) -> Tuple[bool, float, str, str]:
+    """
+    Preventive COGS/Pack/UPC guard run BEFORE inserting or promoting deals.
+    Returns: (is_valid, adjusted_cost, status_override, note)
+    """
+    if wholesale_cost <= 0.05 or buy_box_price < 12.0:
+        return False, wholesale_cost, "REJECTED_BAD_COGS", "[GUARD: Corrupt/placeholder price]"
+
+    if ref_pct > 1.0:
+        ref_pct /= 100.0
+    if fba_fee <= 0.50:
+        fba_fee = round(min(7.50, max(3.68, buy_box_price * 0.15)), 2)
+
+    adj_cost = wholesale_cost
+    note = ""
+    ratio = wholesale_cost / buy_box_price
+
+    # 1. Auto-adjust obvious multipack titles when COGS/BB is suspiciously low (<15%)
+    if ratio < MIN_VERIFIED_COGS_RATIO:
+        pack_qty = extract_pack_count(title)
+        if pack_qty > 1:
+            candidate_cost = round(wholesale_cost * pack_qty, 2)
+            candidate_ratio = candidate_cost / buy_box_price
+            if MIN_VERIFIED_COGS_RATIO <= candidate_ratio <= MAX_VERIFIED_COGS_RATIO:
+                adj_cost = candidate_cost
+                ratio = candidate_ratio
+                note = f"[GUARD AUTO-PACK: {pack_qty}x ${wholesale_cost:.2f}=${adj_cost:.2f}]"
+
+    # 2. Hard reject unresolved sub-15% or >75% COGS ratios
+    if ratio < MIN_VERIFIED_COGS_RATIO:
+        return False, wholesale_cost, "REJECTED_BAD_COGS", f"[GUARD: Sub-15% COGS ({ratio:.1%})]"
+    if ratio > MAX_VERIFIED_COGS_RATIO:
+        return False, adj_cost, "REJECTED_BAD_COGS", f"[GUARD: High COGS ({ratio:.1%})]"
+
+    # 3. Minimum net profit floor
+    net_profit = round(buy_box_price - (buy_box_price * ref_pct) - fba_fee - adj_cost, 2)
+    if net_profit < MIN_VERIFIED_NET_PROFIT:
+        return False, adj_cost, "REJECTED_BAD_COGS", f"[GUARD: Net profit ${net_profit:.2f} < ${MIN_VERIFIED_NET_PROFIT:.2f}]"
+
+    # 4. Require valid UPC for BCI
+    if str(vendor or "").upper() in UPC_REQUIRED_VENDORS and not has_valid_upc(upc):
+        return False, adj_cost, "QUARANTINED_MISSING_UPC", "[GUARD: BCI missing UPC]"
+
+    return True, adj_cost, "ACTIVE", note
+
+
+def clean_title(text: object) -> str:
+    t = html.unescape(str(text or ""))
+    t = re.sub(r"May melt during shipment.*$", "", t, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", t).strip()
 
 
 def normalize_vendor_name(vendor: str) -> str:
@@ -286,7 +360,6 @@ def load_all_indexed_catalogs() -> Tuple[Dict[str, List[dict]], Dict[str, List[d
             if stem not in files_by_stem or f.suffix.lower() == ".parquet":
                 files_by_stem[stem] = f
 
-    # Drop older short-name duplicates if the canonical file exists
     for old_stem, preferred_stem in DUPLICATE_STEM_PREFERENCES.items():
         if old_stem in files_by_stem and preferred_stem in files_by_stem:
             logger.info(f"Skipping duplicate catalog {files_by_stem[old_stem].name} (using {files_by_stem[preferred_stem].name}).")
@@ -352,7 +425,6 @@ def load_all_indexed_catalogs() -> Tuple[Dict[str, List[dict]], Dict[str, List[d
                 "direct_url": str(r.get("direct_url") or r.get("source_url") or "").strip(),
             }
 
-            # Direct ASIN indexing (covers `asin` column AND Clearbrand's `mpn_clean` B0... ASINs)
             direct_asin = ""
             if asin_col_val and ASIN_RE.match(asin_col_val):
                 direct_asin = asin_col_val
@@ -485,6 +557,7 @@ def hydrate_staged_keepa_leads(conn: sqlite3.Connection, max_asins: int = 300) -
     asins = list(by_asin.keys())
     promoted = 0
     quarantined = 0
+    rejected_bad_cogs = 0
     pruned = 0
     consecutive_429 = 0
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -563,42 +636,55 @@ def hydrate_staged_keepa_leads(conn: sqlite3.Connection, max_asins: int = 300) -
                     pruned += 1
                     continue
 
-                cogs_ratio = cogs / bb
-                net_profit = round(bb - (bb * ref_pct) - fba_fee - cogs, 2)
-                roi_pct = round((net_profit / max(0.01, cogs)) * 100.0, 2)
+                # --- Preventive COGS / Pack / UPC Guard ---
+                is_valid, adj_cogs, guard_status, guard_note = validate_and_normalize_deal(
+                    title=title,
+                    wholesale_cost=cogs,
+                    buy_box_price=bb,
+                    upc=upc_val,
+                    vendor=vendor_up,
+                    ref_pct=ref_pct,
+                    fba_fee=fba_fee,
+                )
+
+                net_profit = round(bb - (bb * ref_pct) - fba_fee - adj_cogs, 2)
+                roi_pct = round((net_profit / max(0.01, adj_cogs)) * 100.0, 2)
                 monthly_pool = round(vel * net_profit, 2)
                 your_pool = round(our_share * net_profit, 2)
 
-                if cogs_ratio < MIN_VERIFIED_COGS_RATIO:
+                if not is_valid:
+                    clean_notes = (f"{guard_note} " + str(rec.get("notes") or "")).strip()
                     cur.execute(
-                        "UPDATE verified_deals SET status = 'QUARANTINED_PACK_CHECK', buy_box_price = ?, net_profit = ?, roi_pct = ?, roi_percent = ?, sales_rank = ?, monthly_velocity = ?, monthly_profit_pool = ?, upc = COALESCE(NULLIF(?, ''), upc), updated_at = ? WHERE asin = ?",
-                        (bb, net_profit, roi_pct, roi_pct, bsr, vel, monthly_pool, upc_val, now_iso, asin),
+                        "UPDATE verified_deals SET status = ?, wholesale_cost = ?, buy_box_price = ?, net_profit = ?, roi_pct = ?, roi_percent = ?, sales_rank = ?, monthly_velocity = ?, monthly_profit_pool = ?, upc = COALESCE(NULLIF(?, ''), upc), notes = ?, updated_at = ? WHERE asin = ?",
+                        (guard_status, adj_cogs, bb, net_profit, roi_pct, roi_pct, bsr, vel, monthly_pool, upc_val, clean_notes, now_iso, asin),
                     )
-                    quarantined += 1
+                    if guard_status == "REJECTED_BAD_COGS":
+                        rejected_bad_cogs += 1
+                    else:
+                        quarantined += 1
                     continue
 
                 if net_profit < float(MIN_VERIFIED_NET_PROFIT) or roi_pct < 30.0 or your_pool < float(MIN_VERIFIED_PROFIT_POOL):
                     cur.execute(
-                        "UPDATE verified_deals SET status = 'LOW_VELOCITY_PRUNED', buy_box_price = ?, net_profit = ?, roi_pct = ?, roi_percent = ?, sales_rank = ?, monthly_velocity = ?, monthly_profit_pool = ?, upc = COALESCE(NULLIF(?, ''), upc), updated_at = ? WHERE asin = ?",
-                        (bb, net_profit, roi_pct, roi_pct, bsr, vel, monthly_pool, upc_val, now_iso, asin),
+                        "UPDATE verified_deals SET status = 'LOW_VELOCITY_PRUNED', wholesale_cost = ?, buy_box_price = ?, net_profit = ?, roi_pct = ?, roi_percent = ?, sales_rank = ?, monthly_velocity = ?, monthly_profit_pool = ?, upc = COALESCE(NULLIF(?, ''), upc), updated_at = ? WHERE asin = ?",
+                        (adj_cogs, bb, net_profit, roi_pct, roi_pct, bsr, vel, monthly_pool, upc_val, now_iso, asin),
                     )
                     pruned += 1
                     continue
 
-                if vendor_up in UPC_REQUIRED_VENDORS and not has_valid_upc(upc_val):
-                    new_status = "QUARANTINED_MISSING_UPC"
-                    quarantined += 1
-                else:
-                    new_status = "ACTIVE"
-                    promoted += 1
+                new_status = "ACTIVE"
+                promoted += 1
 
                 clean_notes = str(rec.get("notes") or "").replace("[NEEDS KEEPA VELOCITY CHECK]", "").strip()
+                if guard_note:
+                    clean_notes = f"{guard_note} {clean_notes}".strip()
                 clean_notes = f"Your Pool: ${your_pool:.2f}/mo | {clean_notes}"
 
                 cur.execute("""
                     UPDATE verified_deals
                     SET title = COALESCE(NULLIF(?, ''), title),
                         brand = COALESCE(NULLIF(?, ''), brand),
+                        wholesale_cost = ?,
                         buy_box_price = ?,
                         net_profit = ?,
                         roi_pct = ?,
@@ -611,15 +697,14 @@ def hydrate_staged_keepa_leads(conn: sqlite3.Connection, max_asins: int = 300) -
                         status = ?,
                         updated_at = ?
                     WHERE asin = ?
-                """, (title, brand, bb, net_profit, roi_pct, roi_pct, bsr, vel, monthly_pool, upc_val, clean_notes, new_status, now_iso, asin))
+                """, (title, brand, adj_cogs, bb, net_profit, roi_pct, roi_pct, bsr, vel, monthly_pool, upc_val, clean_notes, new_status, now_iso, asin))
 
-                if new_status == "ACTIVE":
-                    cur.execute("""
-                        UPDATE candidate_cache
-                        SET current_bb = ?, avg90_bb = ?, sales_rank = ?, drops_90 = ?, monthly_sold = ?,
-                            fba_fee = ?, num_sellers = ?, status = 'ACTIVE'
-                        WHERE UPPER(TRIM(asin)) = ?
-                    """, (bb, bb, bsr, d90, vel, fba_fee, total_sellers, asin))
+                cur.execute("""
+                    UPDATE candidate_cache
+                    SET current_bb = ?, avg90_bb = ?, sales_rank = ?, drops_90 = ?, monthly_sold = ?,
+                        fba_fee = ?, num_sellers = ?, status = 'ACTIVE'
+                    WHERE UPPER(TRIM(asin)) = ?
+                """, (bb, bb, bsr, d90, vel, fba_fee, total_sellers, asin))
 
             for missing_asin in set(batch) - seen_in_batch:
                 cur.execute(
@@ -639,7 +724,8 @@ def hydrate_staged_keepa_leads(conn: sqlite3.Connection, max_asins: int = 300) -
 
     logger.info(
         f"Keepa hydration pass finished: {promoted:,} promoted to ACTIVE | "
-        f"{quarantined:,} quarantined (Sub-15% COGS or BCI Missing UPC) | {pruned:,} pruned below floor."
+        f"{rejected_bad_cogs:,} rejected (bad COGS/pack) | {quarantined:,} quarantined (BCI missing UPC) | "
+        f"{pruned:,} pruned below floor."
     )
     return promoted
 
@@ -759,15 +845,12 @@ def run_cross_catalog_match() -> int:
                     mpn_candidates.append(t_mpn)
 
             candidates: List[Tuple[str, dict]] = []
-            # Priority 1: Direct ASIN match (e.g., Clearbrand B0... ASINs)
             if asin in asin_index:
                 for s in asin_index[asin]:
                     candidates.append(("EXACT_ASIN", s))
-            # Priority 2: Exact UPC/GTIN-14 match
             if not candidates and gtin14 and gtin14 in upc_index:
                 for s in upc_index[gtin14]:
                     candidates.append(("EXACT_UPC", s))
-            # Priority 3: Brand + MPN match
             if not candidates:
                 for mc in mpn_candidates:
                     if mc in mpn_index:
@@ -846,13 +929,32 @@ def run_cross_catalog_match() -> int:
             rank = int(row["sales_rank"] or 0)
             vendor_up = str(best_offer["sku"]["vendor"] or "").upper()
             resolved_upc = best_offer["sku"]["gtin14"] or gtin14
+            guard_note = ""
 
-            if bb > 0 and (best_offer["bundle_cogs"] / bb) < MIN_VERIFIED_COGS_RATIO:
-                target_status = "QUARANTINED_PACK_CHECK"
+            if bb >= 12.0:
+                ref_pct = float(row["referral_pct"] or 0.15)
+                if ref_pct > 1.0:
+                    ref_pct /= 100.0
+                fba_fee = float(row["fba_fee"] or 0.0) or max(3.50, bb * 0.18)
+                is_valid, adj_cost, guard_status, guard_note = validate_and_normalize_deal(
+                    title=title,
+                    wholesale_cost=best_offer["bundle_cogs"],
+                    buy_box_price=bb,
+                    upc=resolved_upc,
+                    vendor=vendor_up,
+                    ref_pct=ref_pct,
+                    fba_fee=fba_fee,
+                )
+                best_offer["bundle_cogs"] = adj_cost
+                if not is_valid:
+                    target_status = guard_status
+                elif vel >= int(MIN_VERIFIED_VELOCITY):
+                    target_status = "ACTIVE"
+                else:
+                    target_status = "NEEDS_KEEPA_HYDRATION"
+                    unhydrated_queued += 1
             elif vendor_up in UPC_REQUIRED_VENDORS and not has_valid_upc(resolved_upc):
                 target_status = "QUARANTINED_MISSING_UPC"
-            elif vel >= int(MIN_VERIFIED_VELOCITY) and bb >= 12.0:
-                target_status = "ACTIVE"
             else:
                 target_status = "NEEDS_KEEPA_HYDRATION"
                 unhydrated_queued += 1
@@ -870,6 +972,8 @@ def run_cross_catalog_match() -> int:
                 gating_status=row["gating_status"],
                 unhydrated=(target_status == "NEEDS_KEEPA_HYDRATION"),
             )
+            if guard_note:
+                notes = f"{guard_note} {notes}".strip()
 
             cur.execute(f"""
                 INSERT INTO verified_deals (
@@ -935,7 +1039,6 @@ def run_cross_catalog_match() -> int:
             f"skipped {skipped_low_velocity:,} low-velocity)."
         )
 
-        # Hydrate staged NEEDS_KEEPA_HYDRATION leads with clean 429 early-exit
         hydrate_staged_keepa_leads(conn, max_asins=400)
 
         conn.close()
@@ -949,7 +1052,7 @@ def run_cross_catalog_match() -> int:
 
 
 def run_daemon(interval_seconds: int = 1800) -> None:
-    logger.info(f"Auto Cross-Catalog Matcher & Hydrator Daemon v3.7 ACTIVE (interval: {interval_seconds}s)...")
+    logger.info(f"Auto Cross-Catalog Matcher & Hydrator Daemon v3.8 ACTIVE (interval: {interval_seconds}s)...")
     while True:
         try:
             run_cross_catalog_match()
@@ -962,7 +1065,7 @@ def run_daemon(interval_seconds: int = 1800) -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Universal Cross-Catalog Matcher & Keepa Hydrator Daemon v3.7")
+    parser = argparse.ArgumentParser(description="Universal Cross-Catalog Matcher & Keepa Hydrator Daemon v3.8")
     parser.add_argument("--run-once", action="store_true", help="Run a single match + hydration pass and exit")
     parser.add_argument("--interval", type=int, default=1800, help="Loop interval in seconds")
     args = parser.parse_args()
