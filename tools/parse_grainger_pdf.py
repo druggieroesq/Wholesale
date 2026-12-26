@@ -1,17 +1,14 @@
 #!/usr/bin/env python3
 """
-tools/parse_grainger_pdf.py (v3.6 — Canonical Schema + SQLite Enqueue + Heavy Regex Fix + IP Blocklist)
----------------------------------------------------------------------------------------------------------
-High-throughput chunked PDF extractor for large Grainger catalogs.
-- Extracts: Grainger Item #, MPN/Model, Brand, Description, and Price across parallel workers.
-- Saves to SQLite checkpoint DB, enforces the <45-lb parcel limit (fixed 45-999+ lb regex),
-  and filters against `ip_blocklist.json`.
-- Policy aligned with v3.3 matcher & v20.86 sheet pusher:
-  * MPN-first (`ORDER_BY_MPN`); tagged restock-only note.
-  * Exports canonical `Grainger_Catalog.csv` and `indexed/grainger_normalized.csv/.parquet`.
-  * Enqueues all clean SKUs into SQLite `catalog_ingest_queue` (`hunter_engine.db`).
-- Automatically chains `auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py`
-  unless `--skip-pipeline` is passed.
+tools/parse_grainger_pdf.py (v3.7 — Word-Boundary IP Shield + --run-pipeline Gate)
+-----------------------------------------------------------------------------------
+Upgrades in v3.7:
+- Gates downstream `auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py`
+  behind explicit `--run-pipeline` flag (prevents Keepa token contention).
+- Fixes `is_blocked()` to use exact brand or word-boundary regex match on `brand` only
+  (removes raw substring matching against `title` to avoid false-positive drops).
+- Preserves v3.6 chunked multiprocessing PDF extraction, <45-lb regex, `clean_title()`,
+  canonical `Grainger_Catalog.csv` / `grainger_normalized.parquet` export, and SQLite enqueue.
 """
 
 import argparse
@@ -119,14 +116,16 @@ def load_blocked_brands() -> Set[str]:
 
 
 def is_blocked(brand: str, title: str, blocked: Set[str]) -> bool:
+    """v3.7: Exact brand or word-boundary regex match on normalized brand only."""
     b = norm_brand(brand)
-    t = norm_brand(title)
+    if not b or b in ("GRAINGER", "GRAINGER MRO", "UNKNOWN", "GENERIC", "NA"):
+        return False
     if b in blocked:
         return True
-    for blk in blocked:
-        if len(blk) >= 5 and (b == blk or b.startswith(blk + " ") or (" " + blk + " ") in f" {t} "):
-            return True
-    return False
+    return any(
+        len(blk) >= 4 and (b == blk or re.search(rf"\b{re.escape(blk)}\b", b))
+        for blk in blocked
+    )
 
 
 def init_db() -> None:
@@ -270,12 +269,13 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Parse Grainger PDF Catalog (v3.6)")
+    parser = argparse.ArgumentParser(description="Parse Grainger PDF Catalog (v3.7)")
     parser.add_argument("--input", required=True, help="Path to PDF")
     parser.add_argument("--workers", type=int, default=4, help="Worker count")
     parser.add_argument("--chunk_size", type=int, default=100, help="Pages per chunk")
     parser.add_argument("--inbound-per-unit", type=float, default=0.35, help="Estimated inbound freight per unit")
     parser.add_argument("--skip-pipeline", action="store_true", help="Only parse/enqueue (skip matcher & sheet sync)")
+    parser.add_argument("--run-pipeline", action="store_true", help="Explicitly run daemon and sheet backlog push")
     args = parser.parse_args()
 
     pdf_file = Path(args.input)
@@ -331,7 +331,7 @@ def main() -> None:
         logger.warning("No IP-clean, <45 lb records remained after filtering.")
         return
 
-    # Standardize to v3.6 canonical schema
+    # Standardize to v3.7 canonical schema
     df["vendor"] = VENDOR_NAME
     df["sku"] = df["item_number"].astype(str).str.strip().str.upper()
     df["mpn"] = df["mpn"].astype(str).str.strip().str.upper()
@@ -367,7 +367,7 @@ def main() -> None:
         len(df), OUT_CSV, INDEXED_CSV, NORM_PQ, enq,
     )
 
-    if not args.skip_pipeline and len(df) > 0:
+    if args.run_pipeline and not args.skip_pipeline and len(df) > 0:
         for cmd in (
             [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
             [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
