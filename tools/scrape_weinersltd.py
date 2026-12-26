@@ -1,21 +1,15 @@
 #!/usr/bin/env python3
 """
-tools/scrape_weinersltd.py (v3.7 — Title MPN Extraction + Existing Parquet Sanitizer + Keepa Priority Lock)
-------------------------------------------------------------------------------------------------------------
-Standardized Weiner's Ltd (weinersltd.com) B2B wholesale scraper aligned with scrape_template.py v3.7:
-- Reads `WEINERSLTD_USER` / `WEINERSLTD_PASS` first, with `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS` fallback.
-- Optional `RESIDENTIAL_PROXY` / `PLAYWRIGHT_PROXY` support via `get_playwright_proxy()`.
-- Authenticates via Shopify `/account/login` (or `/pages/account`) and harvests product JSON
-  from `/products.json?limit=250&page=N` using the authenticated browser context.
-- NEW in v3.7:
-  - `clean_mpn(mpn, title="")` extracts trailing `(MPN)` from titles and supports regex/tuple prefix stripping.
-  - Auto-sanitizes existing `weinersltd_normalized.parquet` MPNs on startup.
-  - Exposes `yield_if_catalog_priority` cleanly for Keepa priority lock compliance.
-- Policy split: UPC is a bonus (`HAS_UPC`); rows pass cleanly via MPN/SKU (`ORDER_BY_MPN`).
-- Enforces NFD-normalized IP blocklist and writes normalized CSV/Parquet files
-  (`WeinersLtd_Catalog.csv`, `weinersltd_normalized.csv/.parquet`) to `incoming/` and `indexed/`.
-- Registers every SKU in SQLite `catalog_ingest_queue` and triggers `spapi_upc_matcher.py`
-  ONLY when UPCs exist, then cross-catalog daemon and 75-row sheet sync.
+tools/scrape_weinersltd.py (v3.8 — Word-Boundary Blocklist + --run-pipeline Fix + Parquet Hygiene)
+---------------------------------------------------------------------------------------------------
+Upgrades in v3.8:
+- Fixes `is_blocked()` to use exact brand or word-boundary regex match on normalized brand only.
+- Strictly gates downstream `spapi_upc_matcher.py`, `auto_cross_catalog_matcher_daemon.py`, and
+  `push_full_backlog_to_sheet.py` behind explicit `--run-pipeline` flag.
+- Guards Parquet merge against legacy rows missing `mpn_clean` / `title` columns.
+- Preserves v3.7 vendor-first `WEINERSLTD_USER` / `WEINERSLTD_PASS`, Shopify `/products.json`
+  harvesting, title `(MPN)` extraction, existing Parquet sanitizer, `yield_if_catalog_priority`,
+  MPN-first `order_method`, and SQLite enqueue.
 """
 
 import argparse
@@ -206,13 +200,14 @@ def load_blocked_brands() -> Set[str]:
 
 
 def is_blocked(brand: str, blocked: Set[str]) -> bool:
+    """v3.8: Exact brand or word-boundary regex match on normalized brand only."""
     b = norm_brand(brand)
     if not b or b in (VENDOR_NAME, "UNKNOWN", "GENERIC", "NA") or b in blocked:
         return True
-    for blk in blocked:
-        if len(blk) >= 5 and (b == blk or b.startswith(blk + " ") or (" " + blk) in b):
-            return True
-    return False
+    return any(
+        len(blk) >= 4 and (b == blk or re.search(rf"\b{re.escape(blk)}\b", b))
+        for blk in blocked
+    )
 
 
 def normalize_upc(val: Any) -> str:
@@ -532,7 +527,9 @@ def run_ingestion(
             dfs = [df_new]
             if NORM_PQ.exists():
                 try:
-                    dfs.append(pd.read_parquet(NORM_PQ))
+                    old_df = pd.read_parquet(NORM_PQ)
+                    if "mpn_clean" in old_df.columns and "title" in old_df.columns:
+                        dfs.append(old_df)
                 except Exception:
                     pass
 
@@ -556,7 +553,7 @@ def run_ingestion(
             has_any_upc = False
             total_out = sanitized_existing
 
-        if not skip_pipeline and (run_pipeline or len(records) > 0 or sanitized_existing > 0):
+        if run_pipeline and not skip_pipeline and (len(records) > 0 or sanitized_existing > 0):
             pipeline_cmds: List[List[str]] = []
             if has_any_upc:
                 pipeline_cmds.append([
@@ -583,11 +580,11 @@ def run_ingestion(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Weiner's Ltd Catalog Scraper v3.7")
+    parser = argparse.ArgumentParser(description="Weiner's Ltd Catalog Scraper v3.8")
     parser.add_argument("--max-items", type=int, default=0)
     parser.add_argument("--max-pages", type=int, default=40)
     parser.add_argument("--inbound-per-unit", type=float, default=0.35)
-    parser.add_argument("--run-pipeline", action="store_true")
+    parser.add_argument("--run-pipeline", action="store_true", help="Explicitly run SP-API UPC matcher, daemon, and sheet backlog push")
     parser.add_argument("--skip-pipeline", action="store_true")
     args = parser.parse_args()
 
