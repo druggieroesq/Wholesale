@@ -1,22 +1,29 @@
 #!/usr/bin/env python3
 """
-tools/fix_quarantined_leads.py (v2.4 — Guaranteed Drive-to-Zero + MANUAL_REVIEW + Fallback Model Chain + Cooldown)
----------------------------------------------------------------------------------------------------
+tools/fix_quarantined_leads.py (v2.5 — Finalized Guard + Safe Status Filters + Excluded Vendor Shield)
+-----------------------------------------------------------------------------------------------------
 Run on-demand or in a bounded loop until quarantined / manual-review counts in `verified_deals` reach 0:
 1. Zero-Token Pass (Always Runs):
-  - QUARANTINED_MISSING_UPC (primarily BCI): backfills valid 11-14 digit UPCs from
+   - QUARANTINED_MISSING_UPC (primarily BCI): backfills valid 11-14 digit UPCs from
      `catalog_ingest_queue` and `indexed/*_normalized.parquet` and promotes to ACTIVE
      if COGS / Buy Box >= 15%.
-  - QUARANTINED_PACK_CHECK (Sub-15% COGS): detects explicit multi-pack counts in titles
+   - QUARANTINED_PACK_CHECK (Sub-15% COGS): detects explicit multi-pack counts in titles
      and repairs only if `wholesale_cost * pack_qty` lands cleanly in 15% <= COGS/BB <= 75%
      with net_profit >= $2.50.
 2. Gemini AI Diagnosis Pass (--use-ai):
-  - Evaluates `QUARANTINED%` AND `MANUAL_REVIEW` rows (passing `notes` for pack/weight context).
-  - Rotates through fallback models (`gemini-3.5-flash-lite` -> `gemini-2.5-flash-lite` -> `gemini-2.0-flash`)
+   - Evaluates `QUARANTINED%` AND `MANUAL_REVIEW` rows (passing `notes` for pack/weight context).
+   - Rotates through fallback models (`gemini-2.5-flash-lite` -> `gemini-2.0-flash`)
      and respects `/tmp/gemini_quota_cooldown.until` (60-min backoff on HTTP 429).
-  - Writes `/app/data/quarantine_ai_report.json`.
-  - With `--apply-ai-fixes`, every evaluated row is resolved to either `ACTIVE` (repaired pack multiplier
+   - Writes `/app/data/quarantine_ai_report.json`.
+   - With `--apply-ai-fixes`, every evaluated row is resolved to either `ACTIVE` (repaired pack multiplier
      with valid math) or `REJECTED_BAD_COGS` (corrupt/unfixable/ambiguous), guaranteeing the queue hits 0.
+
+Upgrades in v2.5:
+- Explicitly skips any row with `FINALIZED` in `status` or `notes` (never overwrites `PO #1 FINALIZED`).
+- Excludes `ZORO` and `MIDLAND` vendors from both zero-token and AI repair/promotion passes.
+- Ensures `load_dotenv(ROOT_DIR / ".env", override=False)` so cron/CLI runs keep shell overrides.
+- Defaults `GEMINI_MODEL` to `gemini-2.5-flash-lite` (still overridable via `.env`).
+- Uses ISO-8601 UTC timestamps (`datetime.now(timezone.utc).isoformat()`) for all `updated_at` writes.
 """
 
 import argparse
@@ -39,23 +46,24 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-load_dotenv(ROOT_DIR / ".env", override=True)
+load_dotenv(ROOT_DIR / ".env", override=False)
 
 MIN_COGS_RATIO = float(os.getenv("MIN_VERIFIED_COGS_RATIO", "0.15"))
 MAX_REPAIRED_COGS_RATIO = 0.75
 MIN_NET_PROFIT = 2.50
+EXCLUDED_VENDORS: Tuple[str, ...] = ("ZORO", "MIDLAND")
 
 GEMINI_API_KEY = (
     os.getenv("GEMINI_API_KEY")
     or os.getenv("GOOGLE_API_KEY")
     or ""
 ).strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite").strip()
 GEMINI_FALLBACK_MODELS = [
     m.strip()
     for m in os.getenv(
         "GEMINI_FALLBACK_MODELS",
-        f"{GEMINI_MODEL},gemini-2.5-flash-lite,gemini-2.0-flash",
+        f"{GEMINI_MODEL},gemini-2.0-flash",
     ).split(",")
     if m.strip()
 ]
@@ -78,6 +86,15 @@ else:
 DB_PATH = os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db"))
 INDEXED_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "indexed"
 REPORT_PATH = DATA_DIR / "quarantine_ai_report.json"
+
+
+def _is_finalized(status: object, notes: object) -> bool:
+    return "FINALIZED" in str(status or "").upper() or "FINALIZED" in str(notes or "").upper()
+
+
+def _is_excluded_vendor(vendor: object) -> bool:
+    v_up = str(vendor or "").upper()
+    return any(ex in v_up for ex in EXCLUDED_VENDORS)
 
 
 def normalize_upc(val: object) -> str:
@@ -141,6 +158,8 @@ def load_upc_lookup(conn: sqlite3.Connection) -> Tuple[Dict[str, str], Dict[str,
                    COALESCE(raw_upc, ''),
                    COALESCE(gtin14, '')
             FROM catalog_ingest_queue
+            WHERE UPPER(COALESCE(vendor, '')) NOT LIKE '%ZORO%'
+              AND UPPER(COALESCE(vendor, '')) NOT LIKE '%MIDLAND%'
         """).fetchall()
         for vendor, asin, mpn, raw_upc, gtin14 in rows:
             upc = normalize_upc(raw_upc) or normalize_upc(gtin14)
@@ -155,6 +174,9 @@ def load_upc_lookup(conn: sqlite3.Connection) -> Tuple[Dict[str, str], Dict[str,
         logger.warning("Could not read catalog_ingest_queue: %s", exc)
 
     for pq_path in sorted(INDEXED_DIR.glob("*_normalized.parquet")):
+        fn_low = pq_path.name.lower()
+        if any(ex.lower() in fn_low for ex in EXCLUDED_VENDORS):
+            continue
         try:
             df = pd.read_parquet(pq_path)
             for _, r in df.iterrows():
@@ -162,6 +184,8 @@ def load_upc_lookup(conn: sqlite3.Connection) -> Tuple[Dict[str, str], Dict[str,
                 if not upc:
                     continue
                 vendor = str(r.get("vendor") or "").strip().upper()
+                if _is_excluded_vendor(vendor):
+                    continue
                 asin = str(r.get("asin") or "").strip().upper()
                 mpn = clean_token(r.get("mpn_clean") or r.get("clean_mpn") or r.get("mpn") or r.get("sku"))
                 if len(asin) == 10 and asin not in by_asin:
@@ -256,8 +280,14 @@ def run_ai_diagnosis_and_fixes(
                ROUND((wholesale_cost / NULLIF(buy_box_price, 0)) * 100.0, 1) AS cogs_pct,
                monthly_velocity, title, COALESCE(notes, '') AS notes
         FROM verified_deals
-        WHERE UPPER(COALESCE(status, '')) LIKE 'QUARANTINED%'
-           OR UPPER(COALESCE(status, '')) = 'MANUAL_REVIEW'
+        WHERE (
+            UPPER(COALESCE(status, '')) LIKE 'QUARANTINED%'
+            OR UPPER(COALESCE(status, '')) = 'MANUAL_REVIEW'
+        )
+          AND UPPER(COALESCE(status, '')) NOT LIKE '%FINALIZED%'
+          AND UPPER(COALESCE(notes, '')) NOT LIKE '%FINALIZED%'
+          AND UPPER(COALESCE(vendor, '')) NOT LIKE '%ZORO%'
+          AND UPPER(COALESCE(vendor, '')) NOT LIKE '%MIDLAND%'
         ORDER BY CASE UPPER(COALESCE(status, ''))
             WHEN 'QUARANTINED_PACK_CHECK' THEN 1
             WHEN 'MANUAL_REVIEW' THEN 2
@@ -317,10 +347,13 @@ def run_ai_diagnosis_and_fixes(
             continue
 
         row = cur.execute(
-            "SELECT vendor, upc, wholesale_cost, buy_box_price, monthly_velocity, notes FROM verified_deals WHERE asin = ?",
+            "SELECT vendor, upc, wholesale_cost, buy_box_price, monthly_velocity, status, notes FROM verified_deals WHERE asin = ?",
             (asin,),
         ).fetchone()
         if not row:
+            continue
+
+        if _is_finalized(row["status"], row["notes"]) or _is_excluded_vendor(row["vendor"]):
             continue
 
         cost = float(row["wholesale_cost"] or 0.0)
@@ -348,6 +381,8 @@ def run_ai_diagnosis_and_fixes(
                                 SET wholesale_cost = ?, net_profit = ?, roi_pct = ?, roi_percent = ?,
                                     monthly_profit_pool = ?, status = 'ACTIVE', notes = ?, updated_at = ?
                                 WHERE asin = ?
+                                  AND UPPER(COALESCE(status, '')) NOT LIKE '%FINALIZED%'
+                                  AND UPPER(COALESCE(notes, '')) NOT LIKE '%FINALIZED%'
                             """, (adj_cost, net_profit, roi_pct, roi_pct, monthly_pool, note, now_iso, asin))
                         ai_pack_fixed += 1
                         promoted = True
@@ -360,6 +395,8 @@ def run_ai_diagnosis_and_fixes(
                     UPDATE verified_deals
                     SET status = 'REJECTED_BAD_COGS', notes = ?, updated_at = ?
                     WHERE asin = ?
+                      AND UPPER(COALESCE(status, '')) NOT LIKE '%FINALIZED%'
+                      AND UPPER(COALESCE(notes, '')) NOT LIKE '%FINALIZED%'
                 """, (note, now_iso, asin))
             ai_archived += 1
 
@@ -397,12 +434,17 @@ def repair_quarantined(
 
     # --- 1. Zero-token repair: QUARANTINED_MISSING_UPC ---
     missing_rows = cur.execute("""
-        SELECT asin, vendor, mpn, upc, wholesale_cost, buy_box_price, notes
+        SELECT asin, vendor, mpn, upc, wholesale_cost, buy_box_price, status, notes
         FROM verified_deals
         WHERE status = 'QUARANTINED_MISSING_UPC'
+          AND UPPER(COALESCE(notes, '')) NOT LIKE '%FINALIZED%'
+          AND UPPER(COALESCE(vendor, '')) NOT LIKE '%ZORO%'
+          AND UPPER(COALESCE(vendor, '')) NOT LIKE '%MIDLAND%'
     """).fetchall()
 
     for r in missing_rows:
+        if _is_finalized(r["status"], r["notes"]) or _is_excluded_vendor(r["vendor"]):
+            continue
         asin = str(r["asin"] or "").strip().upper()
         vendor = str(r["vendor"] or "").strip().upper()
         mpn_c = clean_token(r["mpn"])
@@ -424,17 +466,24 @@ def repair_quarantined(
                 UPDATE verified_deals
                 SET upc = ?, status = 'ACTIVE', notes = ?, updated_at = ?
                 WHERE asin = ?
+                  AND UPPER(COALESCE(status, '')) NOT LIKE '%FINALIZED%'
+                  AND UPPER(COALESCE(notes, '')) NOT LIKE '%FINALIZED%'
             """, (resolved_upc, new_notes, now_iso, asin))
         upc_promoted += 1
 
     # --- 2. Zero-token repair: QUARANTINED_PACK_CHECK ---
     pack_rows = cur.execute("""
-        SELECT asin, vendor, title, upc, wholesale_cost, buy_box_price, monthly_velocity, notes
+        SELECT asin, vendor, title, upc, wholesale_cost, buy_box_price, monthly_velocity, status, notes
         FROM verified_deals
         WHERE status = 'QUARANTINED_PACK_CHECK'
+          AND UPPER(COALESCE(notes, '')) NOT LIKE '%FINALIZED%'
+          AND UPPER(COALESCE(vendor, '')) NOT LIKE '%ZORO%'
+          AND UPPER(COALESCE(vendor, '')) NOT LIKE '%MIDLAND%'
     """).fetchall()
 
     for r in pack_rows:
+        if _is_finalized(r["status"], r["notes"]) or _is_excluded_vendor(r["vendor"]):
+            continue
         asin = str(r["asin"] or "").strip().upper()
         vendor = str(r["vendor"] or "").strip().upper()
         title = str(r["title"] or "")
@@ -475,6 +524,8 @@ def repair_quarantined(
                 SET wholesale_cost = ?, net_profit = ?, roi_pct = ?, roi_percent = ?,
                     monthly_profit_pool = ?, status = 'ACTIVE', notes = ?, updated_at = ?
                 WHERE asin = ?
+                  AND UPPER(COALESCE(status, '')) NOT LIKE '%FINALIZED%'
+                  AND UPPER(COALESCE(notes, '')) NOT LIKE '%FINALIZED%'
             """, (adj_cost, net_profit, roi_pct, roi_pct, monthly_pool, new_notes, now_iso, asin))
         pack_repaired += 1
 
@@ -500,7 +551,7 @@ def repair_quarantined(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Quarantine Lead Repair + Gemini AI Diagnosis (v2.4)")
+    parser = argparse.ArgumentParser(description="Quarantine Lead Repair + Gemini AI Diagnosis (v2.5)")
     parser.add_argument("--dry-run", action="store_true", help="Preview counts without modifying SQLite")
     parser.add_argument("--use-ai", action="store_true", help="Ask Gemini to diagnose remaining quarantined/manual-review leads")
     parser.add_argument("--ai-limit", type=int, default=25, help="Max quarantined/manual-review rows to send to Gemini")
