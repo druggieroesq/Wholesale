@@ -1,4 +1,3 @@
-cat <<'EOF' > /app/tools/auto_cross_catalog_matcher_daemon.py
 #!/usr/bin/env python3
 """
 tools/auto_cross_catalog_matcher_daemon.py (v3.9 — Per-Unit Cost Fix + Preventive COGS/Pack Guard + Keepa Priority Lock)
