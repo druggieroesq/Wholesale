@@ -1,17 +1,13 @@
 #!/usr/bin/env python3
 """
-AI Unmapped-Lead Distributor Scout Bot (v1.9 - Higher Throughput + Detailed Drop Logging)
+AI Unmapped-Lead Distributor Scout Bot (v2.1 - Guarded Attempts Query + Safer Model Default)
 GitHub path: tools/ai_distributor_scout.py
 
-Updates in v1.9:
-- Raised default `max_brands` from 20 to 50 per cycle (still paced at 4.5s / ~13 RPM for Free Tier).
-- Relaxed `verify_domain_live()` (timeout 8.0s, accepts HTTP 200-499 to avoid dropping WAF/Cloudflare-protected
-  real distributors) and returns `(ok, reason)` so drop logs show exact HTTP/SSL/DNS failures.
-- Added explicit logging for Gemini abstentions (`[ABSTAIN]`), excluded domains (`[DROP-EXCLUDED]`),
-  dead domains (`[DROP-DEAD]`), and API/JSON errors (`[ERROR-GEMINI]`).
-- Prints a cycle summary before syncing to Google Sheets.
-- Keeps anti-hallucination free-tier mode (google_search disabled by default; toggle with GEMINI_USE_SEARCH=1),
-  WAL mode, 60s busy_timeout, try/except DB write safety, and /tmp/sheet_webhook.lock.
+Updates in v2.1:
+- Safer default `GEMINI_SCOUT_MODEL` (`gemini-2.5-flash-lite`, still overridable via .env).
+- Wrapped `ai_scout_attempts` lookup in `fetch_unmapped_brand_batches()` with `try/except sqlite3.OperationalError`.
+- Preserves v2.0/v1.9: higher throughput (`max_brands=50`), relaxed `verify_domain_live()` (HTTP 200-499),
+  detailed drop logging, anti-hallucination free-tier mode, WAL mode, 60s busy_timeout, and webhook lock.
 """
 
 import fcntl
@@ -36,13 +32,14 @@ SHEET_WEBHOOK_URL = (
     or os.getenv("SHEET_WEBHOOK_URL")
     or os.getenv("BUY_LIST_WEBHOOK_URL")
     or os.getenv("APPS_SCRIPT_WEBHOOK_URL")
-    or "https://script.google.com/macros/s/AKfycbwwRsM3DWfYtE0D_Tr6cmayvo-twV8gXMLo0MzT8bvqbqsIRFbWIJpoQRW7TzDcxR9Y/exec"
+    or ""
 )
 WEBHOOK_LOCK = "/tmp/sheet_webhook.lock"
-GEMINI_MODEL = os.getenv("GEMINI_SCOUT_MODEL", "gemini-3.5-flash-lite")
+GEMINI_MODEL = os.getenv("GEMINI_SCOUT_MODEL", "gemini-2.5-flash-lite")
 USE_GOOGLE_SEARCH = os.getenv("GEMINI_USE_SEARCH", "0").strip().lower() in {"1", "true", "yes"}
 DEFAULT_MAX_BRANDS = int(os.getenv("AI_SCOUT_MAX_BRANDS", "50"))
 DEFAULT_SLEEP_SEC = float(os.getenv("AI_SCOUT_SLEEP_SEC", "4.5"))
+RETRY_DAYS = float(os.getenv("AI_SCOUT_RETRY_DAYS", "30"))
 
 RETAIL_EXCLUDED_DOMAINS = {
     "amazon.com", "walmart.com", "ebay.com", "target.com", "homedepot.com",
@@ -83,7 +80,7 @@ def normalize_domain(url_or_domain: str) -> str:
 def verify_domain_live(domain: str, timeout: float = 8.0) -> Tuple[bool, str]:
     """
     Confirm the suggested distributor domain resolves and serves HTTP.
-    Relaxed in v1.9: accepts any HTTP 200-499 response (WAF/Cloudflare often returns 403/406/429 to bots)
+    Accepts any HTTP 200-499 response (WAF/Cloudflare often returns 403/406/429 to bots)
     and returns (ok, reason) for detailed drop logging.
     """
     if not domain or "." not in domain:
@@ -102,12 +99,11 @@ def verify_domain_live(domain: str, timeout: float = 8.0) -> Tuple[bool, str]:
         url = f"{scheme}{domain}"
         try:
             resp = requests.head(url, headers=headers, timeout=timeout, allow_redirects=True)
-            if 200 <= resp.status_code < 500:
+            if 200 <= resp.status_code < 500 and resp.status_code not in (404, 410):
                 DOMAIN_CACHE[domain] = (True, f"HTTP {resp.status_code}")
                 return DOMAIN_CACHE[domain]
+            last_reason = f"HTTP {resp.status_code}"
             if resp.status_code >= 500:
-                last_reason = f"HTTP {resp.status_code}"
-                # Try GET fallback once in case server rejects HEAD with 5xx
                 resp_get = requests.get(url, headers=headers, timeout=timeout, allow_redirects=True, stream=True)
                 if 200 <= resp_get.status_code < 500:
                     DOMAIN_CACHE[domain] = (True, f"HTTP {resp_get.status_code} (GET)")
@@ -174,7 +170,7 @@ def is_excluded_distributor(name: str, domain: str, excluded_tokens: set, exclud
         if dom == ex_dom or dom.endswith("." + ex_dom):
             return True, f"excluded_domain:{ex_dom}"
     for tok in excluded_tokens:
-        if len(tok) >= 3 and (tok == nm or tok in nm or nm in tok):
+        if len(tok) >= 3 and re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", nm):
             return True, f"excluded_token:{tok}"
     return False, ""
 
@@ -206,6 +202,7 @@ def init_db(conn: sqlite3.Connection):
                 UNIQUE(asin, distributor_domain)
             )
         """)
+        conn.execute("CREATE TABLE IF NOT EXISTS ai_scout_attempts (brand TEXT PRIMARY KEY, at REAL)")
         conn.commit()
     except sqlite3.OperationalError as e:
         print(f"[WARN] init_db skipped (DB busy): {e}", flush=True)
@@ -242,7 +239,12 @@ def fetch_unmapped_brand_batches(conn: sqlite3.Connection, max_brands: int = DEF
                 data.get("permanent_blocks", []) + data.get("blocked_brands", [])
                 if isinstance(data, dict) else data
             )
-            blocked_brands = {str(b).strip().upper() for b in raw_list if b}
+            blocked_brands = {str(b).strip().upper() for b in raw_list if isinstance(b, str) and b}
+            for e in (data.get("brands", []) if isinstance(data, dict) else []):
+                if isinstance(e, str):
+                    blocked_brands.add(e.strip().upper())
+                elif isinstance(e, dict) and e.get("status") == "PERMANENT_BLOCK":
+                    blocked_brands.add(str(e.get("brand", "")).strip().upper())
         except Exception:
             pass
 
@@ -252,10 +254,12 @@ def fetch_unmapped_brand_batches(conn: sqlite3.Connection, max_brands: int = DEF
                    COALESCE(monthly_velocity, 0) AS vel,
                    COALESCE(buy_box_price, 0) AS bb,
                    COALESCE(monthly_profit_pool, COALESCE(net_profit, 0) * COALESCE(monthly_velocity, 0)) AS profit_pool,
-                   COALESCE(status, 'UNKNOWN') AS gating
+                   'UNKNOWN' AS gating
             FROM verified_deals
             WHERE (vendor IS NULL OR TRIM(vendor) = '' OR LOWER(TRIM(vendor)) LIKE '%unmapped%')
               AND asin NOT IN (SELECT DISTINCT asin FROM ai_distributor_discoveries)
+              AND UPPER(COALESCE(status, '')) NOT LIKE 'REJECTED%'
+              AND UPPER(COALESCE(status, '')) NOT IN ('BLOCKED_IP_BRAND', 'DISMISSED')
             ORDER BY profit_pool DESC
             LIMIT 1500
         """).fetchall()
@@ -282,6 +286,18 @@ def fetch_unmapped_brand_batches(conn: sqlite3.Connection, max_brands: int = DEF
         print(f"[WARN] Could not read candidate_cache (DB busy): {e}", flush=True)
         cc_rows = []
 
+    try:
+        recent = {
+            r[0]
+            for r in conn.execute(
+                "SELECT brand FROM ai_scout_attempts WHERE at > ?",
+                (time.time() - RETRY_DAYS * 86400,),
+            )
+        }
+    except sqlite3.OperationalError as e:
+        print(f"[WARN] Could not read ai_scout_attempts (DB busy): {e}", flush=True)
+        recent = set()
+
     brand_groups = {}
     seen_asins = set()
     for r in list(rows) + list(cc_rows):
@@ -289,7 +305,7 @@ def fetch_unmapped_brand_batches(conn: sqlite3.Connection, max_brands: int = DEF
         if not asin or asin in seen_asins:
             continue
         b_key = (brand or "").strip()
-        if not b_key or b_key.upper() in blocked_brands:
+        if not b_key or b_key.upper() in blocked_brands or b_key.upper() in recent:
             continue
         seen_asins.add(asin)
         brand_groups.setdefault(b_key, []).append({
@@ -368,26 +384,20 @@ Return ONLY valid JSON matching this exact structure (no markdown fences):
             temperature=0.0,
         )
 
-    try:
-        response = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=prompt,
-            config=config,
-        )
-    except Exception as e:
-        err_msg = str(e)
-        if "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg:
-            print(f"  [RATE LIMIT] Hit 15 RPM cap on {sku['brand']} ({sku['asin']}); sleeping 55s before retry...", flush=True)
-            time.sleep(55)
-            response = client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=prompt,
-                config=config,
-            )
-        else:
+    response = None
+    for attempt in (1, 2):
+        try:
+            response = client.models.generate_content(model=GEMINI_MODEL, contents=prompt, config=config)
+            break
+        except Exception as e:
+            err_msg = str(e)
+            if attempt == 1 and ("429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg):
+                print(f"  [RATE LIMIT] {sku['brand']} ({sku['asin']}); sleeping 55s before retry...", flush=True)
+                time.sleep(55)
+                continue
             stats["gemini_errors"] += 1
             print(f"  [ERROR-GEMINI] {sku['brand']} ({sku['asin']}) model={GEMINI_MODEL}: {err_msg[:220]}", flush=True)
-            raise
+            return None
 
     raw_text = (response.text or "").strip()
     if not raw_text:
@@ -401,7 +411,7 @@ Return ONLY valid JSON matching this exact structure (no markdown fences):
     except json.JSONDecodeError as e:
         stats["gemini_errors"] += 1
         print(f"  [ERROR-GEMINI] {sku['brand']} ({sku['asin']}) invalid JSON ({e}): {cleaned[:180]!r}", flush=True)
-        return []
+        return None
 
     raw_dists = parsed.get("distributors", [])
     if not raw_dists:
@@ -530,7 +540,7 @@ def run_scout_cycle(max_brands: int = DEFAULT_MAX_BRANDS, sleep_sec: float = DEF
     excluded_tokens, excluded_domains = load_existing_distributor_exclusions(conn)
     batches = fetch_unmapped_brand_batches(conn, max_brands=max_brands, reps_per_brand=2)
     print(
-        f"[INFO] v1.9 | Mode={mode_label} | Model={GEMINI_MODEL} | max_brands={max_brands} | "
+        f"[INFO] v2.1 | Mode={mode_label} | Model={GEMINI_MODEL} | max_brands={max_brands} | "
         f"sleep={sleep_sec}s | Loaded {len(batches)} brand batches (excluding {len(excluded_domains)} domains).",
         flush=True
     )
@@ -547,10 +557,13 @@ def run_scout_cycle(max_brands: int = DEFAULT_MAX_BRANDS, sleep_sec: float = DEF
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     for brand, rep_skus, sibling_skus in batches:
         brand_distributor_votes = {}
+        answered = False
         for sku in rep_skus:
             stats["skus_queried"] += 1
             try:
                 hits = query_gemini_for_sku(client, sku, excluded_tokens, excluded_domains, stats)
+                answered = answered or hits is not None
+                hits = hits or []
                 if hits:
                     print(f"[HIT] {brand} | {sku['asin']} -> {[h['domain'] for h in hits]}", flush=True)
                 for idx, h in enumerate(hits, start=1):
@@ -569,11 +582,19 @@ def run_scout_cycle(max_brands: int = DEFAULT_MAX_BRANDS, sleep_sec: float = DEF
                     brand_distributor_votes.setdefault(h["domain"], h)
                     stats["hits_saved"] += 1
                 conn.commit()
-                time.sleep(sleep_sec)
             except sqlite3.OperationalError as e:
                 print(f"[WARN] DB write skipped for {sku['asin']} ({brand}) - DB busy: {e}", flush=True)
             except Exception as e:
                 print(f"[WARN] Scout failed for {sku['asin']} ({brand}): {e}", flush=True)
+            finally:
+                time.sleep(sleep_sec)
+
+        if answered:
+            try:
+                conn.execute("INSERT OR REPLACE INTO ai_scout_attempts VALUES (?, ?)", (brand.upper(), time.time()))
+                conn.commit()
+            except sqlite3.OperationalError as e:
+                print(f"[WARN] Could not record attempt for {brand}: {e}", flush=True)
 
         top_brand_dists = list(brand_distributor_votes.values())[:3]
         if top_brand_dists and sibling_skus:
@@ -604,7 +625,7 @@ def run_scout_cycle(max_brands: int = DEFAULT_MAX_BRANDS, sleep_sec: float = DEF
     )
     sync_discoveries_to_sheet(conn)
     conn.close()
-    print("[DONE] AI Distributor Scout v1.9 cycle completed.", flush=True)
+    print("[DONE] AI Distributor Scout v2.1 cycle completed.", flush=True)
 
 
 if __name__ == "__main__":
