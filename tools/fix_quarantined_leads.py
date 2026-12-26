@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-tools/fix_quarantined_leads.py (v2.5 — Finalized Guard + Safe Status Filters + Excluded Vendor Shield)
------------------------------------------------------------------------------------------------------
+tools/fix_quarantined_leads.py (v2.6 — Live Gemini 3.5/3.1 Flash Lite Defaults + Finalized/Vendor Guards)
+--------------------------------------------------------------------------------------------------------
 Run on-demand or in a bounded loop until quarantined / manual-review counts in `verified_deals` reach 0:
 1. Zero-Token Pass (Always Runs):
    - QUARANTINED_MISSING_UPC (primarily BCI): backfills valid 11-14 digit UPCs from
@@ -12,18 +12,20 @@ Run on-demand or in a bounded loop until quarantined / manual-review counts in `
      with net_profit >= $2.50.
 2. Gemini AI Diagnosis Pass (--use-ai):
    - Evaluates `QUARANTINED%` AND `MANUAL_REVIEW` rows (passing `notes` for pack/weight context).
-   - Rotates through fallback models (`gemini-2.5-flash-lite` -> `gemini-2.0-flash`)
-     and respects `/tmp/gemini_quota_cooldown.until` (60-min backoff on HTTP 429).
+   - Rotates through active fallback models (`gemini-3.5-flash-lite` -> `gemini-3.1-flash-lite` ->
+     `gemini-flash-lite-latest` -> `gemini-2.5-flash`) and respects `/tmp/gemini_quota_cooldown.until`
+     (60-min backoff on HTTP 429 ONLY — never sets cooldown on 404).
    - Writes `/app/data/quarantine_ai_report.json`.
    - With `--apply-ai-fixes`, every evaluated row is resolved to either `ACTIVE` (repaired pack multiplier
      with valid math) or `REJECTED_BAD_COGS` (corrupt/unfixable/ambiguous), guaranteeing the queue hits 0.
 
-Upgrades in v2.5:
-- Explicitly skips any row with `FINALIZED` in `status` or `notes` (never overwrites `PO #1 FINALIZED`).
-- Excludes `ZORO` and `MIDLAND` vendors from both zero-token and AI repair/promotion passes.
-- Ensures `load_dotenv(ROOT_DIR / ".env", override=False)` so cron/CLI runs keep shell overrides.
-- Defaults `GEMINI_MODEL` to `gemini-2.5-flash-lite` (still overridable via `.env`).
-- Uses ISO-8601 UTC timestamps (`datetime.now(timezone.utc).isoformat()`) for all `updated_at` writes.
+Upgrades in v2.6:
+- Updates default `GEMINI_MODEL` to `gemini-3.5-flash-lite` and fallback chain to active models
+  (`gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-flash-lite-latest,gemini-2.5-flash`).
+- Fixes cooldown bug: only triggers 60-min `/tmp/gemini_quota_cooldown.until` on actual HTTP 429
+  quota exhaustion (not HTTP 404).
+- Preserves v2.5 FINALIZED row protection, ZORO/MIDLAND vendor exclusions, `load_dotenv(override=False)`,
+  WAL + 60s busy_timeout, and ISO-8601 UTC timestamps.
 """
 
 import argparse
@@ -58,12 +60,12 @@ GEMINI_API_KEY = (
     or os.getenv("GOOGLE_API_KEY")
     or ""
 ).strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 GEMINI_FALLBACK_MODELS = [
     m.strip()
     for m in os.getenv(
         "GEMINI_FALLBACK_MODELS",
-        f"{GEMINI_MODEL},gemini-2.0-flash",
+        f"{GEMINI_MODEL},gemini-3.1-flash-lite,gemini-flash-lite-latest,gemini-2.5-flash",
     ).split(",")
     if m.strip()
 ]
@@ -221,6 +223,7 @@ def _call_gemini_diagnosis(rows: List[Dict[str, Any]], max_retries: int = 2) -> 
         f"DATA:\n{json.dumps(rows, indent=2)}"
     )
 
+    saw_429 = False
     for model_name in dict.fromkeys(GEMINI_FALLBACK_MODELS):
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
         for attempt in range(1, max_retries + 1):
@@ -240,6 +243,7 @@ def _call_gemini_diagnosis(rows: List[Dict[str, Any]], max_retries: int = 2) -> 
                     return json.loads(text)
 
                 if resp.status_code == 429:
+                    saw_429 = True
                     retry_after = int(resp.headers.get("Retry-After") or 0)
                     logger.warning(
                         "Gemini 429 on %s (attempt %d/%d, Retry-After=%ss).",
@@ -260,8 +264,10 @@ def _call_gemini_diagnosis(rows: List[Dict[str, Any]], max_retries: int = 2) -> 
                 logger.warning("Gemini error on %s (attempt %d/%d): %s", model_name, attempt, max_retries, exc)
                 time.sleep(3 * attempt)
 
-    _set_gemini_cooldown(seconds=3600)
-    return {"summary": "Gemini HTTP 429 across all fallback models; cooldown set for 60 min.", "items": []}
+    if saw_429:
+        _set_gemini_cooldown(seconds=3600)
+        return {"summary": "Gemini HTTP 429 across fallback models; cooldown set for 60 min.", "items": []}
+    return {"summary": "No Gemini fallback model responded with HTTP 200; check GEMINI_FALLBACK_MODELS in .env.", "items": []}
 
 
 def run_ai_diagnosis_and_fixes(
@@ -387,7 +393,6 @@ def run_ai_diagnosis_and_fixes(
                         ai_pack_fixed += 1
                         promoted = True
 
-        # Drive-to-zero: any row not promoted to ACTIVE is archived to REJECTED_BAD_COGS
         if not promoted:
             note = f"[AI ARCHIVED ({cause}): {reason}] " + str(row["notes"] or "")
             if not dry_run:
@@ -432,7 +437,6 @@ def repair_quarantined(
     pack_repaired = 0
     still_quarantined = 0
 
-    # --- 1. Zero-token repair: QUARANTINED_MISSING_UPC ---
     missing_rows = cur.execute("""
         SELECT asin, vendor, mpn, upc, wholesale_cost, buy_box_price, status, notes
         FROM verified_deals
@@ -471,7 +475,6 @@ def repair_quarantined(
             """, (resolved_upc, new_notes, now_iso, asin))
         upc_promoted += 1
 
-    # --- 2. Zero-token repair: QUARANTINED_PACK_CHECK ---
     pack_rows = cur.execute("""
         SELECT asin, vendor, title, upc, wholesale_cost, buy_box_price, monthly_velocity, status, notes
         FROM verified_deals
@@ -538,7 +541,6 @@ def repair_quarantined(
         mode, upc_promoted, pack_repaired, still_quarantined,
     )
 
-    # --- 3. Optional Gemini AI Root-Cause Diagnosis ---
     if use_ai:
         run_ai_diagnosis_and_fixes(
             conn=conn,
@@ -551,7 +553,7 @@ def repair_quarantined(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Quarantine Lead Repair + Gemini AI Diagnosis (v2.5)")
+    parser = argparse.ArgumentParser(description="Quarantine Lead Repair + Gemini AI Diagnosis (v2.6)")
     parser.add_argument("--dry-run", action="store_true", help="Preview counts without modifying SQLite")
     parser.add_argument("--use-ai", action="store_true", help="Ask Gemini to diagnose remaining quarantined/manual-review leads")
     parser.add_argument("--ai-limit", type=int, default=25, help="Max quarantined/manual-review rows to send to Gemini")
