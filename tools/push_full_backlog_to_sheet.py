@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
-tools/push_full_backlog_to_sheet.py (v20.87 — Wawak/WeinersLtd Tokens + Full Excluded Statuses)
--------------------------------------------------------------------------------------------------
-Streams verified_deals and modeled candidate_cache leads to Google Sheets via Code.gs v20.83+:
-- Permanently excludes ZORO and MIDLAND METAL from VERIFIED_VENDOR_TOKENS and sheet pushes.
-- Adds WAWAK and WEINERS to VERIFIED_VENDOR_TOKENS & unmapped vendor suggestions.
-- Syncs EXCLUDED_STATUSES with BCI_RESTRICTED, BCI_OOS_DISCONTINUED, and LOW_VELOCITY_PRUNED.
-- Policy split:
-  - BCI: requires valid UPC/GTIN + COGS/Buy Box >= 15% (missing UPC -> QUARANTINED_MISSING_UPC).
-  - All other active distributors: UPC is a BONUS (`[HAS UPC]`), NOT a requirement — rows pass
-    via MPN/SKU (`[ORDER BY MPN]`) as long as COGS/Buy Box >= 15%.
+tools/push_full_backlog_to_sheet.py (v20.88 — Word-Boundary Blocklist + Safe Quarantine Guards)
+------------------------------------------------------------------------------------------------
+Upgrades in v20.88:
+- Fixes `is_brand_blocked()` to use exact brand or word-boundary regex match on normalized brand only
+  (removes raw substring matching that could falsely drop valid brands).
+- Protects terminal/audit statuses (`BLOCKED_IP_BRAND`, `REJECTED_*`, `FINALIZED`, etc.) inside
+  `quarantine_leads()` and `mark_batch_synced()` so audited rows are never overwritten.
+- Syncs `EXCLUDED_STATUSES` with `REJECTED_BAD_COGS`, `REJECTED_PACK_AMBIGUOUS`, and `PO #1 FINALIZED`.
+- Preserves v20.87 Wawak/WeinersLtd tokens, UPC-optional MPN-first policy (BCI UPC-only),
+  COGS/Buy Box >= 15% quarantine chokepoint, note deduplication, and webhook locking.
 """
 
 import argparse
@@ -48,10 +48,13 @@ WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
 
 EXCLUDED_STATUSES = (
     "REJECTED",
+    "REJECTED_BAD_COGS",
+    "REJECTED_PACK_AMBIGUOUS",
     "BLOCKED_IP_BRAND",
     "BCI_RESTRICTED",
     "BCI_OOS_DISCONTINUED",
     "LOW_VELOCITY_PRUNED",
+    "PO #1 FINALIZED",
     "DISMISSED",
     "PRIVATE_LABEL_TRAP",
     "NO_CATALOG_MATCH",
@@ -63,6 +66,20 @@ EXCLUDED_STATUSES = (
     "PAUSED_VENDOR",
     "NEEDS_UPC_AUDIT",
     "NEEDS_PACK_AUDIT",
+)
+
+PRESERVED_AUDIT_STATUSES = (
+    "REJECTED",
+    "REJECTED_BAD_COGS",
+    "REJECTED_PACK_AMBIGUOUS",
+    "BLOCKED_IP_BRAND",
+    "BCI_RESTRICTED",
+    "BCI_OOS_DISCONTINUED",
+    "PO #1 FINALIZED",
+    "ZORO_PAUSED",
+    "PAUSED_VENDOR",
+    "LOW_VELOCITY_PRUNED",
+    "DISMISSED",
 )
 
 EXCLUDED_VENDOR_TOKENS = ("UNMAPPED", "CONTOUR", "TARGET BRAND", "UNKNOWN", "NONE", "MODELED", "ZORO", "MIDLAND")
@@ -186,15 +203,16 @@ def load_blocked_brands() -> Set[str]:
 
 
 def is_brand_blocked(brand: Any, blocked: Set[str]) -> bool:
+    """v20.88: Exact brand or word-boundary regex match on normalized brand only."""
     b = norm_brand(brand)
     if not b:
         return False
     if b in blocked:
         return True
-    for blk in blocked:
-        if len(blk) >= 5 and (b == blk or b.startswith(blk + " ") or (" " + blk) in b):
-            return True
-    return False
+    return any(
+        len(blk) >= 4 and (b == blk or re.search(rf"\b{re.escape(blk)}\b", b))
+        for blk in blocked
+    )
 
 
 def get_ro_connection(db_path: str = DB_PATH) -> sqlite3.Connection:
@@ -272,6 +290,7 @@ def quarantine_leads(flagged: List[Dict[str, Any]]) -> None:
     if not flagged:
         return
     now_iso = datetime.now(timezone.utc).isoformat()
+    preserved_sql = ", ".join(f"'{s}'" for s in PRESERVED_AUDIT_STATUSES)
 
     def _write(conn: sqlite3.Connection) -> None:
         has_status = "status" in _table_columns(conn, "verified_deals")
@@ -297,7 +316,13 @@ def quarantine_leads(flagged: List[Dict[str, Any]]) -> None:
             if has_status:
                 q_status = item.get("quarantine_status", "QUARANTINED_PACK_CHECK")
                 conn.execute(
-                    "UPDATE verified_deals SET status = ?, sheet_synced = 0 WHERE asin = ?",
+                    f"""
+                    UPDATE verified_deals
+                    SET status = ?, sheet_synced = 0
+                    WHERE asin = ?
+                      AND COALESCE(status, '') NOT IN ({preserved_sql})
+                      AND UPPER(COALESCE(notes, '')) NOT LIKE '%FINALIZED%'
+                    """,
                     (q_status, item["asin"]),
                 )
 
@@ -521,11 +546,15 @@ def mark_batch_synced(batch: List[Dict[str, Any]]) -> None:
     cc_asins = [x["asin"] for x in batch if x.get("_source_table") == "candidate_cache"]
     if not vd_asins and not cc_asins:
         return
+    preserved_sql = ", ".join(f"'{s}'" for s in PRESERVED_AUDIT_STATUSES)
 
     def _update(conn: sqlite3.Connection) -> None:
         if vd_asins and "sheet_synced" in _table_columns(conn, "verified_deals"):
             q = ",".join("?" for _ in vd_asins)
-            conn.execute(f"UPDATE verified_deals SET sheet_synced = 1 WHERE asin IN ({q})", vd_asins)
+            conn.execute(
+                f"UPDATE verified_deals SET sheet_synced = 1 WHERE asin IN ({q}) AND COALESCE(status, '') NOT IN ({preserved_sql})",
+                vd_asins,
+            )
         if cc_asins and "sheet_synced" in _table_columns(conn, "candidate_cache"):
             q = ",".join("?" for _ in cc_asins)
             conn.execute(f"UPDATE candidate_cache SET sheet_synced = 1 WHERE asin IN ({q})", cc_asins)
@@ -594,7 +623,7 @@ def post_batch_with_retry(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Stream backlog leads to Google Sheets safely (v20.87).")
+    parser = argparse.ArgumentParser(description="Stream backlog leads to Google Sheets safely (v20.88).")
     parser.add_argument("--batch-size", type=int, default=75)
     parser.add_argument("--max-modeled", type=int, default=30000)
     parser.add_argument("--reset-sync", action="store_true")
