@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
 """
-tools/scrape_petedge.py (v4.0 — Auto-Exports petedge_normalized.parquet + Keepa Priority Lock + MPN-First)
+tools/scrape_petedge.py (v4.1 — Harmonized REJECTED_PACK_AMBIGUOUS + Auto-Exports petedge_normalized.parquet)
 ----------------------------------------------------------------------------------------------------------
 - Uses universal `DISTRIBUTOR_USER` and `DISTRIBUTOR_PASS` environment variables (with optional
   `PETEDGE_USER` / `PETEDGE_PASS` fallback) for authenticated B2B portal login.
 - Routes `requests.Session` and Playwright through `RESIDENTIAL_PROXY` if set (runs directly
   from Railway when unset).
-- NEW in v4.0:
-  - Always merges & exports Keepa Pet Discovery leads into `indexed/petedge_normalized.parquet/.csv`
-    (and `PetEdge_Catalog.csv`) so PetEdge grows beyond its 5-row seed file even if the storefront is blocked.
-  - Loads existing `petedge_normalized.parquet` into `catalog_lookup` on startup.
-  - Integrates `yield_if_catalog_priority` before Keepa API calls.
-- Policy aligned with v3.6 matcher & v20.86 sheet pusher:
+- Always merges & exports Keepa Pet Discovery leads into `indexed/petedge_normalized.parquet/.csv`
+  (and `PetEdge_Catalog.csv`) so PetEdge grows beyond its 5-row seed file even if the storefront is blocked.
+- Loads existing `petedge_normalized.parquet` into `catalog_lookup` on startup.
+- Integrates `yield_if_catalog_priority` before Keepa API calls.
+- Harmonized with v3.9 matcher & v20.86 sheet pusher:
   - UPC is a BONUS (`[HAS UPC]`), NOT a requirement for PetEdge — rows pass via MPN/SKU (`[ORDER BY MPN]`).
-  - Hard `COGS / Buy Box >= 15%` guard routes sub-15% anomalies to `QUARANTINED_PACK_CHECK`.
+  - Hard `COGS / Buy Box >= 15%` guard routes sub-15% anomalies to `REJECTED_PACK_AMBIGUOUS`.
 - Ingest Hygiene: `clean_title()` (`html.unescape()` + shipping-warning strip) and 13->12 EAN->UPC normalization.
 - Enqueues all harvested PetEdge SKUs directly into SQLite `catalog_ingest_queue` (with `raw_upc` backfill).
 - Automatically chains `spapi_upc_matcher.py` ONLY when UPCs exist, then
@@ -485,6 +484,8 @@ def fetch_shopify_catalog_endpoints(
                     timeout=25,
                 )
                 if resp.status_code != 200:
+                    if page_num == 1:
+                        logger.warning("Shopify JSON %s returned HTTP %s", ep.replace(BASE_URL, ""), resp.status_code)
                     break
                 data = resp.json()
                 products = data.get("products") or []
@@ -505,7 +506,8 @@ def fetch_shopify_catalog_endpoints(
                 if len(products) < 250:
                     break
                 time.sleep(0.6)
-            except Exception:
+            except Exception as exc:
+                logger.warning("Shopify JSON %s error on page %d: %s", ep.replace(BASE_URL, ""), page_num, exc)
                 break
 
     return list(found.values())[:max_items]
@@ -597,6 +599,12 @@ def save_catalog(rows: List[Dict[str, Any]]) -> Tuple[int, bool]:
         except Exception:
             pass
     df = pd.concat(dfs, ignore_index=True)
+
+    # Hygiene: coerce costs to numeric and drop corrupt <= $0.05 rows
+    if "unit_cost" in df.columns:
+        df["unit_cost"] = pd.to_numeric(df["unit_cost"], errors="coerce")
+        df = df[df["unit_cost"].notna() & (df["unit_cost"] > 0.05) & (df["unit_cost"] < 9999.0)]
+
     if "sku" in df.columns and "title" in df.columns:
         df = df.drop_duplicates(subset=["sku", "title"], keep="first")
     elif "mpn_clean" in df.columns:
@@ -817,8 +825,8 @@ def run_petedge_keepa_finder(
             order_tag = "[HAS UPC]" if upc else "[ORDER BY MPN]"
 
             if cogs_ratio < MIN_VERIFIED_COGS_RATIO:
-                lead_status = "QUARANTINED_PACK_CHECK"
-                conf_tier = "[QUARANTINED — SUB-15% COGS]"
+                lead_status = "REJECTED_PACK_AMBIGUOUS"
+                conf_tier = "[REJECTED — SUB-15% COGS]"
             else:
                 lead_status = "ACTIVE" if (has_verified_cost and roi_pct <= 150.0) else "MANUAL_REVIEW"
                 conf_tier = "[VERIFIED WHOLESALE]" if has_verified_cost else "[KEEPA PET DISCOVERY]"
@@ -918,15 +926,15 @@ def run_petedge_keepa_finder(
         conn.commit()
         conn.close()
 
-    to_push = [item for item in qualified if item["status"] != "QUARANTINED_PACK_CHECK"]
+    to_push = [item for item in qualified if item["status"] != "REJECTED_PACK_AMBIGUOUS"]
     if to_push:
         post_leads_safe(to_push)
-    logger.info("Saved %d PetEdge leads (%d pushed, %d quarantined).", len(qualified), len(to_push), len(qualified) - len(to_push))
+    logger.info("Saved %d PetEdge leads (%d pushed, %d rejected_pack_ambiguous).", len(qualified), len(to_push), len(qualified) - len(to_push))
     return len(qualified), normalized_export
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="PetEdge Full B2B Catalog Scraper + Keepa Pet Discovery (v4.0)")
+    parser = argparse.ArgumentParser(description="PetEdge Full B2B Catalog Scraper + Keepa Pet Discovery (v4.1)")
     parser.add_argument("--max-items", type=int, default=15000)
     parser.add_argument("--max-pages", type=int, default=20)
     parser.add_argument("--keepa-pages", type=int, default=3)
@@ -1098,7 +1106,7 @@ def main() -> None:
                 _, k_upc_flag = save_catalog(keepa_records)
                 has_any_upc = has_any_upc or k_upc_flag
 
-        logger.info("PetEdge v4.0 complete: portal_skus=%d, has_upcs=%s, keepa_leads=%d", len(rows), has_any_upc, keepa_leads)
+        logger.info("PetEdge v4.1 complete: portal_skus=%d, has_upcs=%s, keepa_leads=%d", len(rows), has_any_upc, keepa_leads)
 
         if not args.skip_pipeline and (len(rows) > 0 or keepa_leads > 0):
             pipeline_cmds: List[List[str]] = []
