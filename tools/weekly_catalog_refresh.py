@@ -1,28 +1,28 @@
 #!/usr/bin/env python3
 """
-tools/weekly_catalog_refresh.py (v3.6 — Serialized Pipeline + Wawak/WeinersLtd + Midland Parked + 30 u/mo Fallback)
---------------------------------------------------------------------------------------------------------------------
+tools/weekly_catalog_refresh.py (v3.7 — .env Load + Word-Boundary BCI Shield + Finalized Guards + Hunter Lock Check)
+----------------------------------------------------------------------------------------------------------------------
 Weekly Catalog Refresh Scheduler & Overnight Automation Bootstrapper.
 Runs alongside master_orchestrator.py via:
   python3 -u tools/weekly_catalog_refresh.py & python -u master_orchestrator.py
 
-Upgrades in v3.6:
-- Passes `--skip-pipeline` to individual scrapers/ingestors and runs ONE clean serialized
-  downstream chain (`spapi_upc_matcher.py` -> `auto_cross_catalog_matcher_daemon.py --run-once`
-  -> `multipack_reverse_upc_hunter.py` -> `verify_catalog_match_integrity.py`
-  -> `push_full_backlog_to_sheet.py`) after the sweep completes.
-- Adds `scrape_wawak.py` and `scrape_weinersltd.py` to `SCRIPT_ARGS_MAP` and UPC hunter list.
-- Parks `scrape_midland_metal.py` in `SKIP_SCRIPTS` (pending approval) and drops legacy `Zoro`.
-- Aligns fallback thresholds to `30 u/mo`, `$2.50/u`, `$100.00/mo` pool so startup DB hygiene
-  doesn't prune valid v3.6 leads.
-- Preserves the full `2026.12.17` dict schema of `ip_blocklist.json`, all 217 BCI vendor IDs,
-  and `/proc` single-instance guards from v3.5.
+Upgrades in v3.7:
+- Loads `.env` at startup via `load_dotenv(ROOT_DIR / ".env", override=False)`.
+- Replaces SQL `LIKE '%{brand}%'` substring matching for BCI restrictions with normalized
+  word-boundary regex (`\b...\b`) in Python so valid BCI brands are never falsely flagged.
+- Protects `FINALIZED` deals inside `run_startup_db_hygiene()` from `BCI_RESTRICTED` and
+  `LOW_VELOCITY_PRUNED` updates.
+- Guards `multipack_reverse_upc_hunter.py` launch with `is_script_running()` to avoid
+  overlapping Keepa runs.
+- Preserves v3.6 serialized pipeline, `--skip-pipeline` workers, Wawak/WeinersLtd support,
+  Midland parked, 30 u/mo / $2.50 / $100 pool fallbacks, and 2026.12.17 IP blocklist schema.
 """
 import fcntl
 import glob
 import json
 import logging
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -32,15 +32,19 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Dict, List, Set, Tuple
 
+from dotenv import load_dotenv
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+load_dotenv(ROOT_DIR / ".env", override=False)
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] WeeklyCatalogRefresh: %(message)s",
 )
 logger = logging.getLogger("WeeklyCatalogRefresh")
-
-ROOT_DIR = Path(__file__).resolve().parent.parent
-if str(ROOT_DIR) not in sys.path:
-    sys.path.insert(0, str(ROOT_DIR))
 
 try:
     from config import MIN_MONTHLY_VELOCITY, MIN_MONTHLY_PROFIT_POOL, MIN_UNIT_NET_PROFIT
@@ -103,7 +107,7 @@ SKIP_SCRIPTS = {
     "scrape_contarmarket_deals.py",  # Superseded by import_contarmarket_catalog.py unless explicitly run
 }
 
-# Custom CLI arguments for v3.6+ scrapers (`--skip-pipeline` prevents redundant per-vendor sync storms)
+# Custom CLI arguments for v3.7+ scrapers (`--skip-pipeline` prevents redundant per-vendor sync storms)
 SCRIPT_ARGS_MAP: Dict[str, List[str]] = {
     "scrape_petedge.py": ["--max-items", "4000", "--skip-pipeline"],
     "scrape_fastenal_deals.py": ["--max-pages", "4", "--keepa-pages", "2", "--skip-pipeline"],
@@ -176,7 +180,8 @@ def run_startup_db_hygiene() -> None:
     """
     One-time startup cleanup:
     - Ensures `distributor_restricted_brands` exists and seeds BCI-restricted brand names/aliases.
-    - Marks matching active BCI deals as `BCI_RESTRICTED` and dead SKUs as `BCI_OOS_DISCONTINUED`.
+    - Marks matching active BCI deals as `BCI_RESTRICTED` using word-boundary regex matching
+      (never overwriting `FINALIZED` deals), and dead SKUs as `BCI_OOS_DISCONTINUED`.
     - Preserves `UNMAPPED (NEEDS CATALOG MATCH)` leads and all active catalog-backed distributors.
     - Purges legacy speculative/modeled vendor estimates.
     - Prunes any active lead below MIN_MONTHLY_VELOCITY (30 u/mo), MIN_UNIT_NET_PROFIT ($2.50/u),
@@ -218,16 +223,28 @@ def run_startup_db_hygiene() -> None:
             if col_name not in cols:
                 cur.execute(f"ALTER TABLE verified_deals ADD COLUMN {col_name} {col_type}")
 
+        # Word-boundary regex match for BCI restricted brands (never touches FINALIZED rows)
+        bci_patterns = [re.compile(rf"\b{re.escape(norm_brand(b))}\b") for _, b, _ in bci_seed_rows if norm_brand(b)]
+        bci_rows = cur.execute("""
+            SELECT asin, COALESCE(brand, ''), COALESCE(status, ''), COALESCE(notes, '')
+            FROM verified_deals
+            WHERE UPPER(COALESCE(vendor, '')) = 'BCI'
+              AND status != 'BCI_RESTRICTED'
+        """).fetchall()
+        bci_to_block = []
+        for asin, brand_val, status_val, notes_val in bci_rows:
+            if "FINALIZED" in str(status_val).upper() or "FINALIZED" in str(notes_val).upper():
+                continue
+            bn = norm_brand(brand_val)
+            if bn and any(pat.search(bn) for pat in bci_patterns):
+                bci_to_block.append((asin,))
         bci_blocked_cnt = 0
-        for _, b_name, _ in bci_seed_rows:
-            cur.execute("""
-                UPDATE verified_deals
-                SET status = 'BCI_RESTRICTED'
-                WHERE UPPER(COALESCE(vendor, '')) = 'BCI'
-                  AND UPPER(COALESCE(brand, '')) LIKE ?
-                  AND status != 'BCI_RESTRICTED'
-            """, (f"%{b_name}%",))
-            bci_blocked_cnt += cur.rowcount
+        if bci_to_block:
+            cur.executemany(
+                "UPDATE verified_deals SET status = 'BCI_RESTRICTED' WHERE asin = ?",
+                bci_to_block,
+            )
+            bci_blocked_cnt = len(bci_to_block)
 
         cur.execute("""
             UPDATE verified_deals
@@ -235,6 +252,7 @@ def run_startup_db_hygiene() -> None:
             WHERE UPPER(COALESCE(vendor, '')) = 'BCI'
               AND (asin IN ('B000Z3ODTG') OR UPPER(COALESCE(mpn, '')) IN ('02720', '1PB-470BL12'))
               AND status != 'BCI_OOS_DISCONTINUED'
+              AND UPPER(COALESCE(notes, '')) NOT LIKE '%FINALIZED%'
         """)
         bci_oos_cnt = cur.rowcount
 
@@ -255,6 +273,7 @@ def run_startup_db_hygiene() -> None:
             UPDATE verified_deals
             SET status = 'LOW_VELOCITY_PRUNED'
             WHERE status IN ('ACTIVE', 'QUALIFIED', 'READY_TO_BUY', 'READY FOR ORDER')
+              AND UPPER(COALESCE(notes, '')) NOT LIKE '%FINALIZED%'
               AND (
                   COALESCE(monthly_velocity, 0) < ?
                   OR COALESCE(net_profit, 0) < ?
@@ -591,7 +610,7 @@ def run_due_catalog_scripts() -> None:
 
     # 3. Multipack reverse UPC hunter
     upc_hunter = TOOLS_DIR / "multipack_reverse_upc_hunter.py"
-    if upc_hunter.exists():
+    if upc_hunter.exists() and not is_script_running("multipack_reverse_upc_hunter.py"):
         logger.info("Running multipack_reverse_upc_hunter.py across newly refreshed catalogs...")
         try:
             subprocess.run(
@@ -638,7 +657,7 @@ def main() -> None:
 
     try:
         logger.info(
-            "Weekly Catalog Refresh Scheduler v3.6 active (2026.12.17 dict schema + BCI shield + "
+            "Weekly Catalog Refresh Scheduler v3.7 active (2026.12.17 dict schema + BCI shield + "
             ">=%.0f u/mo & >=$%.0f/mo pool gate + Wawak/WeinersLtd + --skip-pipeline workers).",
             int(MIN_MONTHLY_VELOCITY),
             float(MIN_MONTHLY_PROFIT_POOL),
