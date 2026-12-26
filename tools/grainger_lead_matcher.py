@@ -1,23 +1,22 @@
 #!/usr/bin/env python3
 """
-tools/grainger_lead_matcher.py (v2.6 — Proxy Support + 13-Digit GTIN Fix + --skip-sheet)
-----------------------------------------------------------------------------------------
-Unified Grainger Industrial & MRO Catalog Matcher & Scraper:
-- Authenticates to Grainger (`grainger.com`) using universal `DISTRIBUTOR_USER` and
-  `DISTRIBUTOR_PASS` environment variables (with optional `GRAINGER_USER` / `GRAINGER_PASS`
-  fallback) in HTTP/1.1 Chromium with optional `RESIDENTIAL_PROXY` / `PLAYWRIGHT_PROXY`.
-- Harvests live MRO SKUs via XHR JSON interception + DOM cards, and persists them to
-  `grainger_parsed_cache.db`, `Grainger_Catalog.csv`, and `grainger_normalized.csv/.parquet`.
-- Consolidates fragmented `GRAINGER (<SKU>)` rows into unified `GRAINGER` and promotes legacy
-  `VERIFY_GRAINGER_CART` rows to `MANUAL_REVIEW`.
-- Matches verified Grainger catalog SKUs against `candidate_cache` and runs Keepa Reverse-MRO
-  discovery across core Grainger brands at inclusive distributor-tab thresholds (`>= 30 u/mo`,
-  `>= $2.50/u` net, `>= $100.00/mo` rotational pool), optionally syncing leads to Google Sheets.
+tools/grainger_lead_matcher.py (v2.7 — Word-Boundary is_blocked + Safe Upsert + --run-pipeline Gate)
+-----------------------------------------------------------------------------------------------------
+Upgrades in v2.7:
+- Fixes false-positive substring matching inside `is_blocked()` (matches exact brand or
+  word-boundary against `brand` only, never raw substring against `title`).
+- Replaces `INSERT OR IGNORE` / narrow conflict guards with safe `upsert_verified_deal_safe()`
+  preserving all terminal/audit statuses (`BLOCKED_IP_BRAND`, `REJECTED_*`, `FINALIZED`, etc.).
+- Gates downstream `auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py`
+  behind explicit `--run-pipeline` flag (prevents Keepa token contention).
+- Checks `GRAINGER_USER` / `GRAINGER_PASS` first before falling back to `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS`.
+- Adds `clean_title()` ingest hygiene and skips blocked Playwright crawl cleanly when `RESIDENTIAL_PROXY` is unset.
 """
 
 import argparse
 import csv
 import fcntl
+import html
 import json
 import logging
 import os
@@ -79,8 +78,6 @@ WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
 MATCHER_LOCK = Path("/tmp/grainger_lead_matcher.lock")
 
 BASE_URL = "https://www.grainger.com"
-DISTRIBUTOR_USER = (os.getenv("DISTRIBUTOR_USER") or os.getenv("GRAINGER_USER") or "").strip()
-DISTRIBUTOR_PASS = (os.getenv("DISTRIBUTOR_PASS") or os.getenv("GRAINGER_PASS") or "").strip()
 KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "").strip()
 
 WEBHOOK_URL = os.getenv(
@@ -90,6 +87,19 @@ WEBHOOK_URL = os.getenv(
         os.getenv("WEBHOOK_URL", ""),
     ),
 ).strip()
+
+PRESERVED_STATUSES = (
+    "REJECTED",
+    "REJECTED_BAD_COGS",
+    "REJECTED_PACK_AMBIGUOUS",
+    "BLOCKED_IP_BRAND",
+    "PO #1 FINALIZED",
+    "ZORO_PAUSED",
+    "PAUSED_VENDOR",
+    "LOW_VELOCITY_PRUNED",
+    "MANUAL_REVIEW",
+    "DISMISSED",
+)
 
 OUT_CSV = REPORTS_DIR / "grainger_verified_opportunities.csv"
 OUT_JSON = REPORTS_DIR / "grainger_verified_opportunities.json"
@@ -150,6 +160,27 @@ NOISE_TOKENS: Set[str] = {
     "SERIES", "PACK", "CASE", "SIZE", "TYPE", "GRADE", "CLASS",
     "16OZ", "32OZ", "12OZ", "24OZ", "10PK", "12PK", "24PK", "100PK",
 }
+
+
+def get_distributor_credentials():
+    """Vendor-specific GRAINGER_USER / PASS first, then shared DISTRIBUTOR_USER / PASS."""
+    def first(*names: str) -> str:
+        return next((v.strip().strip('"').strip("'") for n in names if (v := os.getenv(n))), "")
+
+    user = first("GRAINGER_USER", "GRAINGER_EMAIL")
+    pwd = first("GRAINGER_PASS", "GRAINGER_PASSWORD")
+    if not (user and pwd):
+        user = first("DISTRIBUTOR_USER", "DISTRIBUTOR_EMAIL")
+        pwd = first("DISTRIBUTOR_PASS", "DISTRIBUTOR_PASSWORD")
+    return user, pwd
+
+
+def clean_title(text: Any) -> str:
+    """Ingest hygiene: unescape HTML entities and strip glued shipping warnings."""
+    t = html.unescape(str(text or ""))
+    t = re.sub(r"May melt during shipment.*$", "", t, flags=re.IGNORECASE)
+    t = re.sub(r"Ships? (?:in|from) (?:cool|cold|refrigerated).*$", "", t, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", t).strip()
 
 
 def get_playwright_proxy() -> Optional[Dict[str, str]]:
@@ -248,11 +279,35 @@ def load_blocked_brands() -> Set[str]:
 
 
 def is_blocked(brand: str, title: str, blocked: Set[str]) -> bool:
+    """v2.7: Exact brand or word-boundary match on brand only (no false-positive title substrings)."""
     b_up = (brand or "").strip().upper()
-    t_up = (title or "").strip().upper()
     if not b_up or b_up in ("GRAINGER", "UNKNOWN", "GENERIC", "NA") or b_up in blocked:
         return True
-    return any(b and len(b) >= 4 and (b == b_up or b in t_up) for b in blocked)
+    return any(
+        b and len(b) >= 4 and (b == b_up or re.search(rf"\b{re.escape(b)}\b", b_up))
+        for b in blocked
+    )
+
+
+def upsert_verified_deal_safe(conn: sqlite3.Connection, row: Dict[str, Any]) -> int:
+    """v2.7: Safe upsert that never revives rejected, IP-blocked, or finalized rows."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(verified_deals)").fetchall()}
+    if not cols or not row.get("asin"):
+        return 0
+    row["updated_at"] = datetime.now(timezone.utc).isoformat()
+    use_cols = [c for c in row if c in cols]
+    if "asin" not in use_cols:
+        return 0
+    sets = ",".join(f"{c}=excluded.{c}" for c in use_cols if c != "asin")
+    preserved_sql = ", ".join(f"'{s}'" for s in PRESERVED_STATUSES)
+    cur = conn.execute(
+        f"INSERT INTO verified_deals ({','.join(use_cols)}) VALUES ({','.join('?' for _ in use_cols)}) "
+        f"ON CONFLICT(asin) DO UPDATE SET {sets} "
+        f"WHERE verified_deals.status NOT IN ({preserved_sql}) "
+        f"AND UPPER(COALESCE(verified_deals.notes, '')) NOT LIKE '%FINALIZED%'",
+        [row[c] for c in use_cols],
+    )
+    return cur.rowcount
 
 
 def extract_grainger_json_items(payload: Any, blocked: Set[str]) -> List[Dict[str, Any]]:
@@ -298,7 +353,7 @@ def extract_grainger_json_items(payload: Any, blocked: Set[str]) -> List[Dict[st
             item_num = clean_alnum(item_num_raw)
             mpn = str(mpn_raw or item_num).strip().upper()
             mpn_alnum = clean_alnum(mpn)
-            title = re.sub(r"\s+", " ", str(title_raw)).strip()
+            title = clean_title(title_raw)
             brand = str(
                 node.get("brand")
                 or node.get("brandName")
@@ -351,6 +406,14 @@ def extract_grainger_json_items(payload: Any, blocked: Set[str]) -> List[Dict[st
 def harvest_grainger_portal_and_persist(blocked: Set[str], max_pages: int = 4) -> List[Dict[str, Any]]:
     records_by_key: Dict[str, Dict[str, Any]] = {}
     proxy_cfg = get_playwright_proxy()
+    if not proxy_cfg and os.getenv("FORCE_NO_PROXY_SCRAPE", "0") != "1":
+        logger.info(
+            "Skipping Grainger Playwright portal crawl: RESIDENTIAL_PROXY is not set. "
+            "Proceeding to catalog matching & Keepa MRO discovery."
+        )
+        return []
+
+    dist_user, dist_pass = get_distributor_credentials()
     if proxy_cfg:
         logger.info("Using Playwright proxy: %s", proxy_cfg["server"])
 
@@ -403,9 +466,9 @@ def harvest_grainger_portal_and_persist(blocked: Set[str], max_pages: int = 4) -
             except Exception:
                 pass
 
-            if DISTRIBUTOR_USER and DISTRIBUTOR_PASS:
+            if dist_user and dist_pass:
                 try:
-                    logger.info("Authenticating to Grainger B2B portal as %s...", DISTRIBUTOR_USER)
+                    logger.info("Authenticating to Grainger B2B portal as %s...", dist_user)
                     page.goto(f"{BASE_URL}/login", timeout=30000, wait_until="domcontentloaded")
                     page.wait_for_timeout(1500)
                     user_el = page.locator(
@@ -413,8 +476,8 @@ def harvest_grainger_portal_and_persist(blocked: Set[str], max_pages: int = 4) -
                     ).first
                     pass_el = page.locator("input[type='password']").first
                     if user_el.count() > 0 and pass_el.count() > 0:
-                        user_el.fill(DISTRIBUTOR_USER)
-                        pass_el.fill(DISTRIBUTOR_PASS)
+                        user_el.fill(dist_user)
+                        pass_el.fill(dist_pass)
                         pass_el.press("Enter")
                         page.wait_for_timeout(3500)
                         logger.info("Grainger login submitted; current URL: %s", page.url)
@@ -452,7 +515,7 @@ def harvest_grainger_portal_and_persist(blocked: Set[str], max_pages: int = 4) -
                             m_price = re.search(r"\$(\d[\d,]*\.\d{2})", txt)
                             t_el = card.select_one("a[href*='/product/'], h2, h3, .product-title")
                             if mpn_alnum and m_price and t_el:
-                                title = t_el.get_text(" ", strip=True)
+                                title = clean_title(t_el.get_text(" ", strip=True))
                                 brand = title.split()[0] if title else ""
                                 price = safe_float(m_price.group(1))
                                 if (
@@ -502,7 +565,9 @@ def harvest_grainger_portal_and_persist(blocked: Set[str], max_pages: int = 4) -
         dfs = [df_new]
         if GRAINGER_NORM_PQ.exists():
             try:
-                dfs.append(pd.read_parquet(GRAINGER_NORM_PQ))
+                old_df = pd.read_parquet(GRAINGER_NORM_PQ)
+                if "mpn_clean" in old_df.columns:
+                    dfs.append(old_df)
             except Exception:
                 pass
         df = pd.concat(dfs, ignore_index=True).drop_duplicates(
@@ -625,7 +690,7 @@ def load_clean_grainger_index() -> Dict[str, List[dict]]:
         item_num = clean_alnum(rec.get("item_number"))
         mpn_clean = clean_alnum(rec.get("mpn"))
         brand_raw = str(rec.get("brand") or "").strip().upper()
-        desc = str(rec.get("description") or "").strip()
+        desc = clean_title(rec.get("description") or "")
         cost = safe_float(rec.get("wholesale_cost") or rec.get("unit_cost"))
 
         if not is_valid_mpn(mpn_clean) or cost <= 0.25:
@@ -772,7 +837,7 @@ def run_grainger_keepa_finder(blocked: Set[str], pages: int = 2) -> int:
         for prod in (payload.get("products") or []):
             asin = str(prod.get("asin") or "").strip().upper()
             brand = str(prod.get("brand") or "").strip()
-            title = str(prod.get("title") or "").strip()
+            title = clean_title(prod.get("title") or "")
             if len(asin) != 10 or not title or is_blocked(brand, title, blocked):
                 continue
             seen.add(asin)
@@ -864,18 +929,10 @@ def run_grainger_keepa_finder(blocked: Set[str], pages: int = 2) -> int:
     SEEN_ASINS_FILE.write_text(json.dumps(sorted(seen), indent=2), encoding="utf-8")
     if qualified and os.path.exists(DB_PATH):
         conn = get_main_db()
-        cur = conn.cursor()
-        cols = {r[1] for r in cur.execute("PRAGMA table_info(verified_deals)").fetchall()}
         now_iso = datetime.now(timezone.utc).isoformat()
         for item in qualified:
             row_map = {**item, "roi_percent": item["roi_pct"], "created_at": now_iso, "updated_at": now_iso}
-            use_cols = [c for c in cols if c in row_map]
-            col_sql = ", ".join(use_cols)
-            q_sql = ", ".join("?" for _ in use_cols)
-            cur.execute(
-                f"INSERT OR IGNORE INTO verified_deals ({col_sql}) VALUES ({q_sql})",
-                [row_map[c] for c in use_cols],
-            )
+            upsert_verified_deal_safe(conn, row_map)
         conn.commit()
         conn.close()
 
@@ -920,7 +977,7 @@ def post_grainger_leads(leads: List[Dict[str, Any]]) -> None:
             pass
 
 
-def run_grainger_matcher(skip_sheet: bool = False) -> int:
+def run_grainger_matcher(skip_sheet: bool = False, run_pipeline: bool = False) -> int:
     lock_fp = open(MATCHER_LOCK, "w")
     try:
         fcntl.flock(lock_fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -991,10 +1048,10 @@ def run_grainger_matcher(skip_sheet: bool = False) -> int:
 
                 brand = str(row["brand"] or "").strip()
                 brand_up = brand.upper()
-                if not brand_up or brand_up in blocked_brands:
+                if not brand_up or is_blocked(brand_up, "", blocked_brands):
                     continue
 
-                title = str(row["title"] or "").strip()
+                title = clean_title(row["title"] or "")
                 bb = float(row["buy_box"] or 0.0)
                 amz_pack = max(1, int(float(row["amz_pack"] or 1)))
                 ref_pct = float(row["referral_pct"] or 0.15)
@@ -1075,33 +1132,26 @@ def run_grainger_matcher(skip_sheet: bool = False) -> int:
                     f"Your Pool ${your_pool:.2f}/mo | {gate_suffix}"
                 )
 
-                cur.execute("""
-                    INSERT INTO verified_deals (
-                        asin, title, brand, vendor, confidence_tier, sales_rank,
-                        monthly_velocity, monthly_profit_pool, buy_box_price,
-                        wholesale_cost, max_allowable_buy_cost, net_profit,
-                        roi_pct, roi_percent, notes, direct_url, status, updated_at
-                    ) VALUES (?, ?, ?, 'GRAINGER', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(asin) DO UPDATE SET
-                        vendor = 'GRAINGER',
-                        wholesale_cost = excluded.wholesale_cost,
-                        max_allowable_buy_cost = excluded.max_allowable_buy_cost,
-                        buy_box_price = excluded.buy_box_price,
-                        net_profit = excluded.net_profit,
-                        roi_pct = excluded.roi_pct,
-                        roi_percent = excluded.roi_percent,
-                        sales_rank = COALESCE(NULLIF(excluded.sales_rank, 0), verified_deals.sales_rank),
-                        monthly_velocity = MAX(excluded.monthly_velocity, COALESCE(verified_deals.monthly_velocity, 0)),
-                        monthly_profit_pool = excluded.monthly_profit_pool,
-                        notes = excluded.notes,
-                        direct_url = excluded.direct_url,
-                        status = CASE WHEN verified_deals.status = 'REJECTED' THEN 'REJECTED' ELSE excluded.status END,
-                        updated_at = excluded.updated_at
-                """, (
-                    asin, title[:180], brand, "[VERIFIED 95%+]", rank,
-                    vel, monthly_pool, bb, cogs, cogs,
-                    net_profit, roi_pct, roi_pct, notes, direct_url, deal_status, now_iso,
-                ))
+                upsert_verified_deal_safe(conn, {
+                    "asin": asin,
+                    "title": title[:180],
+                    "brand": brand,
+                    "vendor": "GRAINGER",
+                    "confidence_tier": "[VERIFIED 95%+]",
+                    "sales_rank": rank,
+                    "monthly_velocity": vel,
+                    "monthly_profit_pool": monthly_pool,
+                    "buy_box_price": bb,
+                    "wholesale_cost": cogs,
+                    "max_allowable_buy_cost": cogs,
+                    "net_profit": net_profit,
+                    "roi_pct": roi_pct,
+                    "roi_percent": roi_pct,
+                    "notes": notes,
+                    "direct_url": direct_url,
+                    "status": deal_status,
+                    "updated_at": now_iso,
+                })
                 exported_rows.append({
                     "asin": asin,
                     "brand": brand,
@@ -1157,7 +1207,7 @@ def run_grainger_matcher(skip_sheet: bool = False) -> int:
                 keepa_leads,
             )
 
-        if portal_rows or keepa_leads > 0:
+        if run_pipeline and (portal_rows or keepa_leads > 0):
             cmds = [
                 [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
             ]
@@ -1185,7 +1235,7 @@ def run_grainger_matcher(skip_sheet: bool = False) -> int:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Unified Grainger Industrial & MRO Catalog Matcher + Scraper v2.6"
+        description="Unified Grainger Industrial & MRO Catalog Matcher + Scraper v2.7"
     )
     parser.add_argument(
         "--once",
@@ -1199,13 +1249,18 @@ def main() -> None:
         action="store_true",
         help="Skip pushing leads to Google Sheets webhook and backlog sync",
     )
+    parser.add_argument(
+        "--run-pipeline",
+        action="store_true",
+        help="Explicitly trigger downstream auto_cross_catalog_matcher_daemon.py and sheet backlog push",
+    )
     args = parser.parse_args()
 
-    run_grainger_matcher(skip_sheet=args.skip_sheet)
+    run_grainger_matcher(skip_sheet=args.skip_sheet, run_pipeline=args.run_pipeline)
     if not args.once:
         while True:
             time.sleep(86400)
-            run_grainger_matcher(skip_sheet=args.skip_sheet)
+            run_grainger_matcher(skip_sheet=args.skip_sheet, run_pipeline=args.run_pipeline)
 
 
 if __name__ == "__main__":
