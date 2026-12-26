@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
 """
-tools/scrape_marlo_beauty.py (v3.6 — MPN-First + 15% COGS Guard + Smart SP-API Hook + No Dup Parquet)
------------------------------------------------------------------------------------------------------
-- Authenticates to Marlo Beauty Supply (`marlobeauty.com`) using universal `DISTRIBUTOR_USER` and
-  `DISTRIBUTOR_PASS` environment variables (with optional `MARLO_USER` / `MARLO_PASS` / `MARLO_COOKIE` fallback).
-- Routes `requests.Session` and Playwright through `RESIDENTIAL_PROXY` if set (runs directly from
-  Railway when unset).
-- Policy aligned with v3.3 matcher & v20.86 sheet pusher:
-  * UPC is a BONUS (`[HAS UPC]`), NOT a requirement for Marlo Beauty — rows pass via MPN/SKU (`[ORDER BY MPN]`).
-  * Hard `COGS / Buy Box >= 15%` guard routes sub-15% anomalies to `QUARANTINED_PACK_CHECK`.
-- Ingest Hygiene: runs `clean_title()` (`html.unescape()` + shipping-warning stripping) and
-  normalizes `0`-prefixed 13-digit EANs to 12-digit UPC-A.
-- Exports canonical `Marlo_Beauty_Catalog.csv` and `indexed/marlo_beauty_normalized.csv/.parquet`
-  (no longer writes duplicate `marlo_normalized.parquet`).
-- Automatically chains `spapi_upc_matcher.py` ONLY when UPCs exist, then
-  `auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py`.
+tools/scrape_marlo_beauty.py (v3.7 — Safe Upsert + Word-Boundary Blocklist + --run-pipeline Gate)
+--------------------------------------------------------------------------------------------------
+Upgrades in v3.7:
+- Replaces `INSERT OR REPLACE INTO verified_deals` with `upsert_verified_deal_safe()`
+  preserving terminal/audit statuses (`BLOCKED_IP_BRAND`, `REJECTED_*`, `FINALIZED`, etc.).
+- Fixes `is_blocked()` to use exact brand or word-boundary regex match on normalized brand only
+  (removes raw substring matching against `title` to avoid false-positive drops).
+- Gates downstream `spapi_upc_matcher.py`, `auto_cross_catalog_matcher_daemon.py`, and
+  `push_full_backlog_to_sheet.py` behind explicit `--run-pipeline` flag.
+- Checks vendor-specific `MARLO_USER` / `MARLO_PASS` first before falling back to
+  shared `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS`.
+- Guards Parquet merge against legacy rows missing `sku` / `title` columns.
+- Preserves v3.6 MPN-first `order_method`, `COGS / Buy Box >= 15%` guard, `clean_title()`,
+  13->12 EAN->UPC normalization, `MARLO_COOKIE`, and `RESIDENTIAL_PROXY` support.
 """
 
 import argparse
@@ -32,7 +31,7 @@ import time
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote_plus, urljoin, urlparse
 
 import pandas as pd
@@ -82,18 +81,6 @@ SCRAPER_LOCK = Path("/tmp/scrape_marlo_beauty.lock")
 WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
 
 BASE_URL = "https://www.marlobeauty.com"
-DISTRIBUTOR_USER = (
-    os.getenv("DISTRIBUTOR_USER")
-    or os.getenv("MARLO_USER")
-    or os.getenv("MARLO_EMAIL")
-    or ""
-).strip().strip('"').strip("'")
-DISTRIBUTOR_PASS = (
-    os.getenv("DISTRIBUTOR_PASS")
-    or os.getenv("MARLO_PASS")
-    or os.getenv("MARLO_PASSWORD")
-    or ""
-).strip().strip('"').strip("'")
 MARLO_COOKIE = (os.getenv("MARLO_COOKIE") or "").strip().strip('"').strip("'")
 KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "").strip()
 
@@ -107,6 +94,19 @@ WEBHOOK_URL = os.getenv(
         ),
     ),
 ).strip()
+
+PRESERVED_STATUSES: Tuple[str, ...] = (
+    "REJECTED",
+    "REJECTED_BAD_COGS",
+    "REJECTED_PACK_AMBIGUOUS",
+    "BLOCKED_IP_BRAND",
+    "PO #1 FINALIZED",
+    "ZORO_PAUSED",
+    "PAUSED_VENDOR",
+    "LOW_VELOCITY_PRUNED",
+    "MANUAL_REVIEW",
+    "DISMISSED",
+)
 
 CATEGORY_URLS = [
     f"{BASE_URL}/hair/shampoo-conditioner",
@@ -179,6 +179,19 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+
+def get_distributor_credentials() -> Tuple[str, str]:
+    """Vendor-specific MARLO_USER / PASS first, then shared DISTRIBUTOR_USER / PASS."""
+    def first(*names: str) -> str:
+        return next((v.strip().strip('"').strip("'") for n in names if (v := os.getenv(n))), "")
+
+    user = first("MARLO_USER", "MARLO_EMAIL")
+    pwd = first("MARLO_PASS", "MARLO_PASSWORD")
+    if not (user and pwd):
+        user = first("DISTRIBUTOR_USER", "DISTRIBUTOR_EMAIL")
+        pwd = first("DISTRIBUTOR_PASS", "DISTRIBUTOR_PASSWORD")
+    return user, pwd
 
 
 def clean_title(text: Any) -> str:
@@ -259,14 +272,35 @@ def load_blocked_brands() -> Set[str]:
 
 
 def is_blocked(brand: str, title: str, blocked: Set[str]) -> bool:
+    """v3.7: Exact brand or word-boundary regex match on normalized brand only."""
     b = norm_brand(brand)
-    t = norm_brand(title)
     if not b or b in ("MARLO", "MARLO BEAUTY", VENDOR_NAME, "UNKNOWN", "GENERIC", "NA") or b in blocked:
         return True
-    for blk in blocked:
-        if len(blk) >= 5 and (b == blk or b.startswith(blk + " ") or (" " + blk) in b or (" " + blk + " ") in f" {t} "):
-            return True
-    return False
+    return any(
+        len(blk) >= 4 and (b == blk or re.search(rf"\b{re.escape(blk)}\b", b))
+        for blk in blocked
+    )
+
+
+def upsert_verified_deal_safe(conn: sqlite3.Connection, row: Dict[str, Any]) -> int:
+    """v3.7: Safe upsert that never revives rejected, IP-blocked, or finalized rows."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(verified_deals)").fetchall()}
+    if not cols or not row.get("asin"):
+        return 0
+    row["updated_at"] = datetime.now(timezone.utc).isoformat()
+    use_cols = [c for c in row if c in cols]
+    if "asin" not in use_cols:
+        return 0
+    sets = ",".join(f"{c}=excluded.{c}" for c in use_cols if c != "asin")
+    preserved_sql = ", ".join(f"'{s}'" for s in PRESERVED_STATUSES)
+    cur = conn.execute(
+        f"INSERT INTO verified_deals ({','.join(use_cols)}) VALUES ({','.join('?' for _ in use_cols)}) "
+        f"ON CONFLICT(asin) DO UPDATE SET {sets} "
+        f"WHERE verified_deals.status NOT IN ({preserved_sql}) "
+        f"AND UPPER(COALESCE(verified_deals.notes, '')) NOT LIKE '%FINALIZED%'",
+        [row[c] for c in use_cols],
+    )
+    return cur.rowcount
 
 
 def normalize_upc(val: Any) -> str:
@@ -340,10 +374,11 @@ def create_authenticated_marlo_session() -> requests.Session:
         if is_session_authenticated(sess):
             logger.info("Authenticated Marlo Beauty session via MARLO_COOKIE.")
             return sess
-        logger.warning("MARLO_COOKIE expired or invalid — falling back to DISTRIBUTOR_USER / DISTRIBUTOR_PASS login...")
+        logger.warning("MARLO_COOKIE expired or invalid — falling back to MARLO_USER / DISTRIBUTOR_USER login...")
 
-    if not DISTRIBUTOR_USER or not DISTRIBUTOR_PASS:
-        logger.warning("DISTRIBUTOR_USER / DISTRIBUTOR_PASS not set; continuing with public session + Keepa discovery.")
+    dist_user, dist_pass = get_distributor_credentials()
+    if not dist_user or not dist_pass:
+        logger.warning("MARLO_USER / DISTRIBUTOR_USER not set; continuing with public session + Keepa discovery.")
         return sess
 
     try:
@@ -353,7 +388,7 @@ def create_authenticated_marlo_session() -> requests.Session:
         return sess
 
     try:
-        logger.info(f"Attempting headless Playwright B2B login (HTTP/1.1 mode) as {DISTRIBUTOR_USER} at {BASE_URL}/login.php...")
+        logger.info(f"Attempting headless Playwright B2B login (HTTP/1.1 mode) as {dist_user} at {BASE_URL}/login.php...")
         with sync_playwright() as p:
             launch_kwargs: Dict[str, Any] = {
                 "headless": True,
@@ -386,8 +421,8 @@ def create_authenticated_marlo_session() -> requests.Session:
             ).first
 
             if email_loc.count() > 0 and pass_loc.count() > 0:
-                email_loc.fill(DISTRIBUTOR_USER, timeout=12000)
-                pass_loc.fill(DISTRIBUTOR_PASS, timeout=12000)
+                email_loc.fill(dist_user, timeout=12000)
+                pass_loc.fill(dist_pass, timeout=12000)
                 submit_btn = page.locator(
                     "input[type='submit']:visible, button[type='submit']:visible, button:has-text('Sign in'):visible, button:has-text('Log in'):visible"
                 ).first
@@ -405,7 +440,7 @@ def create_authenticated_marlo_session() -> requests.Session:
             browser.close()
 
             if ("login.php" not in curr_url and ("sign out" in html_low or "log out" in html_low or "account.php" in html_low)) or is_session_authenticated(sess):
-                logger.info(f"Authenticated Marlo Beauty B2B session for {DISTRIBUTOR_USER}.")
+                logger.info(f"Authenticated Marlo Beauty B2B session for {dist_user}.")
             else:
                 logger.warning("Marlo Beauty login did not confirm sign-out token; continuing with collected cookies.")
     except Exception as exc:
@@ -781,11 +816,9 @@ def run_marlo_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float], 
         conn = sqlite3.connect(DB_PATH, timeout=60.0)
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA busy_timeout = 60000")
-        cur = conn.cursor()
-        cols = {r[1] for r in cur.execute("PRAGMA table_info(verified_deals)").fetchall()}
         now_iso = datetime.now(timezone.utc).isoformat()
         for item in qualified:
-            row_map = {
+            upsert_verified_deal_safe(conn, {
                 "asin": item["asin"],
                 "title": item["title"],
                 "brand": item["brand"],
@@ -806,14 +839,7 @@ def run_marlo_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float], 
                 "status": item["status"],
                 "created_at": now_iso,
                 "updated_at": now_iso,
-            }
-            use_cols = [c for c in cols if c in row_map]
-            col_sql = ", ".join(use_cols)
-            q_sql = ", ".join("?" for _ in use_cols)
-            cur.execute(
-                f"INSERT OR REPLACE INTO verified_deals ({col_sql}) VALUES ({q_sql})",
-                [row_map[c] for c in use_cols],
-            )
+            })
         conn.commit()
         conn.close()
 
@@ -831,8 +857,9 @@ def run_marlo_beauty_ingestion(
     inbound_per_unit: float = 0.35,
     dry_run: bool = False,
     skip_pipeline: bool = False,
+    run_pipeline: bool = False,
 ) -> int:
-    logger.info("Starting authenticated full-catalog Marlo Beauty Supply scrape (v3.6)...")
+    logger.info("Starting authenticated full-catalog Marlo Beauty Supply scrape (v3.7)...")
     blocked = load_blocked_brands()
     session = create_authenticated_marlo_session()
 
@@ -878,7 +905,9 @@ def run_marlo_beauty_ingestion(
         dfs = [df_new]
         if NORM_PQ.exists():
             try:
-                dfs.append(pd.read_parquet(NORM_PQ))
+                old_df = pd.read_parquet(NORM_PQ)
+                if "sku" in old_df.columns and "title" in old_df.columns:
+                    dfs.append(old_df)
             except Exception:
                 pass
         df = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["sku", "title"], keep="first")
@@ -920,9 +949,9 @@ def run_marlo_beauty_ingestion(
             catalog_lookup[r["clean_mpn"]] = float(r["unit_cost"])
 
     keepa_leads = run_marlo_keepa_finder(blocked, catalog_lookup, pages=keepa_pages) if (not dry_run and not skip_pipeline) else 0
-    logger.info("Marlo Beauty v3.6 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
+    logger.info("Marlo Beauty v3.7 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
 
-    if not dry_run and not skip_pipeline and (len(rows) > 0 or keepa_leads > 0):
+    if run_pipeline and not dry_run and not skip_pipeline and (len(rows) > 0 or keepa_leads > 0):
         pipeline_cmds: List[List[str]] = []
         if has_any_upc:
             pipeline_cmds.append([
@@ -943,13 +972,14 @@ def run_marlo_beauty_ingestion(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Authenticated Marlo Beauty Supply Catalog Scraper (v3.6)")
+    parser = argparse.ArgumentParser(description="Authenticated Marlo Beauty Supply Catalog Scraper (v3.7)")
     parser.add_argument("--max-items", type=int, default=15000)
     parser.add_argument("--max-pages", type=int, default=6)
     parser.add_argument("--keepa-pages", type=int, default=3)
     parser.add_argument("--inbound-per-unit", type=float, default=0.35)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape/enqueue (skip Keepa/matcher/sheet sync)")
+    parser.add_argument("--run-pipeline", action="store_true", help="Explicitly run SP-API UPC matcher, daemon, and Google Sheets sync")
     args = parser.parse_args()
 
     lock_fp = open(SCRAPER_LOCK, "w")
@@ -968,6 +998,7 @@ def main() -> None:
             inbound_per_unit=args.inbound_per_unit,
             dry_run=args.dry_run,
             skip_pipeline=args.skip_pipeline,
+            run_pipeline=args.run_pipeline,
         )
     finally:
         try:
