@@ -1,23 +1,17 @@
 #!/usr/bin/env python3
 """
-tools/ingest_affirma_catalog.py (v3.7 — Resilient Google Sheets CSV Fetch + Local Fallback + MPN-First + 15% COGS Guard)
-------------------------------------------------------------------------------------------------------------------------
-Fetches the latest Affirma Distributors Stock Sheet directly from Google Sheets CSV export
-with multi-endpoint fallback (`export?format=csv&gid=0` -> `export?format=csv` -> `gviz/tq?tqx=out:csv`
--> local cached CSV), preventing HTTP 400 redirect crashes.
-
-Applies Affirma's volume discount tiers plus their $1.00/unit direct FBA prep & ship fee:
-- $3,000+  -> 3% off + $1.00/unit FBA prep/ship
-- $5,000+  -> 4% off + $1.00/unit FBA prep/ship
-- $10,000+ -> 5% off + $1.00/unit FBA prep/ship
-- $15,000+ -> 7% off + $1.00/unit FBA prep/ship
-- $20,000+ -> 9% off + $1.00/unit FBA prep/ship
-
-v3.7 Upgrades:
-- Fixes HTTP 400 Bad Request on `doc-*-sheets.googleusercontent.com/export/...` redirects via
-  `fetch_affirma_csv()` (browser headers + gid-less export fallback + gviz CSV fallback + local CSV fallback).
-- Preserves v3.6 `order_method` (`HAS_UPC` vs `ORDER_BY_MPN`), hard `COGS / Buy Box >= 15%` guard,
-  `raw_upc` + direct-ASIN backfill, and smart SP-API hook.
+tools/ingest_affirma_catalog.py (v3.8 — Safe Upsert + Word-Boundary Blocklist + --run-pipeline Gate)
+-----------------------------------------------------------------------------------------------------
+Upgrades in v3.8:
+- Replaces `INSERT OR REPLACE INTO verified_deals` with `upsert_verified_deal_safe()`
+  preserving terminal/audit statuses (`BLOCKED_IP_BRAND`, `REJECTED_*`, `FINALIZED`, etc.).
+- Gates downstream `spapi_upc_matcher.py`, `auto_cross_catalog_matcher_daemon.py`,
+  `push_full_backlog_to_sheet.py`, and `multipack_reverse_upc_hunter.py` behind explicit
+  `--run-pipeline` flag (prevents Keepa token contention).
+- Fixes `is_brand_restricted()` to use exact brand or word-boundary match instead of raw substring.
+- Guards Parquet merge against legacy rows missing `mpn_clean` / `upc` columns.
+- Preserves v3.7 resilient multi-endpoint Google Sheets CSV fetch + local fallback,
+  volume discount tiers + $1.00/unit FBA prep fee, `order_method`, and 15% COGS guard.
 """
 
 import argparse
@@ -94,6 +88,19 @@ FETCH_HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 
+PRESERVED_STATUSES: Tuple[str, ...] = (
+    "REJECTED",
+    "REJECTED_BAD_COGS",
+    "REJECTED_PACK_AMBIGUOUS",
+    "BLOCKED_IP_BRAND",
+    "PO #1 FINALIZED",
+    "ZORO_PAUSED",
+    "PAUSED_VENDOR",
+    "LOW_VELOCITY_PRUNED",
+    "MANUAL_REVIEW",
+    "DISMISSED",
+)
+
 AFFIRMA_FBA_FEE_PER_UNIT = 1.00
 
 VOLUME_TIERS: List[Tuple[float, float]] = [
@@ -119,7 +126,7 @@ MPN_CANDIDATE_RE = re.compile(r"\b([A-Z0-9]{2,6}[-]?[A-Z0-9]{3,10})\b")
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] AffirmaIngest: %(message)s"
+    format="%(asctime)s [%(levelname)s] AffirmaIngest: %(message)s",
 )
 logger = logging.getLogger("AffirmaIngest")
 
@@ -207,15 +214,37 @@ def load_blocked_brands() -> Set[str]:
 
 
 def is_brand_restricted(brand: str, blocked_brands: Set[str]) -> bool:
+    """v3.8: Exact brand or word-boundary match on normalized brand only."""
     b = norm_upper(brand)
     if not b or len(b) < 2:
         return False
     if b in blocked_brands:
         return True
-    for restricted in blocked_brands:
-        if len(restricted) >= 5 and (b == restricted or b.startswith(restricted + " ") or (" " + restricted) in b):
-            return True
-    return False
+    return any(
+        len(restricted) >= 4 and (b == restricted or re.search(rf"\b{re.escape(restricted)}\b", b))
+        for restricted in blocked_brands
+    )
+
+
+def upsert_verified_deal_safe(conn: sqlite3.Connection, row: Dict[str, Any]) -> int:
+    """v3.8: Safe upsert that never revives rejected, IP-blocked, or finalized rows."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(verified_deals)").fetchall()}
+    if not cols or not row.get("asin"):
+        return 0
+    row["updated_at"] = datetime.now(timezone.utc).isoformat()
+    use_cols = [c for c in row if c in cols]
+    if "asin" not in use_cols:
+        return 0
+    sets = ",".join(f"{c}=excluded.{c}" for c in use_cols if c != "asin")
+    preserved_sql = ", ".join(f"'{s}'" for s in PRESERVED_STATUSES)
+    cur = conn.execute(
+        f"INSERT INTO verified_deals ({','.join(use_cols)}) VALUES ({','.join('?' for _ in use_cols)}) "
+        f"ON CONFLICT(asin) DO UPDATE SET {sets} "
+        f"WHERE verified_deals.status NOT IN ({preserved_sql}) "
+        f"AND UPPER(COALESCE(verified_deals.notes, '')) NOT LIKE '%FINALIZED%'",
+        [row[c] for c in use_cols],
+    )
+    return cur.rowcount
 
 
 def infer_brand(title: str) -> str:
@@ -439,11 +468,7 @@ def score_direct_asins_from_cache(records: List[Dict[str, Any]], blocked_brands:
             "created_at": now_iso,
             "updated_at": now_iso,
         }
-        use_cols = [c for c in vd_cols if c in row_map]
-        cur.execute(
-            f"INSERT OR REPLACE INTO verified_deals ({','.join(use_cols)}) VALUES ({','.join('?' for _ in use_cols)})",
-            [row_map[c] for c in use_cols],
-        )
+        upsert_verified_deal_safe(conn, row_map)
 
     conn.commit()
     conn.close()
@@ -455,8 +480,9 @@ def score_direct_asins_from_cache(records: List[Dict[str, Any]], blocked_brands:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Affirma Distributors Stock Sheet Ingestor v3.7")
+    parser = argparse.ArgumentParser(description="Affirma Distributors Stock Sheet Ingestor v3.8")
     parser.add_argument("--skip-pipeline", action="store_true", help="Only ingest/enqueue (skip matcher & sheet sync)")
+    parser.add_argument("--run-pipeline", action="store_true", help="Explicitly run SP-API UPC matcher, daemon, and sheet backlog push")
     parser.add_argument("--run-upc-hunter", action="store_true", help="Chain multipack_reverse_upc_hunter.py --vendors Affirma")
     args = parser.parse_args()
 
@@ -573,7 +599,9 @@ def main() -> None:
             dfs = [df_new]
             if NORM_PQ.exists():
                 try:
-                    dfs.append(pd.read_parquet(NORM_PQ))
+                    old_df = pd.read_parquet(NORM_PQ)
+                    if "mpn_clean" in old_df.columns and "upc" in old_df.columns:
+                        dfs.append(old_df)
                 except Exception:
                     pass
             df = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["mpn_clean", "title"], keep="first")
@@ -594,7 +622,7 @@ def main() -> None:
                 f"has_upcs={has_any_upc} | filtered {skipped_ip} restricted-brand rows)."
             )
 
-            if not args.skip_pipeline:
+            if args.run_pipeline and not args.skip_pipeline:
                 pipeline_cmds: List[List[str]] = []
                 if has_any_upc:
                     pipeline_cmds.append([
@@ -611,7 +639,7 @@ def main() -> None:
                     if Path(cmd[1]).exists():
                         subprocess.run(cmd, check=False)
 
-        if args.run_upc_hunter and out_rows and not args.skip_pipeline:
+        if args.run_upc_hunter and args.run_pipeline and out_rows and not args.skip_pipeline:
             hunter_script = ROOT_DIR / "tools" / "multipack_reverse_upc_hunter.py"
             if hunter_script.exists():
                 subprocess.run([sys.executable, str(hunter_script), "--vendors", "Affirma"], check=False)
