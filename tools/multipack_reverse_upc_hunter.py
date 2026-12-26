@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
 """
-tools/multipack_reverse_upc_hunter.py (v4.0 - Low-Competition Multipack Finder)
-
+tools/multipack_reverse_upc_hunter.py (v4.1 — Word-Boundary Blocklist + Safe Upsert + Keepa Priority)
+-----------------------------------------------------------------------------------------------------
 1. UPC lookup      : find the Amazon listings for each catalog item.
 2. Family expansion: pull sibling pack sizes (same flavor/color/size) from the variation parent.
 3. Screen          : true pack cost, Amazon out of stock, few new offers.
 4. Verify          : finalists only, fetch live offers and count real FBA sellers.
 Output: ranked CSV (PASS / REVIEW / REJECT). The deals DB is written only with --write-db.
+
+Upgrades in v4.1:
+- Upgrades `blocked_brand()` to exact match or word-boundary regex (`\b...\b`) on normalized brand only.
+- Preserves safe `ON CONFLICT(asin) DO UPDATE` in `write_db()` (only touches ACTIVE / QUARANTINED_PACK_CHECK
+  and never modifies FINALIZED rows).
+- Integrates `yield_if_catalog_priority` before Keepa API calls.
 """
 import argparse
 import csv
@@ -27,9 +33,18 @@ import requests
 from dotenv import load_dotenv
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
 load_dotenv(ROOT_DIR / ".env", override=True)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] MultipackHunter: %(message)s")
 log = logging.getLogger("MultipackHunter")
+
+try:
+    from tools.keepa_priority import yield_if_catalog_priority
+except Exception:
+    def yield_if_catalog_priority(_logger=None):
+        return None
 
 DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data"))
 if not DATA_DIR.exists():
@@ -96,19 +111,24 @@ def load_blocked():
         raw = json.loads(p.read_text(encoding="utf-8"))  # a broken blocklist must stop the run
         if isinstance(raw, list):
             raw = {"brands": raw}
-        out |= {norm_brand(b) for b in raw.get("permanent_blocks", [])}
+        out |= {norm_brand(b) for b in raw.get("permanent_blocks", []) if b}
         for e in raw.get("brands", []):
-            if isinstance(e, str):
+            if isinstance(e, str) and e.strip():
                 out.add(norm_brand(e))
-            elif e.get("status") == "PERMANENT_BLOCK":
+            elif isinstance(e, dict) and e.get("status") == "PERMANENT_BLOCK":
                 out.add(norm_brand(e.get("brand")))
     return out - {""}
 
 
 def blocked_brand(brand, blocked):
+    """v4.1: Exact match or word-boundary regex on normalized brand only."""
     b = norm_brand(brand)
-    return len(b) < 2 or b in blocked or any(
-        len(x) >= 5 and (b.startswith(x + " ") or f" {x}" in b) for x in blocked)
+    if len(b) < 2 or b in blocked:
+        return True
+    return any(
+        len(x) >= 4 and (b == x or re.search(rf"\b{re.escape(x)}\b", b))
+        for x in blocked
+    )
 
 
 def load_catalog(vendors, per_vendor, cost_is, seen):
@@ -149,10 +169,10 @@ def load_catalog(vendors, per_vendor, cost_is, seen):
 def keepa(params, est_tokens):
     """One /product call behind the free /token gate. None means the request failed."""
     for attempt in range(1, 6):
+        yield_if_catalog_priority(log)
         try:
             t = requests.get("https://api.keepa.com/token", params={"key": KEY}, timeout=15).json()
             left, rate = int(t.get("tokensLeft", 0)), max(1, int(t.get("refillRate", 20)))
-            # a balance caps at one hour of refill, so never wait for more than that
             target = min(est_tokens + 5, rate * 60)
             if left < target:
                 wait = min(900, (target - left) / rate * 60 + 2)
@@ -346,7 +366,7 @@ def write_db(conn, deals):
     now, done = datetime.now(timezone.utc).isoformat(), 0
     for d in deals:
         note = (f"[GUARD AUTO-PACK: {d['units_per_sale']}x ${d['supplier_unit_cost']:.2f} = "
-                f"${d['supplier_unit_cost'] * d['units_per_sale']:.2f}] [HUNTER v4] "
+                f"${d['supplier_unit_cost'] * d['units_per_sale']:.2f}] [HUNTER v4.1] "
                 f"{d['fba_sellers']} FBA / {d['fbm_sellers']} FBM | Your share ${d['your_monthly_profit']:.2f}/mo")
         row = {"asin": d["asin"], "title": d["title"], "brand": norm_brand(d["brand"]), "vendor": d["vendor"],
                "mpn": d["mpn"], "upc": d["upc"], "wholesale_cost": d["landed_cost"], "buy_box_price": d["price"],
@@ -356,7 +376,6 @@ def write_db(conn, deals):
                "notes": note, "status": "ACTIVE", "updated_at": now}
         use = [c for c in row if c in cols]
         sets = ",".join(f"{c}=excluded.{c}" for c in use if c != "asin")
-        # never revive rejected/blocked rows or touch finalized ones
         done += conn.execute(
             f"INSERT INTO verified_deals ({','.join(use)}) VALUES ({','.join('?' * len(use))}) "
             f"ON CONFLICT(asin) DO UPDATE SET {sets} "
@@ -418,7 +437,6 @@ def run(args):
     if args.write_db and "verified_deals" in tables:
         log.info(f"Wrote {write_db(conn, passed)} rows to verified_deals")
     conn.close()
-    # mark as scanned only after the report exists
     state.executemany("INSERT OR REPLACE INTO scanned VALUES (?, ?)", [(u, time.time()) for u in scanned])
     state.commit()
     state.close()
@@ -426,7 +444,7 @@ def run(args):
 
 
 def parser():
-    a = argparse.ArgumentParser(description="Low-competition multipack finder v4.0")
+    a = argparse.ArgumentParser(description="Low-competition multipack finder v4.1")
     a.add_argument("--vendors", default="", help="comma-separated; blank = all")
     a.add_argument("--max-per-vendor", type=int, default=100)
     a.add_argument("--batch-size", type=int, default=25)
