@@ -1,25 +1,16 @@
 #!/usr/bin/env python3
 """
-tools/scrape_imperial_dade.py (v3.6 — MPN-First + SQLite Enqueue + Smart SP-API Hook + No Dup Parquet)
-------------------------------------------------------------------------------------------------------
-Direct JSON API scraper for Imperial Brady (https://www.imperialbrady.com, formerly
-imperialdade.com).
-
-Key Features:
-- Uses the live L1/L2 navigation API (api.imperialbrady.com/product/api/v1/navigation)
-  to discover real category IDs and URLs dynamically.
-- Authenticates through the homepage "Sign in" modal -> POST /authentication using
-  IMPERIAL_USER / IMPERIAL_PASS (with DISTRIBUTOR_USER / DISTRIBUTOR_PASS fallback).
-- Fails safely on HTTP 401 (e.g., pending account approval) without overwriting any
-  existing catalog files.
-- Policy aligned with v3.3 matcher & v20.86 sheet pusher:
-  * UPC is a BONUS (`HAS_UPC`), NOT a requirement — rows pass via MPN/SKU (`ORDER_BY_MPN`).
-- Ingest Hygiene: `clean_title()` (`html.unescape()` + shipping-warning strip), 13->12 EAN->UPC
-  normalization, and `raw_upc` backfill in SQLite `catalog_ingest_queue`.
-- Exports canonical `Imperial_Dade_Catalog.csv` and `indexed/imperial_dade_normalized.csv/.parquet`
-  (no longer writes duplicate `imperial_normalized.*`).
-- Smart SP-API hook: only triggers `spapi_upc_matcher.py` when UPCs actually exist, then
-  `auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py`.
+tools/scrape_imperial_dade.py (v3.7 — Word-Boundary is_blocked + --run-pipeline Gate + Parquet Hygiene)
+--------------------------------------------------------------------------------------------------------
+Upgrades in v3.7:
+- Fixes false-positive substring matching inside `is_blocked()` (matches exact brand or
+  word-boundary regex against `brand` only, never raw substring against `title`).
+- Gates downstream `spapi_upc_matcher.py`, `auto_cross_catalog_matcher_daemon.py`, and
+  `push_full_backlog_to_sheet.py` behind explicit `--run-pipeline` flag (prevents Keepa token contention).
+- Guards Parquet merge in `save_catalog()` against legacy rows missing `sku` / `title` columns.
+- Preserves v3.6 L1/L2 nav API discovery, homepage modal auth, fail-safe HTTP 401 exit,
+  `clean_title()`, `order_method`, canonical `imperial_dade_normalized.parquet` export,
+  and SQLite `catalog_ingest_queue` enqueue with `raw_upc` backfill.
 """
 
 import argparse
@@ -142,11 +133,14 @@ def load_blocked_brands() -> Set[str]:
 
 
 def is_blocked(brand: str, title: str, blocked: Set[str]) -> bool:
+    """v3.7: Exact brand or word-boundary regex match on brand only (no title substrings)."""
     b_up = (brand or "").strip().upper()
-    t_up = (title or "").strip().upper()
     if not b_up or b_up in (VENDOR_NAME, "IMPERIAL BRADY", "UNKNOWN", "GENERIC") or b_up in blocked:
         return True
-    return any(b and len(b) >= 4 and (b == b_up or b in t_up) for b in blocked)
+    return any(
+        b and len(b) >= 4 and (b == b_up or re.search(rf"\b{re.escape(b)}\b", b_up))
+        for b in blocked
+    )
 
 
 def normalize_upc(val: Any) -> str:
@@ -384,7 +378,9 @@ def save_catalog(rows: List[Dict[str, Any]]) -> None:
     pq_path = INDEXED_DIR / "imperial_dade_normalized.parquet"
     if pq_path.exists():
         try:
-            dfs.append(pd.read_parquet(pq_path))
+            old_df = pd.read_parquet(pq_path)
+            if "sku" in old_df.columns and "title" in old_df.columns:
+                dfs.append(old_df)
         except Exception:
             pass
 
@@ -448,10 +444,11 @@ def authenticate_modal(page) -> bool:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Imperial Brady Modal-Auth API Scraper (v3.6)")
+    parser = argparse.ArgumentParser(description="Imperial Brady Modal-Auth API Scraper (v3.7)")
     parser.add_argument("--max-items", type=int, default=15000)
     parser.add_argument("--max-pages", type=int, default=5)
     parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape/enqueue (skip matcher & sheet sync)")
+    parser.add_argument("--run-pipeline", action="store_true", help="Explicitly run SP-API UPC matcher, daemon, and sheet backlog push")
     args = parser.parse_args()
 
     lock_fp = open(SCRAPER_LOCK, "w")
@@ -550,9 +547,9 @@ def main() -> None:
         rows = list(records_by_key.values())[: args.max_items]
         save_catalog(rows)
         has_any_upc = any(bool(r.get("upc")) for r in rows)
-        logger.info("Imperial Brady v3.6 complete: clean_portal_skus=%d, has_upcs=%s", len(rows), has_any_upc)
+        logger.info("Imperial Brady v3.7 complete: clean_portal_skus=%d, has_upcs=%s", len(rows), has_any_upc)
 
-        if rows and not args.skip_pipeline:
+        if args.run_pipeline and rows and not args.skip_pipeline:
             pipeline_cmds: List[List[str]] = []
             if has_any_upc:
                 pipeline_cmds.append([
