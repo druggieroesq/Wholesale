@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
 """
-tools/fix_and_sync_all.py (v20.42 — Full Distributor Coverage + Vendor Alias Normalization + Protected POs)
----------------------------------------------------------------------------------------------------------
+tools/fix_and_sync_all.py (v20.43 — Excluded Vendor Shield + Word-Boundary Blocklist + .env Load + Safe SQL)
+-------------------------------------------------------------------------------------------------------------
 Sends catalog-verified leads (`verified_deals` with real distributor COGS) meeting inclusive
 distributor-tab thresholds:
 - Monthly velocity >= 30 units/mo (MIN_VERIFIED_VELOCITY)
 - Net profit >= $2.50/unit (MIN_VERIFIED_NET_PROFIT)
 - Your-share monthly profit pool >= $100.00/mo (MIN_VERIFIED_PROFIT_POOL)
 - Standard parcel weight <= 10.0 lbs (except finalized PO rows)
-Normalizes all vendor aliases to exact Google Sheet distributor tab names, acquires `/tmp/sheet_webhook.lock`,
-and posts in safe 75-row batches (`skip_sync=True` until the final batch).
+
+Upgrades in v20.43:
+- Adds `load_dotenv(ROOT_DIR / ".env", override=False)` so cron/CLI runs keep shell overrides.
+- Excludes `ZORO` and `MIDLAND` vendors from `VENDOR_ALIASES`, DB resurrection, URL builders, and sync output.
+- Adds `WAWAK` and `WEINERS LTD` to `VENDOR_ALIASES` and `build_direct_vendor_url()`.
+- Upgrades `is_brand_blocked()` to NFD accent-stripped exact match or word-boundary regex (`\b...\b`).
+- Enables WAL + 60s `busy_timeout` on SQLite connections.
+- Normalizes all vendor aliases to exact Google Sheet distributor tab names, acquires `/tmp/sheet_webhook.lock`,
+  and posts in safe 75-row batches (`skip_sync=True` until the final batch).
 """
 
 import fcntl
@@ -21,28 +28,44 @@ import socket
 import sqlite3
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from typing import Tuple
+
+from dotenv import load_dotenv
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+load_dotenv(ROOT_DIR / ".env", override=False)
+
 MIN_VERIFIED_VELOCITY = 30
 MIN_VERIFIED_NET_PROFIT = 2.50
 MIN_VERIFIED_PROFIT_POOL = 100.00
+EXCLUDED_VENDORS: Tuple[str, ...] = ("ZORO", "MIDLAND")
 
-DB_PATH = Path("/app/data/hunter_engine.db")
+_env_data_dir = os.getenv("DATA_DIR", "").strip()
+if _env_data_dir and Path(_env_data_dir).exists():
+    DATA_DIR = Path(_env_data_dir)
+elif Path("/app/data").exists():
+    DATA_DIR = Path("/app/data")
+else:
+    DATA_DIR = ROOT_DIR / "data"
+
+DB_PATH = Path(os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db")))
 DEFAULT_WEBHOOK_URL = (
     "https://script.google.com/macros/s/"
     "AKfycbwwRsM3DWfYtE0D_Tr6cmayvo-twV8gXMLo0MzT8bvqbqsIRFbWIJpoQRW7TzDcxR9Y/exec"
 )
 BLOCKLIST_PATHS = [
-    Path("/app/data/ip_blocklist.json"),
-    Path("/app/data/ip_blacklist.json"),
-    Path("/app/data/restricted_brands.json"),
+    DATA_DIR / "ip_blocklist.json",
+    DATA_DIR / "ip_blacklist.json",
+    DATA_DIR / "restricted_brands.json",
+    ROOT_DIR / "data" / "ip_blocklist.json",
 ]
 WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
 
@@ -74,8 +97,6 @@ VENDOR_ALIASES = {
     "MARLO": "MARLO BEAUTY SUPPLY",
     "MARLO BEAUTY": "MARLO BEAUTY SUPPLY",
     "MARLO BEAUTY SUPPLY": "MARLO BEAUTY SUPPLY",
-    "MIDLAND": "MIDLAND METAL",
-    "MIDLAND METAL": "MIDLAND METAL",
     "MOTION": "MOTION INDUSTRIES",
     "MOTION INDUSTRIES": "MOTION INDUSTRIES",
     "GLOBAL": "GLOBAL INDUSTRIAL",
@@ -96,8 +117,11 @@ VENDOR_ALIASES = {
     "FASTENAL": "FASTENAL",
     "FERGUSON": "FERGUSON",
     "GRAINGER": "GRAINGER",
-    "ZORO": "ZORO",
     "BCI": "BCI",
+    "WAWAK": "WAWAK",
+    "WEINERS": "WEINERS LTD",
+    "WEINERSLTD": "WEINERS LTD",
+    "WEINERS LTD": "WEINERS LTD",
 }
 
 
@@ -124,6 +148,8 @@ def normalize_vendor_name(vendor: str) -> str:
     if re.match(r"^GRAINGER\s*\(", v, re.I):
         return "GRAINGER"
     v_up = re.sub(r"\s+", " ", v.upper()).strip()
+    if any(ex in v_up for ex in EXCLUDED_VENDORS):
+        return ""
     return VENDOR_ALIASES.get(v_up, v)
 
 
@@ -136,8 +162,6 @@ def build_direct_vendor_url(vendor: str, mpn: str, upc: str, title: str, existin
         return ""
     if "GRAINGER" in v_up:
         return f"https://www.grainger.com/search?searchQuery={q}"
-    if "ZORO" in v_up:
-        return f"https://www.zoro.com/search?q={q}"
     if "FASTENAL" in v_up:
         return f"https://www.fastenal.com/product/all?term={q}"
     if "FERGUSON" in v_up:
@@ -156,8 +180,6 @@ def build_direct_vendor_url(vendor: str, mpn: str, upc: str, title: str, existin
         return f"https://www.atlanticspice.com/search?q={q}"
     if "MSC" in v_up:
         return f"https://www.mscdirect.com/browse/tn?searchterm={q}"
-    if "MIDLAND" in v_up:
-        return f"https://www.midlandindustries.com/search?q={q}"
     if "MOTION" in v_up:
         return f"https://www.motion.com/products/search?q={q}"
     if "IMPERIAL" in v_up:
@@ -174,7 +196,19 @@ def build_direct_vendor_url(vendor: str, mpn: str, upc: str, title: str, existin
         return f"https://affirmadistribution.com/search?q={q}"
     if "CONTARMARKET" in v_up:
         return f"https://contarmarket.com/search?q={q}"
+    if "WAWAK" in v_up:
+        return f"https://www.wawak.com/search?q={q}"
+    if "WEINERS" in v_up:
+        return f"https://weinersltd.com/search?q={q}"
     return ""
+
+
+def norm_brand(text: str) -> str:
+    s = unicodedata.normalize("NFKD", str(text or ""))
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+    s = s.upper().replace("'", "").replace("’", "").replace(".", "")
+    s = re.sub(r"[^A-Z0-9&+\s-]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
 
 
 def load_blocked_brands() -> set[str]:
@@ -184,26 +218,28 @@ def load_blocked_brands() -> set[str]:
             try:
                 data = json.loads(p.read_text(encoding="utf-8"))
                 if isinstance(data, list):
-                    blocked.update(str(x).upper().strip() for x in data if x)
+                    blocked.update(norm_brand(x) for x in data if isinstance(x, str) and x)
                 elif isinstance(data, dict):
-                    blocked.update(str(b).upper().strip() for b in data.get("permanent_blocks", []) if b)
+                    blocked.update(norm_brand(b) for b in data.get("permanent_blocks", []) if isinstance(b, str) and b)
                     for entry in data.get("brands", []):
                         if isinstance(entry, str) and entry:
-                            blocked.add(entry.upper().strip())
+                            blocked.add(norm_brand(entry))
                         elif isinstance(entry, dict) and entry.get("status") == "PERMANENT_BLOCK":
-                            blocked.add(str(entry.get("brand", "")).upper().strip())
+                            blocked.add(norm_brand(entry.get("brand", "")))
             except Exception as e:
                 print(f"[WARN] Could not parse {p}: {e}")
-    return blocked
+    return {b for b in blocked if b}
 
 
 def is_brand_blocked(brand: str, blocked_brands: set[str]) -> bool:
-    b_up = (brand or "").upper().strip()
-    if not b_up or b_up in ("UNKNOWN", "GENERIC", "N/A"):
+    """v20.43: Exact brand or word-boundary regex match on normalized brand only."""
+    b_up = norm_brand(brand)
+    if not b_up or b_up in ("UNKNOWN", "GENERIC", "N/A") or b_up in blocked_brands:
         return True
-    if b_up in blocked_brands:
-        return True
-    return any(len(rb) >= 5 and (b_up == rb or b_up.startswith(rb + " ") or (" " + rb) in b_up) for rb in blocked_brands)
+    return any(
+        len(rb) >= 4 and (b_up == rb or re.search(rf"\b{re.escape(rb)}\b", b_up))
+        for rb in blocked_brands
+    )
 
 
 def first_val(row: dict, keys: tuple[str, ...], default=None):
@@ -246,6 +282,8 @@ def collect_code_gs_payload_leads() -> list[dict]:
     blocked_brands = load_blocked_brands()
     conn = sqlite3.connect(DB_PATH, timeout=60.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 60000")
     cur = conn.cursor()
 
     tables = {r["name"] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
@@ -263,6 +301,8 @@ def collect_code_gs_payload_leads() -> list[dict]:
         UPDATE verified_deals
         SET status = 'ACTIVE'
         WHERE status = 'LOW_VELOCITY_PRUNED'
+          AND UPPER(COALESCE(vendor, '')) NOT LIKE '%ZORO%'
+          AND UPPER(COALESCE(vendor, '')) NOT LIKE '%MIDLAND%'
           AND COALESCE(wholesale_cost, 0) > 0
           AND COALESCE(monthly_velocity, 0) >= ?
           AND COALESCE(net_profit, 0) >= ?
