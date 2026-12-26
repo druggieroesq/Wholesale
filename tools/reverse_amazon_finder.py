@@ -1,21 +1,17 @@
 #!/usr/bin/env python3
 """
-tools/reverse_amazon_finder.py (v20.30 — Real Catalog-Verified Only + Direct URL Propagation + Safe 40-Row Sync)
---------------------------------------------------------------------------------------------------------------
-Reverse Amazon Hunter & Autonomous Sourcing Daemon (10-lb Standard-Size Edition):
-1. Priority Catalog Gate Integration (_respect_priority_catalog_gate): automatically pauses reverse discovery
-   whenever `priority_catalog_gate_state.json` is active so priority distributors receive 100% of Keepa
-   token refills without HTTP 429 starvation.
-2. Full Indexed Catalog Matching (IndustrialCatalogEngine): loads all normalized .parquet + .csv/.xlsx
-   catalogs (JB Tools, Atlantic Spice, Frontier Co-op, Marlo Beauty, EE Distribution, PetEdge, BCI,
-   Grainger, Zoro, Affirma, Ferguson, Fastenal, Prime National, Contarmarket) by 14-digit GTIN and
-   Brand+MPN, preserving exact `direct_url` links into SQLite `verified_deals`.
-3. Eliminates speculative `Unmapped (Needs Catalog Match)` webhook pushes—unmatched 0-FBA discoveries stay
-   strictly in `candidate_cache` (`UNMAPPED_CANDIDATE`) until matched against real wholesale COGS.
-4. Token-Bucket Rate Limiter (_wait_for_keepa_tokens): uses 15-ASIN batches and checks tokensLeft & refillIn
-   on every /query and /product call (sleeping when tokensLeft < 25 or HTTP 429 occurs).
-5. Strict 10.0-lb & Large Standard-Size (18" x 14" x 8") Enforcement + 2026 FBA surcharges + safe 40-row
-   `push_full_backlog_to_sheet.py --batch-size 40 --max-modeled 10500` post-sweep sync.
+tools/reverse_amazon_finder.py (v20.31 — Safe Upsert + Word-Boundary Blocklist + Auto-Finder Gate)
+---------------------------------------------------------------------------------------------------
+Upgrades in v20.31:
+- Adds `PRESERVED_AUDIT_STATUSES` + `NOT LIKE '%FINALIZED%'` WHERE guard inside `record_deal()`
+  so audited/rejected/finalized deals are never overwritten.
+- Fixes `is_brand_blocked()` to use exact brand or word-boundary regex match on normalized brand only.
+- Gates the daily background Keepa finder subprocess behind `ENABLE_AUTO_KEEP_FINDERS=1` (default off)
+  to prevent unexpected Keepa token contention or accidental Zoro runs.
+- Excludes paused Zoro from `IndustrialCatalogEngine` indexing and updates the Contarmarket script
+  reference to `ingest_contarmarket_catalog.py`.
+- Preserves v20.30 priority catalog gate, 15-ASIN token-bucket pacing, 10-lb standard-size limits,
+  2026 FBA surcharges, and safe 40-row `push_full_backlog_to_sheet.py` post-sweep sync.
 """
 
 import os
@@ -52,7 +48,7 @@ from config import (
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] HunterEngine: %(message)s"
+    format="%(asctime)s [%(levelname)s] HunterEngine: %(message)s",
 )
 logger = logging.getLogger("HunterEngine")
 
@@ -61,6 +57,7 @@ WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
 
 KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "").strip()
 BUY_LIST_WEBHOOK_URL = get_verified_webhook_url()
+ENABLE_AUTO_KEEP_FINDERS = os.getenv("ENABLE_AUTO_KEEP_FINDERS", "0") == "1"
 
 _raw_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip().strip('"').strip("'")
 TELEGRAM_BOT_TOKEN = _raw_token[3:] if _raw_token.lower().startswith("bot") else _raw_token
@@ -89,6 +86,20 @@ MIN_REVIEW_RATING = 3.8
 MAX_SEARCH_PAGE_DEPTH = 100
 MAX_SHEET_BACKLOG_MODELED = 10500
 
+PRESERVED_AUDIT_STATUSES: Tuple[str, ...] = (
+    "REJECTED",
+    "REJECTED_BAD_COGS",
+    "REJECTED_PACK_AMBIGUOUS",
+    "BLOCKED_IP_BRAND",
+    "BCI_RESTRICTED",
+    "BCI_OOS_DISCONTINUED",
+    "PO #1 FINALIZED",
+    "ZORO_PAUSED",
+    "PAUSED_VENDOR",
+    "LOW_VELOCITY_PRUNED",
+    "DISMISSED",
+)
+
 MEDIA_CATEGORY_GATED_BRANDS = {
     "WARNER HOME VIDEO",
     "WARNER BROS",
@@ -101,33 +112,33 @@ MEDIA_CATEGORY_GATED_BRANDS = {
 ACCESSORY_TOKENS = {
     'bracket', 'screw', 'screws', 'bolt', 'bolts', 'gasket', 'seal',
     'plate', 'cover', 'adapter', 'harness', 'hardware kit', 'mounting kit',
-    'faceplate', 'strike', 'shim', 'clip', 'spring', 'spacer'
+    'faceplate', 'strike', 'shim', 'clip', 'spring', 'spacer',
 }
 
 PRIMARY_EQUIPMENT_TOKENS = {
     'closer', 'motor', 'pump', 'actuator', 'compressor', 'tool', 'drill',
-    'saw', 'sensor', 'detector', 'lockset', 'exit device', 'valve'
+    'saw', 'sensor', 'detector', 'lockset', 'exit device', 'valve',
 }
 
 HIGH_RETURN_TITLE_RE = re.compile(
     r"\b(shirt|t-shirt|hoodie|jacket|pants|shorts|leggings|socks|shoes|sneakers|boots|"
     r"sandals|slippers|hat|beanie|gloves apparel|jersey|dress|skirt|bra|underwear|"
     r"ceiling fan|chandelier|pendant light|floor lamp|table lamp|area rug|curtain|bedsheet)\b",
-    re.IGNORECASE
+    re.IGNORECASE,
 )
 
 OVERSIZE_HEAVY_RE = re.compile(
     r"\b(potting\s*soil|planting\s*mix|mulch|litter|peat|manure|gravel|sand|rock|salt|"
     r"cu\s*ft|cubic\s*feet|pitch\s*fork|shovel|rake|wheelbarrow|kennel|crate|"
     r"50\s*lb|40\s*lb|35\s*lb|30\s*lb|25\s*lb|20\s*lb|15\s*lb|5\s*gal)\b",
-    re.IGNORECASE
+    re.IGNORECASE,
 )
 
 DATED_RE = re.compile(
     r"\b(calendar|planner|agenda|dated|desk pad calendar|wall calendar|"
     r"weekly planner|monthly planner|daily planner|academic year|fiscal year|"
     r"appointment book|schedule book|202[4-7])\b",
-    re.IGNORECASE
+    re.IGNORECASE,
 )
 
 SECTOR_DEFINITIONS: Dict[int, Dict[str, Any]] = {
@@ -141,9 +152,9 @@ SECTOR_DEFINITIONS: Dict[int, Dict[str, Any]] = {
     2972638011: {"name": "Patio, Lawn & Garden (Irrigation, Pool & Parts)", "is_root": True, "ref_fee": 0.15},
     11091801: {"name": "Musical Instruments (Strings, Reeds & Multipacks)", "is_root": True, "ref_fee": 0.15},
     3375251: {"name": "Sports & Outdoors (Tackle, Golf & Grip Consumables)", "is_root": True, "ref_fee": 0.15},
-    16310091: {"name": "Industrial & Scientific (Zoro / Motion / BCI / Fastenal)", "is_root": True, "ref_fee": 0.12},
-    228013: {"name": "Tools & Home Improvement (JB Tools / Zoro / BCI / Ferguson)", "is_root": True, "ref_fee": 0.15},
-    15684181: {"name": "Automotive & Commercial Fleet (JB Tools / Motion / Zoro)", "is_root": True, "ref_fee": 0.12},
+    16310091: {"name": "Industrial & Scientific (Grainger / Motion / BCI / Fastenal)", "is_root": True, "ref_fee": 0.12},
+    228013: {"name": "Tools & Home Improvement (JB Tools / BCI / Ferguson)", "is_root": True, "ref_fee": 0.15},
+    15684181: {"name": "Automotive & Commercial Fleet (JB Tools / Motion)", "is_root": True, "ref_fee": 0.12},
     165796011: {"name": "Baby Products (Wipes, Feeding & Safety Consumables)", "is_root": True, "ref_fee": 0.15},
     1055398: {"name": "Home & Kitchen (Water Filters, Vacuum Bags & Storage)", "is_root": True, "ref_fee": 0.15},
     283155: {"name": "Books (Technical Manuals, Workbooks & Activity Books)", "is_root": True, "ref_fee": 0.15},
@@ -323,7 +334,7 @@ def validate_real_buybox_and_brand_safety(
     total_sellers: int,
     brand: str,
     monthly_units: int = 0,
-    is_multipack: bool = False
+    is_multipack: bool = False,
 ) -> Tuple[bool, float, str]:
     if not brand or str(brand).strip().upper() in ("", "UNKNOWN", "GENERIC", "N/A"):
         return False, 0.0, "MISSING_OR_GENERIC_BRAND"
@@ -478,14 +489,16 @@ class DatabaseManager:
                 data.get("max_dim_in", 0.0), data.get("referral_pct", 0.15), data.get("fba_fee", 4.15),
                 data.get("num_sellers", 0), data.get("amazon_pack_qty", 1),
                 1 if data.get("is_hazmat") else 0, now, status, drop_reason,
-                data.get("wholesale_cost"), data.get("matched_vendor")
+                data.get("wholesale_cost"), data.get("matched_vendor"),
             ))
             conn.commit()
 
     def record_deal(self, deal: Dict[str, Any]):
+        """v20.31: Safe upsert that never overwrites rejected, IP-blocked, or finalized deals."""
         now = int(time.time())
+        preserved_sql = ", ".join(f"'{s}'" for s in PRESERVED_AUDIT_STATUSES)
         with closing(self.get_connection()) as conn:
-            conn.execute("""
+            conn.execute(f"""
                 INSERT INTO verified_deals (
                     asin, title, brand, confidence_tier, sales_rank, buy_box_price,
                     wholesale_cost, max_allowable_buy_cost, net_profit, roi_percent, roi_pct,
@@ -507,6 +520,8 @@ class DatabaseManager:
                     direct_url = COALESCE(NULLIF(excluded.direct_url, ''), verified_deals.direct_url),
                     notes = excluded.notes,
                     updated_at = excluded.updated_at
+                WHERE COALESCE(verified_deals.status, '') NOT IN ({preserved_sql})
+                  AND UPPER(COALESCE(verified_deals.notes, '')) NOT LIKE '%FINALIZED%'
             """, (
                 deal["asin"], deal["title"], deal["brand"], deal["confidence_tier"],
                 deal["sales_rank"], deal["buy_box_price"], deal["wholesale_cost"],
@@ -514,7 +529,7 @@ class DatabaseManager:
                 deal["profit_per_dollar"], deal["expected_order_profit"],
                 deal["monthly_profit_pool"], deal["monthly_units"], deal["suggested_order_size"],
                 deal["vendor"], deal.get("direct_url", ""), deal.get("notes", ""),
-                deal.get("competitive_fba", 0), 1 if deal.get("is_hazmat") else 0, "ACTIVE", now, now
+                deal.get("competitive_fba", 0), 1 if deal.get("is_hazmat") else 0, "ACTIVE", now, now,
             ))
             conn.commit()
 
@@ -526,7 +541,7 @@ class IndustrialCatalogEngine:
         self.catalog_brand_mpns: Dict[str, Dict[str, Any]] = {}
 
     def build_index(self):
-        logger.info("Recursively indexing all active distributor catalogs (JB Tools, Atlantic Spice, Frontier, Marlo Beauty, EE Dist, PetEdge, BCI, Grainger, Zoro, Affirma, Ferguson, Fastenal, Prime National, Contarmarket)...")
+        logger.info("Recursively indexing all active distributor catalogs (excluding Zoro, MSC, Midland, Contour)...")
         self.catalog_barcodes.clear()
         self.catalog_brand_mpns.clear()
 
@@ -540,7 +555,7 @@ class IndustrialCatalogEngine:
             for ext in ("*.parquet", "*.csv", "*.xlsx"):
                 for f in sorted(root.rglob(ext)):
                     fn_low = str(f).lower()
-                    if any(skip in fn_low for skip in ("contour", "msc", "midland", "restricted_skipped")):
+                    if any(skip in fn_low for skip in ("contour", "msc", "midland", "zoro", "restricted_skipped")):
                         continue
                     if f.name not in seen_paths:
                         seen_paths.add(f.name)
@@ -548,7 +563,7 @@ class IndustrialCatalogEngine:
 
         for cat_file in files:
             vendor_name = detect_vendor_from_path(cat_file)
-            if any(skip in vendor_name.upper() for skip in ("CONTOUR", "MSC", "MIDLAND")):
+            if any(skip in vendor_name.upper() for skip in ("CONTOUR", "MSC", "MIDLAND", "ZORO")):
                 continue
             tier = "MANUFACTURER" if "manufacturer" in str(cat_file).lower() else "WHOLESALE"
             try:
@@ -654,12 +669,13 @@ class ReverseAmazonHunter:
                         elif isinstance(entry, dict) and entry.get("status") == "PERMANENT_BLOCK":
                             brand_list.append(entry.get("brand", ""))
                 self.blocked_brands = {norm_unicode_upper(b) for b in brand_list if b} - MEDIA_CATEGORY_GATED_BRANDS
-                self.blocked_multi_word = [b for b in sorted(self.blocked_brands) if len(b) >= 5]
+                self.blocked_multi_word = [b for b in sorted(self.blocked_brands) if len(b) >= 4]
                 logger.info(f"Loaded {len(self.blocked_brands)} restricted brands into hunter pre-filter.")
             except Exception as e:
                 logger.error(f"Failed loading IP blocklist: {e}")
 
     def is_brand_blocked(self, brand: str) -> bool:
+        """v20.31: Exact brand or word-boundary regex match on normalized brand only."""
         b = norm_unicode_upper(brand)
         if not b or len(b) < 3:
             return True
@@ -670,10 +686,10 @@ class ReverseAmazonHunter:
         normalized = re.sub(r"\s+", " ", re.sub(r"[^A-Z0-9\s&'-]", " ", b)).strip()
         if normalized in self.blocked_brands:
             return True
-        for entry in self.blocked_multi_word:
-            if normalized.startswith(entry + " ") or (" " + entry) in normalized:
-                return True
-        return False
+        return any(
+            re.search(rf"\b{re.escape(entry)}\b", normalized)
+            for entry in self.blocked_multi_word
+        )
 
     def _wait_for_keepa_tokens(self, resp_json: dict, min_tokens: int = 25):
         tokens_left = resp_json.get("tokensLeft")
@@ -726,7 +742,7 @@ class ReverseAmazonHunter:
                 sales_rank=current_bsr,
                 drops_30=drops_30,
                 drops_90=drops_90,
-                monthly_sold=keepa_monthly_sold
+                monthly_sold=keepa_monthly_sold,
             )
 
         if monthly_units < 25:
@@ -817,7 +833,7 @@ class ReverseAmazonHunter:
             total_sellers=total_sellers,
             brand=brand,
             monthly_units=monthly_units,
-            is_multipack=is_multipack_loophole
+            is_multipack=is_multipack_loophole,
         )
         if not is_bb_safe or buy_box_price < 13.50:
             self.db.cache_candidate(asin, {"title": title, "brand": brand, "current_bb": current_bb, "avg90_bb": avg90_bb, "num_sellers": total_sellers}, "PRIVATE_LABEL_TRAP", tier_or_reason)
@@ -841,7 +857,7 @@ class ReverseAmazonHunter:
             "drops_90": drops_90, "avg90_bb": avg90_bb, "current_bb": current_bb,
             "weight_lbs": total_pack_weight_lbs, "max_dim_in": max_dim_in,
             "referral_pct": s_meta["ref_fee"], "fba_fee": fba_fee,
-            "num_sellers": total_sellers, "competitive_fba": competitive_fba, "amazon_pack_qty": amazon_pack_qty
+            "num_sellers": total_sellers, "competitive_fba": competitive_fba, "amazon_pack_qty": amazon_pack_qty,
         }
 
         if not cat_match:
@@ -928,7 +944,7 @@ class ReverseAmazonHunter:
             "seller_check_url": f"https://sellercentral.amazon.com/product-search/search?q={asin}",
             "seller_approval_url": f"https://sellercentral.amazon.com/hz/approvalrequest/restrictions/approve?asin={asin}",
             "notes": notes,
-            "status": "ACTIVE"
+            "status": "ACTIVE",
         }
 
     def push_deal(self, deal: Dict[str, Any]):
@@ -963,7 +979,7 @@ class ReverseAmazonHunter:
                 requests.post(
                     f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
                     json={"chat_id": TELEGRAM_CHAT_ID, "text": msg, "parse_mode": "HTML", "disable_web_page_preview": True},
-                    timeout=8
+                    timeout=8,
                 )
             except Exception as e:
                 logger.warning(f"Telegram dispatch error: {e}")
@@ -1007,7 +1023,7 @@ class ReverseAmazonHunter:
                         "seller_check_url": deal["seller_check_url"],
                         "seller_approval_url": deal["seller_approval_url"],
                         "notes": deal.get("notes", ""),
-                        "status": "ACTIVE"
+                        "status": "ACTIVE",
                     }
                     requests.post(webhook_url, json=payload, timeout=20, allow_redirects=True)
                 finally:
@@ -1026,7 +1042,7 @@ class ReverseAmazonHunter:
             r = requests.get(
                 "https://api.keepa.com/product",
                 params={"key": KEEPA_API_KEY, "domain": "1", "asin": ",".join(batch), "stats": "180", "offers": "20"},
-                timeout=45
+                timeout=45,
             )
             if r.status_code == 200:
                 payload = r.json()
@@ -1041,18 +1057,19 @@ class ReverseAmazonHunter:
 
     def run_sweep(self):
         _respect_priority_catalog_gate()
-        finder_stamp = DATA_DIR / "last_keepa_finders_run.txt"
-        now_ts = int(time.time())
-        last_run = int(finder_stamp.read_text().strip()) if finder_stamp.exists() and finder_stamp.read_text().strip().isdigit() else 0
-        if now_ts - last_run >= 86400:
-            finder_stamp.write_text(str(now_ts))
-            cmd = (
-                "python3 -u /app/tools/scrape_zoro_deals.py --pages 2 >> /tmp/zoro.log 2>&1; "
-                "sleep 15; python3 -u /app/tools/scrape_ferguson_deals.py --pages 2 >> /tmp/ferguson.log 2>&1; "
-                "sleep 15; python3 -u /app/tools/scrape_prime_national.py --pages 2 >> /tmp/prime_national.log 2>&1; "
-                "sleep 15; python3 -u /app/tools/import_contarmarket_catalog.py >> /tmp/contarmarket.log 2>&1"
-            )
-            subprocess.Popen(["bash", "-c", cmd])
+        if ENABLE_AUTO_KEEP_FINDERS:
+            finder_stamp = DATA_DIR / "last_keepa_finders_run.txt"
+            now_ts = int(time.time())
+            last_run = int(finder_stamp.read_text().strip()) if finder_stamp.exists() and finder_stamp.read_text().strip().isdigit() else 0
+            if now_ts - last_run >= 86400:
+                finder_stamp.write_text(str(now_ts))
+                cmd = (
+                    "python3 -u /app/tools/scrape_ferguson_deals.py --pages 2 >> /tmp/ferguson.log 2>&1; "
+                    "sleep 15; python3 -u /app/tools/scrape_prime_national.py --pages 2 >> /tmp/prime_national.log 2>&1; "
+                    "sleep 15; python3 -u /app/tools/ingest_contarmarket_catalog.py >> /tmp/contarmarket.log 2>&1"
+                )
+                subprocess.Popen(["bash", "-c", cmd])
+
         logger.info("Executing 8-slice expanded sweep across 22 low-return categories (BSR 500–2.5M | 0–4 FBA | <= 10.0 lbs standard-size)...")
         if not KEEPA_API_KEY:
             logger.warning("No KEEPA_API_KEY configured.")
@@ -1080,7 +1097,7 @@ class ReverseAmazonHunter:
                         "current_BUY_BOX_SHIPPING_lte": int(slice_cfg["price_max"] * 100),
                         "sort": [[slice_cfg["sort"], "asc" if slice_cfg["asc"] else "desc"]],
                         "perPage": 100,
-                        "page": page
+                        "page": page,
                     }
                     if slice_cfg.get("title_kw"):
                         selection["title"] = slice_cfg["title_kw"]
@@ -1092,7 +1109,11 @@ class ReverseAmazonHunter:
                         selection["categories_include"] = [sector_id]
 
                     try:
-                        res = requests.post("https://api.keepa.com/query", data={"key": KEEPA_API_KEY, "domain": 1, "selection": json.dumps(selection)}, timeout=30)
+                        res = requests.post(
+                            "https://api.keepa.com/query",
+                            data={"key": KEEPA_API_KEY, "domain": 1, "selection": json.dumps(selection)},
+                            timeout=30,
+                        )
                         if res.status_code == 429:
                             logger.warning("Keepa /query HTTP 429 rate limit hit. Sleeping 65s...")
                             time.sleep(65)
@@ -1128,7 +1149,7 @@ class ReverseAmazonHunter:
                 logger.debug(f"Post-sweep backlog sync notice: {exc}")
 
     def start(self):
-        logger.info("Hunter Engine v20.30 Active — Real Catalog-Verified Only + Direct URL Propagation + Safe 40-Row Sync.")
+        logger.info("Hunter Engine v20.31 Active — Safe Upsert + Word-Boundary Blocklist + Auto-Finder Gate.")
         while True:
             try:
                 self.run_sweep()
