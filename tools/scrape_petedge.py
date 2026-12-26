@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
-tools/scrape_petedge.py (v4.3 — Live Magento 2 GraphQL Crawler + v4.2 Safety Guards)
--------------------------------------------------------------------------------------
-Upgrades in v4.3:
-- Replaces dead Shopify `/products.json` endpoint with PetEdge's live Magento 2 GraphQL API
-  (`https://www.petedge.com/graphql`), walking categories and paginating products directly.
-- Extracts SKU, title, final_price, stock_status, canonical url_key, and optional manufacturer/brand
-  & UPC attributes when exposed by Magento.
-- Keeps v4.2 safeguards: safe `ON CONFLICT(asin) DO UPDATE` on `verified_deals`, explicit
-  `--run-pipeline` gate (prevents Keepa token contention with Hunter v4.0), vendor-first creds,
-  IP blocklist filtering, and per-unit cost storage in `unit_cost` & `wholesale_cost`.
+tools/scrape_petedge.py (v4.4 — Full Empty-Search Magento 2 GraphQL Pagination)
+-------------------------------------------------------------------------------
+Upgrades in v4.4:
+- Paginates `products(search: "")` directly (pageSize=100) to capture the full live
+  PetEdge catalog (~2,122 SKUs) instead of stopping at the 24 hardcoded search terms.
+- Automatically falls back to `FALLBACK_SEARCH_TERMS` if the empty-search query
+  returns 0 items or fails.
+- Preserves v4.3 safeguards: safe `ON CONFLICT(asin) DO UPDATE` on `verified_deals`,
+  explicit `--run-pipeline` gate, word-boundary IP blocklist filtering, and
+  per-unit cost storage in `unit_cost` & `wholesale_cost`.
 """
 
 import argparse
@@ -37,7 +37,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-load_dotenv(ROOT_DIR / ".env", override=True)
+load_dotenv(ROOT_DIR / ".env", override=False)
 
 VENDOR_NAME = "PETEDGE"
 VENDOR_DISPLAY = "PetEdge"
@@ -95,7 +95,6 @@ PRESERVED_STATUSES: Tuple[str, ...] = (
     "DISMISSED",
 )
 
-# Fallback search terms if category tree query is restricted
 FALLBACK_SEARCH_TERMS: List[str] = [
     "shampoo", "conditioner", "clipper", "blade", "shears", "brush", "comb",
     "collar", "leash", "toy", "crate", "grooming", "dryer", "table", "bowl",
@@ -164,13 +163,13 @@ def load_blocked_brands() -> Set[str]:
 def is_blocked(brand: str, blocked: Set[str]) -> bool:
     b = norm_brand(brand)
     if not b or b in ("UNKNOWN", "GENERIC", "NA"):
-        return False  # Don't drop unnamed items before checking
+        return False
     if b in blocked:
         return True
-    for blk in blocked:
-        if len(blk) >= 5 and (b == blk or b.startswith(blk + " ") or (" " + blk) in b):
-            return True
-    return False
+    return any(
+        len(blk) >= 5 and (b == blk or re.search(rf"\b{re.escape(blk)}\b", b))
+        for blk in blocked
+    )
 
 
 def guess_brand_from_title(title: str) -> str:
@@ -317,16 +316,16 @@ def _gql_post(session: requests.Session, query: str, variables: Optional[dict] =
         payload: Dict[str, Any] = {"query": query}
         if variables:
             payload["variables"] = variables
-        resp = session.post(GRAPHQL_URL, json=payload, timeout=25)
+        resp = session.post(GRAPHQL_URL, json=payload, timeout=30)
         if resp.status_code != 200:
-            logger.warning(f"GraphQL HTTP {resp.status_code}: {resp.text[:200]}")
+            logger.warning("GraphQL HTTP %d: %s", resp.status_code, resp.text[:200])
             return None
         data = resp.json()
         if data.get("errors"):
-            logger.debug(f"GraphQL errors: {data['errors'][:1]}")
+            logger.debug("GraphQL errors: %s", data["errors"][:1])
         return data.get("data")
     except Exception as exc:
-        logger.warning(f"GraphQL request error: {exc}")
+        logger.warning("GraphQL request error: %s", exc)
         return None
 
 
@@ -395,15 +394,18 @@ def harvest_magento_graphql(blocked: Set[str], max_items: int = 0, inbound_per_u
     }}
     """
 
-    page_size = 50
-    for term in FALLBACK_SEARCH_TERMS:
+    # Primary pass: empty-search full catalog pagination (captures all ~2,122 SKUs)
+    def _run_search(term: str, page_size: int = 100) -> bool:
         page = 1
+        got_any = False
+        label = term if term else "<FULL_CATALOG>"
         while True:
             data = _gql_post(session, query_by_search, {"search": term, "page": page, "pageSize": page_size})
             prods = (data or {}).get("products") or {}
             items = prods.get("items") or []
             if not items:
                 break
+            got_any = True
             for item in items:
                 sku = str(item.get("sku") or "").strip().upper()
                 if not sku or sku in seen_skus:
@@ -413,16 +415,30 @@ def harvest_magento_graphql(blocked: Set[str], max_items: int = 0, inbound_per_u
                     seen_skus.add(sku)
                     records.append(rec)
                     if max_items > 0 and len(records) >= max_items:
-                        logger.info(f"Reached --max-items={max_items}; stopping harvest.")
-                        return records
+                        logger.info("Reached --max-items=%d; stopping harvest.", max_items)
+                        return True
 
             page_info = prods.get("page_info") or {}
             total_pages = int(page_info.get("total_pages") or 1)
-            logger.info(f"Term '{term}' p.{page}/{total_pages} | harvested={len(records):,}")
+            total_count = int(prods.get("total_count") or 0)
+            logger.info(
+                "Query '%s' p.%d/%d (total_count=%d) | harvested=%s",
+                label, page, total_pages, total_count, f"{len(records):,}",
+            )
             if page >= total_pages:
                 break
             page += 1
-            time.sleep(0.4)
+            time.sleep(0.35)
+        return got_any
+
+    if _run_search("", page_size=100):
+        return records
+
+    logger.warning("Empty-search pagination returned 0 items; falling back to keyword search terms...")
+    for term in FALLBACK_SEARCH_TERMS:
+        _run_search(term, page_size=50)
+        if max_items > 0 and len(records) >= max_items:
+            break
         time.sleep(0.3)
 
     return records
@@ -455,7 +471,6 @@ def run_ingestion(
         if NORM_PQ.exists():
             try:
                 old_df = pd.read_parquet(NORM_PQ)
-                # Only merge if old parquet matches new schema (skip old 5-row placeholder seed)
                 if "sku" in old_df.columns and "upc" in old_df.columns:
                     dfs.append(old_df)
             except Exception:
@@ -468,13 +483,13 @@ def run_ingestion(
         try:
             df.to_parquet(NORM_PQ, index=False)
         except Exception as exc:
-            logger.warning(f"Parquet write failed: {exc}")
+            logger.warning("Parquet write failed: %s", exc)
 
         enq = enqueue_to_sqlite(df.to_dict(orient="records"))
         has_any_upc = bool((df["upc"].astype(str).str.len() >= 11).any()) if "upc" in df.columns else False
         logger.info(
-            f"Saved {len(df):,} PetEdge SKUs -> {OUT_CSV}, {INDEXED_CSV}, & {NORM_PQ} "
-            f"(enqueued {enq:,} into SQLite queue | has_upcs={has_any_upc})."
+            "Saved %s PetEdge SKUs -> %s, %s, & %s (enqueued %s into SQLite queue | has_upcs=%s).",
+            f"{len(df):,}", OUT_CSV, INDEXED_CSV, NORM_PQ, f"{enq:,}", has_any_upc,
         )
 
         if run_pipeline and not skip_pipeline:
@@ -511,7 +526,7 @@ def run_ingestion(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="PetEdge Catalog Scraper v4.3 (Magento 2 GraphQL)")
+    parser = argparse.ArgumentParser(description="PetEdge Catalog Scraper v4.4 (Full Magento 2 GraphQL)")
     parser.add_argument("--max-items", type=int, default=0, help="Max items to harvest (0 = full catalog)")
     parser.add_argument("--inbound-per-unit", type=float, default=0.35, help="Estimated inbound shipping/prep per unit")
     parser.add_argument("--run-pipeline", action="store_true", help="Explicitly run SP-API UPC matcher, daemon, and sheet sync")
