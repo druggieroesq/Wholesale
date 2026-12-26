@@ -1,22 +1,20 @@
 #!/usr/bin/env python3
 """
-tools/ingest_contarmarket_catalog.py (v3.1 — Canonical Parquet Index + 30 u/mo Gate + Auto-Sync)
------------------------------------------------------------------------------------------------
-Contarmarket Catalog Spreadsheet Ingestor (CSV / XLSX):
-- Auto-discovered by `tools/weekly_catalog_refresh.py` or invoked directly on an uploaded file.
-- Accepts an explicit filepath OR automatically scans `incoming/*contar*`.
-- Auto-maps Contarmarket catalog export columns (UPC, SKU, Brand, Title, Pack Qty, Regular/ContarPlus Price),
-  enforces NFD-normalized IP blocklist, merges with existing indexed records, exports canonical
-  `incoming/Contarmarket_Catalog.csv`, `indexed/Contarmarket_Catalog.csv`, and
-  `indexed/contarmarket_normalized.csv/.parquet`, and registers all SKUs into SQLite `catalog_ingest_queue`.
-- Queries Keepa `GET /product` with `history=0` and proactive token-bucket pacing, enforces
-  `>= 30 u/mo` velocity, `>= $2.50/u` net profit, and `>= $100.00/mo` rotational pool, saves
-  qualified deals to SQLite `verified_deals` (`ACTIVE`), and triggers `auto_cross_catalog_matcher_daemon.py`
-  + `push_full_backlog_to_sheet.py --batch-size 75`.
+tools/ingest_contarmarket_catalog.py (v3.2 — Safe Upsert + Word-Boundary Blocklist + --run-pipeline Gate)
+----------------------------------------------------------------------------------------------------------
+Upgrades in v3.2:
+- Replaces `INSERT OR REPLACE INTO verified_deals` with `upsert_verified_deal_safe()`
+  preserving terminal/audit statuses (`BLOCKED_IP_BRAND`, `REJECTED_*`, `FINALIZED`, etc.).
+- Gates downstream `auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py`
+  behind explicit `--run-pipeline` flag (prevents Keepa token contention).
+- Fixes `is_blocked()` to use exact brand or word-boundary match instead of raw substring.
+- Adds `clean_title()` ingest hygiene and 13->12 EAN->UPC normalization.
+- Guards Parquet merge against legacy rows missing `upc` / `mpn_clean` columns.
 """
 
 import argparse
 import fcntl
+import html
 import json
 import logging
 import os
@@ -30,7 +28,7 @@ import unicodedata
 import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import pandas as pd
 import requests
@@ -48,7 +46,7 @@ MIN_VERIFIED_PROFIT_POOL = 100.00
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] ContarmarketIngestor: %(message)s"
+    format="%(asctime)s [%(levelname)s] ContarmarketIngestor: %(message)s",
 )
 logger = logging.getLogger("ContarmarketIngestor")
 
@@ -86,6 +84,27 @@ WEBHOOK_URL = os.getenv(
     ),
 ).strip()
 
+PRESERVED_STATUSES: Tuple[str, ...] = (
+    "REJECTED",
+    "REJECTED_BAD_COGS",
+    "REJECTED_PACK_AMBIGUOUS",
+    "BLOCKED_IP_BRAND",
+    "PO #1 FINALIZED",
+    "ZORO_PAUSED",
+    "PAUSED_VENDOR",
+    "LOW_VELOCITY_PRUNED",
+    "MANUAL_REVIEW",
+    "DISMISSED",
+)
+
+
+def clean_title(text: Any) -> str:
+    """Ingest hygiene: unescape HTML entities and strip glued shipping warnings."""
+    t = html.unescape(str(text or ""))
+    t = re.sub(r"May melt during shipment.*$", "", t, flags=re.IGNORECASE)
+    t = re.sub(r"Ships? (?:in|from) (?:cool|cold|refrigerated).*$", "", t, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", t).strip()
+
 
 def norm_brand(text: Any) -> str:
     s = unicodedata.normalize("NFKD", str(text or ""))
@@ -117,21 +136,24 @@ def load_blocked_brands() -> Set[str]:
 
 
 def is_blocked(brand: str, blocked: Set[str]) -> bool:
+    """v3.2: Exact brand or word-boundary match on normalized brand only."""
     b = norm_brand(brand)
     if not b or b in ("CONTARMARKET", "UNKNOWN", "GENERIC", "NA"):
         return False
     if b in blocked:
         return True
-    for blk in blocked:
-        if len(blk) >= 5 and (b == blk or b.startswith(blk + " ") or (" " + blk) in b):
-            return True
-    return False
+    return any(
+        len(blk) >= 4 and (b == blk or re.search(rf"\b{re.escape(blk)}\b", b))
+        for blk in blocked
+    )
 
 
 def normalize_upc(val: Any) -> str:
     digits = re.sub(r"\D", "", str(val or ""))
     if len(digits) == 11:
         digits = "0" + digits
+    elif len(digits) == 13 and digits.startswith("0"):
+        digits = digits[1:]
     return digits if len(digits) in (12, 13, 14) and len(set(digits)) > 1 else ""
 
 
@@ -172,6 +194,27 @@ def pick_column(df: pd.DataFrame, candidates: List[str]) -> Optional[str]:
             if key in norm_col:
                 return orig_col
     return None
+
+
+def upsert_verified_deal_safe(conn: sqlite3.Connection, row: Dict[str, Any]) -> int:
+    """v3.2: Safe upsert that never revives rejected, IP-blocked, or finalized rows."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(verified_deals)").fetchall()}
+    if not cols or not row.get("asin"):
+        return 0
+    row["updated_at"] = datetime.now(timezone.utc).isoformat()
+    use_cols = [c for c in row if c in cols]
+    if "asin" not in use_cols:
+        return 0
+    sets = ",".join(f"{c}=excluded.{c}" for c in use_cols if c != "asin")
+    preserved_sql = ", ".join(f"'{s}'" for s in PRESERVED_STATUSES)
+    cur = conn.execute(
+        f"INSERT INTO verified_deals ({','.join(use_cols)}) VALUES ({','.join('?' for _ in use_cols)}) "
+        f"ON CONFLICT(asin) DO UPDATE SET {sets} "
+        f"WHERE verified_deals.status NOT IN ({preserved_sql}) "
+        f"AND UPPER(COALESCE(verified_deals.notes, '')) NOT LIKE '%FINALIZED%'",
+        [row[c] for c in use_cols],
+    )
+    return cur.rowcount
 
 
 def keepa_get_with_retry(url: str, params: Dict[str, Any], max_retries: int = 20) -> Dict[str, Any]:
@@ -260,7 +303,7 @@ def fetch_keepa_by_upcs(upcs: List[str], blocked: Set[str]) -> Dict[str, Dict[st
                 fba_fees = (prod.get("fbaFees") or {}).get("pickAndPackFee") or 0
                 record = {
                     "asin": asin,
-                    "title": prod.get("title") or "",
+                    "title": clean_title(prod.get("title") or ""),
                     "brand": brand,
                     "category": (prod.get("categoryTree") or [{}])[0].get("name", ""),
                     "buy_box_price": round(bb_cents / 100.0, 2),
@@ -330,7 +373,7 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
             gtin14,
             raw_upc,
             mpn,
-            str(r.get("title") or "").strip()[:180],
+            clean_title(r.get("title") or "")[:180],
             round(float(r["single_unit_cost"]), 4),
             max(1, int(r.get("pack_qty") or 1)),
             str(r.get("direct_url") or "").strip(),
@@ -350,18 +393,13 @@ def save_verified_deals_to_sqlite(leads: List[Dict[str, Any]]) -> int:
     conn = sqlite3.connect(DB_PATH, timeout=60.0)
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA busy_timeout = 60000")
-    cur = conn.cursor()
-    cols = {r[1] for r in cur.execute("PRAGMA table_info(verified_deals)").fetchall()}
-    if not cols:
-        conn.close()
-        return 0
 
     now_iso = datetime.now(timezone.utc).isoformat()
     saved = 0
     for item in leads:
         row_map = {
             "asin": item["asin"],
-            "title": item["title"][:180],
+            "title": clean_title(item["title"])[:180],
             "brand": norm_brand(item["brand"]),
             "vendor": "CONTARMARKET",
             "confidence_tier": "[VERIFIED WHOLESALE]",
@@ -381,12 +419,7 @@ def save_verified_deals_to_sqlite(leads: List[Dict[str, Any]]) -> int:
             "created_at": now_iso,
             "updated_at": now_iso,
         }
-        use_cols = [c for c in cols if c in row_map]
-        cur.execute(
-            f"INSERT OR REPLACE INTO verified_deals ({','.join(use_cols)}) VALUES ({','.join('?' for _ in use_cols)})",
-            [row_map[c] for c in use_cols],
-        )
-        saved += 1
+        saved += upsert_verified_deal_safe(conn, row_map)
 
     conn.commit()
     conn.close()
@@ -479,7 +512,7 @@ def process_catalog_file(filepath: str, blocked: Set[str], args: argparse.Namesp
             if st_val in ("0", "out of stock", "sold out", "false", "no"):
                 continue
 
-        title = str(row.get(title_col) or "").strip() if title_col else ""
+        title = clean_title(row.get(title_col) or "") if title_col else ""
         brand = str(row.get(brand_col) or "").strip() if brand_col else ""
         if brand and is_blocked(brand, blocked):
             continue
@@ -528,7 +561,9 @@ def process_catalog_file(filepath: str, blocked: Set[str], args: argparse.Namesp
     dfs = [df_new]
     if NORM_PQ.exists():
         try:
-            dfs.append(pd.read_parquet(NORM_PQ))
+            old_df = pd.read_parquet(NORM_PQ)
+            if "upc" in old_df.columns and "mpn_clean" in old_df.columns:
+                dfs.append(old_df)
         except Exception:
             pass
 
@@ -619,7 +654,7 @@ def process_catalog_file(filepath: str, blocked: Set[str], args: argparse.Namesp
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Ingest Contarmarket CSV/XLSX catalog into pipeline v3.1")
+    parser = argparse.ArgumentParser(description="Ingest Contarmarket CSV/XLSX catalog into pipeline v3.2")
     parser.add_argument("filepath", nargs="?", default=None, help="Optional path to Contarmarket CSV or XLSX file")
     parser.add_argument(
         "--no-contarplus",
@@ -631,6 +666,7 @@ def main() -> None:
     parser.add_argument("--contarpay-credit", type=float, default=0.02, help="Extra ACH/Zelle credit (default 0.02 = 2%)")
     parser.add_argument("--inbound-per-unit", type=float, default=0.35, help="Est. inbound shipping/prep per unit ($)")
     parser.add_argument("--dry-run", action="store_true", help="Do not post to Google Sheets webhook")
+    parser.add_argument("--run-pipeline", action="store_true", help="Explicitly run downstream daemon & sheet backlog push")
     args = parser.parse_args()
 
     lock_fp = open(INGEST_LOCK, "w")
@@ -652,7 +688,7 @@ def main() -> None:
         for fpath in files:
             total_processed += process_catalog_file(fpath, blocked, args)
 
-        if not args.dry_run and total_processed > 0:
+        if args.run_pipeline and not args.dry_run and total_processed > 0:
             for cmd in (
                 [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
                 [sys.executable, str(ROOT_DIR / "tools" / "push_full_backlog_to_sheet.py"), "--batch-size", "75", "--max-modeled", "10500"],
