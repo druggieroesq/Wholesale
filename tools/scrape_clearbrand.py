@@ -1,28 +1,15 @@
 #!/usr/bin/env python3
 """
-tools/scrape_clearbrand.py (v4.6 — /buyer-login + /api/buyer-catalog + SQLite Enqueue + Smart SP-API Hook)
-----------------------------------------------------------------------------------------------------------
-Scrapes https://www.clearbranddistribution.com using the verified /buyer-login
-route and intercepts GET /api/buyer-catalog?asins=... JSON responses.
-
-Verified JSON schema:
-  {
-    "asin": "B002TSA916",
-    "upc": "011111013667",
-    "title": "...",
-    "brand": "DOVE MEN + CARE",
-    "category": "Beauty & Personal Care > ...",
-    "approved_wholesale_price": 15.76,
-    "case_pack": 6,
-    "product_status": "active"
-  }
-
-v4.6 Upgrades (v3.6 pipeline standard):
-- Adds `order_method` (`HAS_UPC` vs `ORDER_BY_MPN`) and canonical schema columns.
-- Adds `clean_title()` hygiene (`html.unescape()` + shipping-warning strip).
-- Enqueues directly into SQLite `catalog_ingest_queue` (pre-populating `asin` & `spapi_checked=1`
-  since Clearbrand provides the ASIN directly, plus `raw_upc` backfill).
-- Adds `--skip-pipeline` flag and smart SP-API hook before matcher daemon & sheet sync.
+tools/scrape_clearbrand.py (v4.7 — Word-Boundary is_blocked + --run-pipeline Gate + Parquet Hygiene)
+-----------------------------------------------------------------------------------------------------
+Upgrades in v4.7:
+- Fixes false-positive substring matching inside `is_blocked()` (matches exact brand or
+  word-boundary regex against `brand` only, never raw substring against `title`).
+- Gates downstream `auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py`
+  behind explicit `--run-pipeline` flag (prevents Keepa token contention).
+- Guards Parquet merge in `save_catalog()` against legacy rows missing `mpn_clean`.
+- Preserves v4.6 `/buyer-login` + `/api/buyer-catalog` JSON interception, `clean_title()`,
+  `order_method`, SQLite `catalog_ingest_queue` enqueue (with pre-populated `asin`), and `raw_upc` backfill.
 """
 
 import argparse
@@ -152,11 +139,14 @@ def load_blocked_brands() -> Set[str]:
 
 
 def is_blocked(brand: str, title: str, blocked: Set[str]) -> bool:
+    """v4.7: Exact brand or word-boundary regex match on brand only (no title substrings)."""
     b_up = (brand or "").strip().upper()
-    t_up = (title or "").strip().upper()
     if not b_up or b_up in (VENDOR_NAME, "UNKNOWN", "GENERIC") or b_up in blocked:
         return True
-    return any(b and len(b) >= 4 and (b == b_up or b in t_up) for b in blocked)
+    return any(
+        b and len(b) >= 4 and (b == b_up or re.search(rf"\b{re.escape(b)}\b", b_up))
+        for b in blocked
+    )
 
 
 def normalize_upc(val: Any) -> str:
@@ -343,7 +333,9 @@ def save_catalog(rows: List[Dict[str, Any]]) -> None:
     pq_path = INDEXED_DIR / "clearbrand_normalized.parquet"
     if pq_path.exists():
         try:
-            dfs.append(pd.read_parquet(pq_path))
+            old_df = pd.read_parquet(pq_path)
+            if "mpn_clean" in old_df.columns:
+                dfs.append(old_df)
         except Exception:
             pass
 
@@ -466,7 +458,7 @@ def scrape_category(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Clearbrand Scraper v4.6 (/buyer-login + /api/buyer-catalog)")
+    parser = argparse.ArgumentParser(description="Clearbrand Scraper v4.7 (/buyer-login + /api/buyer-catalog)")
     parser.add_argument("--max-items", type=int, default=50000)
     parser.add_argument("--max-pages", type=int, default=200, help="Max pages per category")
     parser.add_argument(
@@ -476,6 +468,7 @@ def main() -> None:
     )
     parser.add_argument("--skip-keepa", action="store_true", help="Kept for CLI compatibility")
     parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape/enqueue (skip matcher & sheet sync)")
+    parser.add_argument("--run-pipeline", action="store_true", help="Explicitly run daemon and sheet backlog push")
     args = parser.parse_args()
 
     lock_fp = open(SCRAPER_LOCK, "w")
@@ -504,9 +497,9 @@ def main() -> None:
         rows = list(records_by_asin.values())[: args.max_items]
         save_catalog(rows)
         has_any_upc = any(bool(r.get("upc")) for r in rows)
-        logger.info("Clearbrand v4.6 complete: clean_portal_skus=%d | has_upcs=%s", len(rows), has_any_upc)
+        logger.info("Clearbrand v4.7 complete: clean_portal_skus=%d | has_upcs=%s", len(rows), has_any_upc)
 
-        if rows and not args.skip_pipeline:
+        if args.run_pipeline and rows and not args.skip_pipeline:
             pipeline_cmds: List[List[str]] = [
                 [sys.executable, str(ROOT_DIR / "tools" / "auto_cross_catalog_matcher_daemon.py"), "--run-once"],
                 [
