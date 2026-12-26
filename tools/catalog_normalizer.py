@@ -1,20 +1,30 @@
 #!/usr/bin/env python3
 """
-tools/catalog_normalizer.py (v7.4 — Multi-Alias Cost/MPN Mapping + Embedded UPC Extraction)
-------------------------------------------------------------------------------------------
+tools/catalog_normalizer.py (v7.5 — Canonical Stems + 13->12 EAN->UPC + Title Hygiene + Excluded Vendor Guard)
+----------------------------------------------------------------------------------------------------------------
 Universal Multi-Tab Distributor & Manufacturer Catalog Normalizer:
 - Reads ALL tabs of multi-sheet .xlsx / .xls workbooks (plus .csv / .tsv / .parquet).
 - Auto-detects header rows (up to row 30) across messy distributor price lists.
 - Prioritizes wholesale/net cost columns over list/retail price, maps all SKU/MPN/item_code
   aliases cleanly into `mpn` and `mpn_clean`, extracts 12-14 digit UPCs from both dedicated
-  columns and product titles/SKUs, and outputs `<vendor>_normalized.parquet` and `.csv`.
+  columns and product titles/SKUs, and outputs `<canonical_stem>_normalized.parquet` and `.csv`.
+
+Upgrades in v7.5:
+- Enforces `CANONICAL_STEM_MAP` so short-name aliases (`atlantic`, `jb`, `global`, `lollicup`, `motion`)
+  never create duplicate `*_normalized.parquet` files in `indexed/`.
+- Adds `clean_title()` (`html.unescape()` + shipping-warning strip) and `13->12` leading-zero EAN->UPC
+  normalization inside `normalize_gtin14()`.
+- Adds `clean_mpn` alias column and `order_method` (`HAS_UPC` / `ORDER_BY_MPN` / `BCI_MISSING_UPC`)
+  for full compatibility with `auto_cross_catalog_matcher_daemon.py` v3.11 and `scrape_template.py` v3.10.
+- Blocks permanently excluded vendors (`ZORO`, `MIDLAND`) from being normalized into `indexed/`.
 """
 
+import html
 import logging
 import re
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set, Tuple
 
 import pandas as pd
 
@@ -24,9 +34,20 @@ if str(ROOT_DIR) not in sys.path:
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] CatalogNormalizer: %(message)s"
+    format="%(asctime)s [%(levelname)s] CatalogNormalizer: %(message)s",
 )
 logger = logging.getLogger("CatalogNormalizer")
+
+EXCLUDED_VENDORS: Tuple[str, ...] = ("ZORO", "MIDLAND")
+UPC_REQUIRED_VENDORS: Set[str] = {"BCI"}
+
+CANONICAL_STEM_MAP: Dict[str, str] = {
+    "atlantic": "atlantic_spice",
+    "jb": "jb_tools",
+    "global": "global_industrial",
+    "lollicup": "lollicupstore",
+    "motion": "motion_industries",
+}
 
 COLUMN_ALIASES = {
     "mpn": [
@@ -34,48 +55,58 @@ COLUMN_ALIASES = {
         "manufacturer part", "manufacturer part number", "part #", "part number", "part no",
         "part_no", "item #", "item number", "item no", "item_no", "item", "item_code",
         "sku", "vendor sku", "distributor sku", "model", "model #", "model number",
-        "catalog #", "catalog no", "product code", "material", "material number", "article"
+        "catalog #", "catalog no", "product code", "material", "material number", "article",
     ],
     "upc": [
         "upc", "upc_gtin14", "gtin14", "gtin-14", "gtin", "upc code", "upc #", "upc-a",
         "upc_a", "ean", "ean-13", "ean13", "barcode", "upc/ean", "upc / ean", "item upc",
-        "unit upc", "each upc", "sell upc", "case upc"
+        "unit upc", "each upc", "sell upc", "case upc",
     ],
     "title": [
         "title", "description", "item description", "product description",
         "product name", "item name", "name", "short description", "long description",
-        "desc", "detail", "product"
+        "desc", "detail", "product",
     ],
     "brand": [
         "brand", "brand name", "manufacturer", "mfg", "mfg name", "manufacturer name",
-        "vendor", "line", "product line", "make", "supplier"
+        "vendor", "line", "product line", "make", "supplier",
     ],
     "unit_cost": [
         "unit cost", "unit_cost", "wholesale cost", "wholesale_cost", "wholesale price",
         "promo_unit_cost", "net cost", "net price", "your cost", "dealer cost", "dealer price",
         "distributor cost", "contract price", "each price", "unit price", "cost",
-        "sale price", "promo price", "price", "wholesale", "sell price", "jobber", "list price"
+        "sale price", "promo price", "price", "wholesale", "sell price", "jobber", "list price",
     ],
     "pack_qty": [
         "pack", "pack qty", "pack_qty", "pack size", "case qty", "case_qty", "case pack",
-        "qty per pack", "uom qty", "sell qty", "min qty", "moq", "unit qty", "std pack", "box qty"
+        "qty per pack", "uom qty", "sell qty", "min qty", "moq", "unit qty", "std pack", "box qty",
     ],
     "uom": [
-        "uom", "unit of measure", "unit", "selling unit", "order unit", "pkg"
+        "uom", "unit of measure", "unit", "selling unit", "order unit", "pkg",
     ],
     "in_stock": [
         "stock", "in stock", "in_stock", "qty available", "available", "avail", "inventory",
-        "on hand", "status", "availability", "stock status"
+        "on hand", "status", "availability", "stock status",
     ],
     "direct_url": [
-        "url", "link", "product url", "item url", "direct url", "direct_url", "source_url", "web link", "href"
-    ]
+        "url", "link", "product url", "item url", "direct url", "direct_url", "source_url", "web link", "href",
+    ],
 }
 
 SKIP_TAB_KEYWORDS = (
     "instruction", "readme", "read me", "cover", "terms", "table of contents",
-    "toc", "legend", "notes", "summary", "index", "guide", "contact"
+    "toc", "legend", "notes", "summary", "index", "guide", "contact",
 )
+
+
+def clean_title(raw_val) -> str:
+    """Ingest hygiene: unescape HTML entities and strip glued shipping warnings."""
+    if raw_val is None or (isinstance(raw_val, float) and pd.isna(raw_val)):
+        return ""
+    t = html.unescape(str(raw_val))
+    t = re.sub(r"May melt during shipment.*$", "", t, flags=re.IGNORECASE)
+    t = re.sub(r"Ships? (?:in|from) (?:cool|cold|refrigerated).*$", "", t, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", t).strip()
 
 
 def normalize_gtin14(raw_val) -> str:
@@ -94,6 +125,8 @@ def normalize_gtin14(raw_val) -> str:
     digits = re.sub(r"\D", "", s)
     if len(digits) < 8 or len(digits) > 14 or len(set(digits)) == 1:
         return ""
+    if len(digits) == 13 and digits.startswith("0"):
+        digits = digits[1:]
     return digits.zfill(14)
 
 
@@ -231,7 +264,7 @@ def _normalize_dataframe(df_raw: pd.DataFrame, vendor_name: str, tab_name: str =
         raw_stock = row[col_map["in_stock"]] if "in_stock" in col_map else "YES"
         raw_url = row[col_map["direct_url"]] if "direct_url" in col_map else ""
 
-        title = str(raw_title).strip() if not pd.isna(raw_title) else ""
+        title = clean_title(raw_title)
         mpn_raw_str = str(raw_mpn).strip() if not pd.isna(raw_mpn) else ""
         if mpn_raw_str.endswith(".0") and mpn_raw_str[:-2].isdigit():
             mpn_raw_str = mpn_raw_str[:-2]
@@ -253,19 +286,28 @@ def _normalize_dataframe(df_raw: pd.DataFrame, vendor_name: str, tab_name: str =
         in_stock = "NO" if any(k in stock_str for k in ("OUT", "BACKORDER", "DISCONT", "NO")) else "YES"
         direct_url = str(raw_url).strip() if not pd.isna(raw_url) and str(raw_url).startswith("http") else ""
 
+        if gtin14:
+            order_method = "HAS_UPC"
+        elif vendor_name in UPC_REQUIRED_VENDORS:
+            order_method = "BCI_MISSING_UPC"
+        else:
+            order_method = "ORDER_BY_MPN"
+
         records.append({
             "vendor": vendor_name,
             "brand": brand,
             "mpn": mpn_raw_str or mpn_clean,
             "mpn_clean": mpn_clean,
+            "clean_mpn": mpn_clean,
             "upc_gtin14": gtin14,
+            "order_method": order_method,
             "title": title,
             "unit_cost": unit_cost,
             "pack_qty": pack_qty,
             "uom": str(raw_uom).strip() if not pd.isna(raw_uom) else "EA",
             "in_stock": in_stock,
             "direct_url": direct_url,
-            "source_tab": tab_name
+            "source_tab": tab_name,
         })
 
     if not records:
@@ -283,7 +325,12 @@ def normalize_catalog(input_path: Path, output_dir: Path, vendor_override: str =
         return None
 
     vendor_name = (vendor_override or input_path.stem.split("_")[0]).strip().upper()
-    slug = re.sub(r"[^a-z0-9]+", "_", vendor_name.lower()).strip("_") or "catalog"
+    if any(ex in vendor_name for ex in EXCLUDED_VENDORS):
+        logger.info(f"Skipping excluded vendor {vendor_name} ({input_path.name}).")
+        return None
+
+    raw_slug = re.sub(r"[^a-z0-9]+", "_", vendor_name.lower()).strip("_") or "catalog"
+    slug = CANONICAL_STEM_MAP.get(raw_slug, raw_slug)
 
     frames: List[pd.DataFrame] = []
     suffix = input_path.suffix.lower()
