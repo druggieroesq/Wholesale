@@ -1,21 +1,36 @@
 #!/usr/bin/env python3
 """
-tools/sync_normalized_ip_blocklist.py (v20.69)
+tools/sync_normalized_ip_blocklist.py (v20.70)
 ----------------------------------------------
 1. Normalizes all brands via NFD accent-stripping (matching Code.gs stripAccentsUpper)
    so variants like LANCÔME -> LANCOME are caught deterministically.
-2. Syncs /app/data/ip_blocklist.json with the full 2026.12.13 PERMANENT_BLOCK set.
-3. Logs matching ASINs into rejected_asins, marks verified_deals as BLOCKED_IP_BRAND,
-   and deletes blocked rows from candidate_cache.
-4. Patches /app/tools/push_full_backlog_to_sheet.py to use _norm_brand() + num_sellers >= 2.
+2. Preserves the 2026.12.17 dict schema (`brands`, `bci_restricted_vendor_numbers`,
+   `permanent_blocks`) instead of overwriting structured entries.
+3. Uses word-boundary regex matching, WAL + 60s busy_timeout, ISO-8601 UTC timestamps,
+   and NEVER modifies `PO #1 FINALIZED` or `FINALIZED` rows in `verified_deals`.
+4. Loads `.env` so `DATA_DIR` / `DB_PATH` work cleanly from cron or CLI.
 5. Prints the Top 30 IP-clean, multi-seller wholesale brands (num_sellers >= 2).
 """
 
 import json
+import os
 import re
 import sqlite3
 import unicodedata
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Dict, Set
+
+from dotenv import load_dotenv
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(ROOT_DIR / ".env", override=False)
+
+DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data"))
+if not DATA_DIR.exists():
+    DATA_DIR = ROOT_DIR / "data"
+DB_PATH = os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db"))
+IP_FILE = DATA_DIR / "ip_blocklist.json"
 
 
 def strip_accents_upper(s: str) -> str:
@@ -26,6 +41,18 @@ def strip_accents_upper(s: str) -> str:
     s = s.upper().replace("'", "").replace("’", "").replace(".", "")
     s = re.sub(r"[^A-Z0-9&+\s-]", " ", s)
     return re.sub(r"\s+", " ", s).strip()
+
+
+def is_brand_blocked(brand: str, blocked_set: Set[str]) -> bool:
+    nb = strip_accents_upper(brand)
+    if not nb:
+        return False
+    if nb in blocked_set:
+        return True
+    return any(
+        len(blk) >= 4 and re.search(rf"\b{re.escape(blk)}\b", nb)
+        for blk in blocked_set
+    )
 
 
 FULL_PERMANENT_BLOCKS = {
@@ -159,43 +186,75 @@ FULL_PERMANENT_BLOCKS = {
 
 def main():
     normalized_block_set = {strip_accents_upper(b) for b in FULL_PERMANENT_BLOCKS}
-    ip_file = Path("/app/data/ip_blocklist.json")
-    ip_file.parent.mkdir(parents=True, exist_ok=True)
+    brands_by_name: Dict[str, Dict[str, Any]] = {}
+    bci_vendor_numbers: Set[str] = set()
+    IP_FILE.parent.mkdir(parents=True, exist_ok=True)
 
-    if ip_file.exists():
-        raw_ip = json.loads(ip_file.read_text())
+    if IP_FILE.exists():
+        raw_ip = json.loads(IP_FILE.read_text(encoding="utf-8"))
         if isinstance(raw_ip, list):
             for item in raw_ip:
                 if isinstance(item, str):
-                    normalized_block_set.add(strip_accents_upper(item))
-            ip_file.write_text(json.dumps(sorted(normalized_block_set), indent=2) + "\n")
+                    nb = strip_accents_upper(item)
+                    if nb:
+                        normalized_block_set.add(nb)
         elif isinstance(raw_ip, dict):
+            bci_vendor_numbers.update(
+                str(v).strip() for v in raw_ip.get("bci_restricted_vendor_numbers", []) if v
+            )
             for item in raw_ip.get("permanent_blocks", []):
-                normalized_block_set.add(strip_accents_upper(item))
+                if isinstance(item, str):
+                    nb = strip_accents_upper(item)
+                    if nb:
+                        normalized_block_set.add(nb)
             for item in raw_ip.get("brands", []):
-                if isinstance(item, dict) and item.get("status") == "PERMANENT_BLOCK":
-                    normalized_block_set.add(strip_accents_upper(item["brand"]))
-            ip_file.write_text(json.dumps({
-                "version": "2026.12.13",
-                "matching_mode": "EXACT_NORMALIZED_BRAND_FIELD",
-                "permanent_blocks": sorted(normalized_block_set)
-            }, indent=2) + "\n")
-    else:
-        ip_file.write_text(json.dumps(sorted(normalized_block_set), indent=2) + "\n")
+                if isinstance(item, str):
+                    nb = strip_accents_upper(item)
+                    if nb:
+                        normalized_block_set.add(nb)
+                elif isinstance(item, dict) and item.get("brand"):
+                    nb = strip_accents_upper(item["brand"])
+                    if nb:
+                        brands_by_name[nb] = {
+                            "brand": nb,
+                            "reason": str(item.get("reason", "IP Blocklist")),
+                            "status": str(item.get("status", "PERMANENT_BLOCK")),
+                        }
+                        if brands_by_name[nb]["status"].upper() == "PERMANENT_BLOCK":
+                            normalized_block_set.add(nb)
 
-    conn = sqlite3.connect("/app/data/hunter_engine.db", timeout=30)
+    for nb in sorted(normalized_block_set):
+        brands_by_name.setdefault(nb, {
+            "brand": nb,
+            "reason": "IP Blocklist",
+            "status": "PERMANENT_BLOCK",
+        })
+
+    payload = {
+        "version": "2026.12.17",
+        "matching_mode": "EXACT_NORMALIZED_BRAND_FIELD",
+        "bci_restricted_vendor_numbers": sorted(bci_vendor_numbers),
+        "permanent_blocks": sorted(normalized_block_set),
+        "brands": [brands_by_name[k] for k in sorted(brands_by_name.keys())],
+    }
+    IP_FILE.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+    conn = sqlite3.connect(DB_PATH, timeout=60.0)
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 60000")
     conn.create_function("NORM_BRAND", 1, strip_accents_upper)
     cur = conn.cursor()
 
     cur.execute("CREATE TABLE IF NOT EXISTS rejected_asins (asin TEXT PRIMARY KEY, reason TEXT, rejected_at TEXT)")
+    now_iso = datetime.now(timezone.utc).isoformat()
 
     cc_brands = [
         r[0] for r in cur.execute("SELECT DISTINCT brand FROM candidate_cache WHERE brand IS NOT NULL").fetchall()
-        if strip_accents_upper(r[0]) in normalized_block_set
+        if is_brand_blocked(r[0], normalized_block_set)
     ]
     vd_brands = [
         r[0] for r in cur.execute("SELECT DISTINCT brand FROM verified_deals WHERE brand IS NOT NULL").fetchall()
-        if strip_accents_upper(r[0]) in normalized_block_set
+        if is_brand_blocked(r[0], normalized_block_set)
     ]
 
     cc_deleted = 0
@@ -204,9 +263,9 @@ def main():
         ph = ",".join(["?"] * len(chunk))
         cur.execute(f"""
             INSERT OR IGNORE INTO rejected_asins (asin, reason, rejected_at)
-            SELECT UPPER(TRIM(asin)), 'PERMANENT_IP_BLOCKLIST_NORM', datetime('now')
+            SELECT UPPER(TRIM(asin)), 'PERMANENT_IP_BLOCKLIST_NORM', ?
             FROM candidate_cache WHERE brand IN ({ph})
-        """, chunk)
+        """, [now_iso, *chunk])
         cc_deleted += cur.execute(f"DELETE FROM candidate_cache WHERE brand IN ({ph})", chunk).rowcount
 
     vd_marked = 0
@@ -215,37 +274,20 @@ def main():
         ph = ",".join(["?"] * len(chunk))
         cur.execute(f"""
             INSERT OR IGNORE INTO rejected_asins (asin, reason, rejected_at)
-            SELECT UPPER(TRIM(asin)), 'PERMANENT_IP_BLOCKLIST_NORM', datetime('now')
+            SELECT UPPER(TRIM(asin)), 'PERMANENT_IP_BLOCKLIST_NORM', ?
             FROM verified_deals WHERE brand IN ({ph})
-        """, chunk)
+              AND UPPER(COALESCE(notes, '')) NOT LIKE '%FINALIZED%'
+        """, [now_iso, *chunk])
         vd_marked += cur.execute(f"""
-            UPDATE verified_deals SET status = 'BLOCKED_IP_BRAND'
-            WHERE brand IN ({ph}) AND COALESCE(status,'') != 'BLOCKED_IP_BRAND'
-        """, chunk).rowcount
+            UPDATE verified_deals SET status = 'BLOCKED_IP_BRAND', updated_at = ?
+            WHERE brand IN ({ph})
+              AND COALESCE(status, '') != 'BLOCKED_IP_BRAND'
+              AND UPPER(COALESCE(notes, '')) NOT LIKE '%FINALIZED%'
+        """, [now_iso, *chunk]).rowcount
 
     conn.commit()
-    print(f"Synced {ip_file} ({len(normalized_block_set)} normalized blocks).", flush=True)
+    print(f"Synced {IP_FILE} ({len(normalized_block_set)} normalized blocks | {len(bci_vendor_numbers)} BCI vendor IDs).", flush=True)
     print(f"Purged SQLite: {cc_deleted} candidate_cache rows deleted, {vd_marked} verified_deals marked BLOCKED_IP_BRAND.\n", flush=True)
-
-    p = Path("/app/tools/push_full_backlog_to_sheet.py")
-    if p.exists():
-        code = p.read_text()
-        norm_helper = '''import unicodedata as _ud
-def _norm_brand(s: str) -> str:
-    if not s:
-        return ""
-    s = "".join(ch for ch in _ud.normalize("NFD", str(s)) if _ud.category(ch) != "Mn")
-    s = s.upper().replace("'", "").replace("’", "").replace(".", "")
-    return re.sub(r"\\s+", " ", re.sub(r"[^A-Z0-9&+\\s-]", " ", s)).strip()
-'''
-        if "def _norm_brand(" not in code:
-            code = code.replace("BLOCKED_ASINS =", norm_helper + "BLOCKED_ASINS =")
-        code = code.replace("brand.upper() in BLOCKED_BRANDS", "_norm_brand(brand) in BLOCKED_BRANDS")
-        code = code.replace(
-            'if cost_source == "MODELED_ESTIMATE" and (our_share < 0.5 or our_monthly_profit < 25.0):',
-            'if cost_source == "MODELED_ESTIMATE" and (total_sellers < 2 or our_share < 0.5 or our_monthly_profit < 25.0):'
-        )
-        p.write_text(code)
 
     print("=== CLEAN TOP 30 REAL MULTI-SELLER WHOLESALE BRANDS (num_sellers >= 2, ZERO ACCENT/PL LEAKS) ===", flush=True)
     rows = cur.execute("""
