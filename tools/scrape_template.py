@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-tools/scrape_template.py (v3.9 — Explicit --run-pipeline Gate + Canonical Parquet Stem Guard)
-----------------------------------------------------------------------------------------------
+tools/scrape_template.py (v3.10 — Word-Boundary Blocklist + Parquet Hygiene + Explicit --run-pipeline)
+------------------------------------------------------------------------------------------------------
 Standardized template for newly approved wholesale/B2B distributor scrapers:
 - Reads vendor-specific <VENDOR>_USER / <VENDOR>_PASS first, with shared global
   DISTRIBUTOR_USER / DISTRIBUTOR_PASS fallback.
@@ -15,12 +15,13 @@ Standardized template for newly approved wholesale/B2B distributor scrapers:
 - Permanently blocks ZORO and MIDLAND METAL from running through the template.
 - Uses shared `tools/keepa_client.py` (`KeepaClient` v2.0, `min_tokens_floor=5`, `pace_sleep_sec=15`)
   and `yield_if_catalog_priority` to respect `/tmp/keepa_catalog_priority.lock`.
-- Enforces NFD-normalized IP blocklist (`permanent_blocks` + structured entries).
+- Enforces NFD-normalized IP blocklist with exact/word-boundary regex matching (`is_blocked()`).
 - Writes normalized CSV and Parquet files (`<Vendor>_Catalog.csv`, `<canonical_stem>_normalized.csv/.parquet`)
   to `incoming/` and `indexed/` with canonical `mpn_clean`, `upc_gtin14`, `unit_cost`, `pack_qty`, and `order_method`.
+- v3.10: Upgrades `is_blocked()` to word-boundary regex and guards Parquet merge against legacy rows.
 - v3.9: Enforces canonical Parquet stems to prevent duplicate short-name files in `indexed/`.
 - v3.9: Only chains `spapi_upc_matcher.py` / `auto_cross_catalog_matcher_daemon.py` / sheet sync
-  when `--run-pipeline` is explicitly passed (prevents accidental Keepa token contention with Hunter v4.0).
+  when `--run-pipeline` is explicitly passed (prevents accidental Keepa token contention).
 - Auto-sanitizes existing `NORM_PQ` MPNs on startup so historical rows stay clean.
 - Registers every SKU into SQLite `catalog_ingest_queue` (WAL + 60s busy_timeout + ISO-8601 UTC).
 """
@@ -235,13 +236,14 @@ def load_blocked_brands() -> Set[str]:
 
 
 def is_blocked(brand: str, blocked: Set[str]) -> bool:
+    """v3.10: Exact brand or word-boundary regex match on normalized brand only."""
     b = norm_brand(brand)
     if not b or b in (VENDOR_NAME, "UNKNOWN", "GENERIC", "NA") or b in blocked:
         return True
-    for blk in blocked:
-        if len(blk) >= 5 and (b == blk or b.startswith(blk + " ") or (" " + blk) in b):
-            return True
-    return False
+    return any(
+        len(blk) >= 4 and (b == blk or re.search(rf"\b{re.escape(blk)}\b", b))
+        for blk in blocked
+    )
 
 
 def normalize_upc(val: Any) -> str:
@@ -395,7 +397,7 @@ def harvest_catalog(blocked: Set[str], max_items: int = 0, inbound_per_unit: flo
 
     user, pwd = get_distributor_credentials(VENDOR_PREFIX)
     if not user or not pwd:
-        raise RuntimeError(f"FAIL-CLOSED: Set DISTRIBUTOR_USER/DISTRIBUTOR_PASS (or {VENDOR_PREFIX}_USER/PASS) in .env")
+        raise RuntimeError(f"FAIL-CLOSED: Set {VENDOR_PREFIX}_USER/{VENDOR_PREFIX}_PASS (or DISTRIBUTOR_USER/PASS) in .env")
 
     # Implement authenticated Playwright/API storefront crawl for the specific distributor here.
     # Pass `proxy=proxy_cfg` into `p.chromium.launch(...)` when `proxy_cfg` is not None.
@@ -471,7 +473,9 @@ def run_ingestion(
             dfs = [df_new]
             if NORM_PQ.exists():
                 try:
-                    dfs.append(pd.read_parquet(NORM_PQ))
+                    old_df = pd.read_parquet(NORM_PQ)
+                    if "mpn_clean" in old_df.columns and "title" in old_df.columns:
+                        dfs.append(old_df)
                 except Exception:
                     pass
 
@@ -495,7 +499,7 @@ def run_ingestion(
             has_any_upc = False
             total_out = sanitized_existing
 
-        # v3.9: Only run downstream matcher/daemon when explicitly requested via --run-pipeline
+        # v3.9+: Only run downstream matcher/daemon when explicitly requested via --run-pipeline
         if run_pipeline and not skip_pipeline:
             pipeline_cmds: List[List[str]] = []
             if has_any_upc:
@@ -530,7 +534,7 @@ def run_ingestion(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=f"{VENDOR_DISPLAY} Catalog Scraper v3.9")
+    parser = argparse.ArgumentParser(description=f"{VENDOR_DISPLAY} Catalog Scraper v3.10")
     parser.add_argument("--max-items", type=int, default=0, help="Max items to harvest (0 = full catalog)")
     parser.add_argument("--inbound-per-unit", type=float, default=0.35, help="Estimated inbound shipping/prep per unit")
     parser.add_argument("--run-pipeline", action="store_true", help="Explicitly run SP-API UPC matcher (if UPCs exist), daemon, and 75-row sheet sync")
