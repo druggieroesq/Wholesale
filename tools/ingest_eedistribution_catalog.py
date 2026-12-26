@@ -1,22 +1,16 @@
 #!/usr/bin/env python3
 """
-tools/ingest_eedistribution_catalog.py (v3.6 — MPN-First + Ingest Hygiene + raw_upc Backfill + Smart SP-API Hook)
------------------------------------------------------------------------------------------------------------------
-Full-Catalog Authenticated EE Distribution All-Brand & Strict Marketplace-Restriction Scraper:
-- Authenticates via POST https://www.eedistribution.com/Account/Login with `__RequestVerificationToken`
-  using universal `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS` (with optional `EE_DIST_EMAIL` / `EE_DIST_PASSWORD` fallback).
-- Fail-closed authentication guard (aborts immediately if login fails so restricted items are never misclassified).
-- Auto-discovers ALL sellable brand slugs on eedistribution.com when `--all-brands` is passed
-  (or no `--brands` restriction is specified), filtered by NFD-normalized IP blocklist.
-- Enforces the 5-Layer 3rd-Party / Amazon / eBay Restriction Detector on both listing cards and PDPs.
-- Policy aligned with v3.3 matcher & v20.86 sheet pusher:
-  * UPC is a BONUS (`HAS_UPC`), NOT a requirement — rows pass cleanly via MPN/SKU (`ORDER_BY_MPN`).
-  * Ingest hygiene: `clean_title()` (`html.unescape()` + shipping-warning strip) and 13->12 EAN->UPC normalization.
-- Exports canonical `incoming/EEDistribution_Catalog.csv`, `indexed/EEDistribution_Catalog.csv`, and
-  `indexed/eedistribution_normalized.csv/.parquet`, and registers SKUs in SQLite `catalog_ingest_queue`
-  with `raw_upc` backfill.
-- Smart SP-API hook: only calls `spapi_upc_matcher.py --vendors EEDISTRIBUTION` when UPCs actually exist,
-  then `auto_cross_catalog_matcher_daemon.py --run-once` and `push_full_backlog_to_sheet.py --batch-size 75`.
+tools/ingest_eedistribution_catalog.py (v3.7 — Word-Boundary IP Shield + --run-pipeline Fix + Vendor-First Creds)
+--------------------------------------------------------------------------------------------------------------------
+Upgrades in v3.7:
+- Actually gates downstream `spapi_upc_matcher.py`, `auto_cross_catalog_matcher_daemon.py`,
+  and `push_full_backlog_to_sheet.py` behind explicit `--run-pipeline` flag (previously ignored).
+- Fixes `is_brand_blocked()` to use exact brand or word-boundary regex instead of raw substring.
+- Checks vendor-specific `EE_DIST_EMAIL` / `EE_DIST_PASSWORD` first before falling back to
+  shared `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS`.
+- Guards Parquet merge in `flush_outputs()` against legacy rows missing `mpn`.
+- Preserves v3.6 fail-closed `/Account/Login` auth, 5-Layer 3rd-Party Restriction Detector,
+  MPN-first `order_method`, `clean_title()`, 13->12 EAN->UPC normalization, and `raw_upc` backfill.
 """
 
 import argparse
@@ -52,7 +46,7 @@ VENDOR_NAME = "EEDISTRIBUTION"
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] EEDistIngest: %(message)s"
+    format="%(asctime)s [%(levelname)s] EEDistIngest: %(message)s",
 )
 logger = logging.getLogger("EEDistIngest")
 
@@ -83,20 +77,19 @@ BASE_URL = "https://www.eedistribution.com"
 HOME_URL = f"{BASE_URL}/"
 LOGIN_POST_URL = f"{BASE_URL}/Account/Login"
 
-DISTRIBUTOR_USER = (
-    os.getenv("DISTRIBUTOR_USER")
-    or os.getenv("DISTRIBUTOR_EMAIL")
-    or os.getenv("EE_DIST_EMAIL")
-    or os.getenv("EE_USER")
-    or ""
-).strip().strip('"').strip("'")
-DISTRIBUTOR_PASS = (
-    os.getenv("DISTRIBUTOR_PASS")
-    or os.getenv("DISTRIBUTOR_PASSWORD")
-    or os.getenv("EE_DIST_PASSWORD")
-    or os.getenv("EE_PASS")
-    or ""
-).strip().strip('"').strip("'")
+
+def get_ee_credentials() -> Tuple[str, str]:
+    """Vendor-specific EE_DIST_EMAIL / EE_DIST_PASSWORD first, then shared DISTRIBUTOR_USER / PASS."""
+    def first(*names: str) -> str:
+        return next((v.strip().strip('"').strip("'") for n in names if (v := os.getenv(n))), "")
+
+    user = first("EE_DIST_EMAIL", "EE_USER")
+    pwd = first("EE_DIST_PASSWORD", "EE_PASS")
+    if not (user and pwd):
+        user = first("DISTRIBUTOR_USER", "DISTRIBUTOR_EMAIL")
+        pwd = first("DISTRIBUTOR_PASS", "DISTRIBUTOR_PASSWORD")
+    return user, pwd
+
 
 HEADERS = {
     "User-Agent": (
@@ -130,7 +123,7 @@ EE_WHITELIST_OVERRIDE = {
     "ABYSSE", "BANPRESTO", "TAMASHII NATIONS", "HOT TOYS", "JAKKS PACIFIC",
     "PLAYMATES", "TRICK OR TREAT STUDIOS", "WIZKIDS", "RAVENSBURGER",
     "ULTRA PRO", "KONAMI", "GUND", "BIOWORLD", "PALADONE", "YOUTOOZ",
-    "KIDROBOT", "BEAST KINGDOM", "IRON STUDIOS", "SIDESHOW", "SQUARE ENIX"
+    "KIDROBOT", "BEAST KINGDOM", "IRON STUDIOS", "SIDESHOW", "SQUARE ENIX",
 }
 
 DEFAULT_SEED_BRAND_SLUGS = [
@@ -142,7 +135,7 @@ DEFAULT_SEED_BRAND_SLUGS = [
     "ultra-pro", "konami", "gund", "bioworld", "paladone", "youtooz",
     "kidrobot", "beast-kingdom", "iron-studios", "sideshow", "square-enix",
     "aquarius", "usaopoly", "the-noble-collection", "factory-entertainment",
-    "enesco", "department-56", "schleich", "papo", "safari-ltd", "melissa-and-doug"
+    "enesco", "department-56", "schleich", "papo", "safari-ltd", "melissa-and-doug",
 ]
 
 
@@ -190,11 +183,12 @@ def load_blocked_brands() -> Tuple[Set[str], List[str]]:
         except Exception:
             pass
     blocked -= EE_WHITELIST_OVERRIDE
-    multi_word = [b for b in sorted(blocked) if len(b) >= 5]
+    multi_word = [b for b in sorted(blocked) if len(b) >= 4]
     return blocked, multi_word
 
 
 def is_brand_blocked(brand: str, blocked: Set[str], multi_word: List[str]) -> bool:
+    """v3.7: Exact brand or word-boundary regex match on normalized brand only."""
     b = norm_brand(brand)
     if not b or len(b) < 3:
         return True
@@ -202,10 +196,10 @@ def is_brand_blocked(brand: str, blocked: Set[str], multi_word: List[str]) -> bo
         return False
     if b in blocked:
         return True
-    for entry in multi_word:
-        if b == entry or b.startswith(entry + " ") or (" " + entry) in b:
-            return True
-    return False
+    return any(
+        b == entry or re.search(rf"\b{re.escape(entry)}\b", b)
+        for entry in multi_word
+    )
 
 
 def get_with_backoff(session: requests.Session, url: str, timeout: int = 25) -> Optional[requests.Response]:
@@ -225,9 +219,10 @@ def get_with_backoff(session: requests.Session, url: str, timeout: int = 25) -> 
 
 
 def create_authenticated_session() -> requests.Session:
-    if not DISTRIBUTOR_USER or not DISTRIBUTOR_PASS:
+    dist_user, dist_pass = get_ee_credentials()
+    if not dist_user or not dist_pass:
         raise RuntimeError(
-            "FAIL-CLOSED: Missing DISTRIBUTOR_USER/DISTRIBUTOR_PASS (or EE_DIST_EMAIL/EE_DIST_PASSWORD) in environment variables."
+            "FAIL-CLOSED: Missing EE_DIST_EMAIL/EE_DIST_PASSWORD (or DISTRIBUTOR_USER/DISTRIBUTOR_PASS) in environment variables."
         )
 
     session = requests.Session()
@@ -251,8 +246,8 @@ def create_authenticated_session() -> requests.Session:
         if name:
             payload[name] = inp.get("value", "")
 
-    payload["AccNumOrEmail"] = DISTRIBUTOR_USER
-    payload["Password"] = DISTRIBUTOR_PASS
+    payload["AccNumOrEmail"] = dist_user
+    payload["Password"] = dist_pass
     payload["RememberMe"] = "true"
     payload.setdefault("ReturnUrl", "/")
 
@@ -274,11 +269,11 @@ def create_authenticated_session() -> requests.Session:
 
     if not is_logged_in:
         raise RuntimeError(
-            f"FAIL-CLOSED: EE Distribution /Account/Login authentication failed for {DISTRIBUTOR_USER}. "
+            f"FAIL-CLOSED: EE Distribution /Account/Login authentication failed for {dist_user}. "
             "Refusing to scrape unauthenticated pages where marketplace restrictions may be hidden."
         )
 
-    logger.info(f"Authenticated EE Distribution wholesale session verified ({DISTRIBUTOR_USER}) via /Account/Login.")
+    logger.info(f"Authenticated EE Distribution wholesale session verified ({dist_user}) via /Account/Login.")
     return session
 
 
@@ -326,7 +321,7 @@ def check_ee_marketplace_eligibility(soup: BeautifulSoup, raw_html: str) -> Tupl
         ".restriction", ".restrictions", ".marketplace-restriction",
         ".product-restrictions", ".alert-warning", ".alert-danger",
         ".notice", ".warning", "[class*='restrict']", "[id*='restrict']",
-        "[data-restriction]", "[data-marketplace]"
+        "[data-restriction]", "[data-marketplace]",
     ]
     for sel in alert_selectors:
         for el in soup.select(sel):
@@ -419,7 +414,7 @@ def discover_brand_product_urls(
                                 rejected_records.append({
                                     "sku": full.rstrip("/").split("/")[-1].upper(),
                                     "url": full,
-                                    "reason": f"Grid Card Badge: {card_txt[:120]}"
+                                    "reason": f"Grid Card Badge: {card_txt[:120]}",
                                 })
                             break
 
@@ -669,12 +664,16 @@ def flush_outputs(approved_records: List[Dict[str, Any]], rejected_records: List
         dfs = [df_new]
         if NORM_PQ.exists():
             try:
-                dfs.append(pd.read_parquet(NORM_PQ))
+                old_df = pd.read_parquet(NORM_PQ)
+                if "mpn" in old_df.columns:
+                    dfs.append(old_df)
             except Exception:
                 pass
         elif OUT_CSV.exists():
             try:
-                dfs.append(pd.read_csv(OUT_CSV))
+                old_df = pd.read_csv(OUT_CSV)
+                if "mpn" in old_df.columns:
+                    dfs.append(old_df)
             except Exception:
                 pass
 
@@ -774,12 +773,12 @@ def trigger_downstream_match_and_sync(has_any_upc: bool = False):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Authenticated EE Distribution Full-Catalog Scraper v3.6 with 5-Layer Marketplace Gate")
+    parser = argparse.ArgumentParser(description="Authenticated EE Distribution Full-Catalog Scraper v3.7 with 5-Layer Marketplace Gate")
     parser.add_argument(
         "--brands",
         nargs="+",
         default=None,
-        help="Optional explicit brand slugs (defaults to auto-discovering ALL sellable brands on eedistribution.com)"
+        help="Optional explicit brand slugs (defaults to auto-discovering ALL sellable brands on eedistribution.com)",
     )
     parser.add_argument("--all-brands", action="store_true", help="Auto-discover and crawl ALL sellable brands on eedistribution.com")
     parser.add_argument("--max-pages", type=int, default=0, help="Max pagination pages per brand (0 = unlimited up to 100 pages)")
@@ -788,7 +787,7 @@ if __name__ == "__main__":
     parser.add_argument("--pdp-delay", type=float, default=2.2, help="Delay in seconds between PDP requests (avoids 429)")
     parser.add_argument("--include-preorders", action="store_true", help="Include pre-order items as well as In Stock Now")
     parser.add_argument("--enqueue-existing", action="store_true", help="Immediately enqueue existing EEDistribution_Catalog.csv into catalog_ingest_queue without re-scraping")
-    parser.add_argument("--run-pipeline", action="store_true", help="Run Cross-Catalog Matcher and Google Sheets sync after scraping")
+    parser.add_argument("--run-pipeline", action="store_true", help="Explicitly run SP-API UPC matcher, daemon, and Google Sheets sync after scraping")
     parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape/enqueue (skip SP-API/matcher/sheet sync)")
     args = parser.parse_args()
 
@@ -817,7 +816,7 @@ if __name__ == "__main__":
             in_stock_only=(not args.include_preorders),
             pdp_delay=args.pdp_delay,
         )
-        if not args.skip_pipeline and count > 0:
+        if args.run_pipeline and not args.skip_pipeline and count > 0:
             trigger_downstream_match_and_sync(has_any_upc=has_upcs)
         sys.exit(0)
     finally:
