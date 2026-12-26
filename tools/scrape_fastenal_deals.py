@@ -1,22 +1,18 @@
 #!/usr/bin/env python3
 """
-tools/scrape_fastenal_deals.py (v3.7 — Auto-Exports fastenal_normalized.parquet + Keepa Priority Lock + MPN-First)
-------------------------------------------------------------------------------------------------------------------
-- Authenticates to Fastenal (`fastenal.com`) using universal `DISTRIBUTOR_USER` and `DISTRIBUTOR_PASS`
-  environment variables (with optional `FASTENAL_USER` / `FASTENAL_PASS` fallback) in HTTP/1.1 Chromium.
-- Routes Playwright through `RESIDENTIAL_PROXY` (if set) to bypass Akamai datacenter blocks; if unset,
-  skips the blocked storefront crawl cleanly (unless `FORCE_NO_PROXY_SCRAPE=1`).
-- NEW in v3.7:
-  - Always merges & exports Keepa MRO Discovery leads into `indexed/fastenal_normalized.parquet/.csv`
-    (and `Fastenal_Catalog.csv`) so Fastenal is never missing from `indexed/` even without a residential proxy.
-  - Loads existing `fastenal_normalized.parquet` into `catalog_lookup` on startup.
-  - Integrates `yield_if_catalog_priority` before Keepa API calls.
-- Policy aligned with v3.6 matcher & v20.86 sheet pusher:
-  - UPC is a BONUS (`[HAS UPC]`), NOT a requirement for Fastenal — rows pass via MPN/SKU (`[ORDER BY MPN]`).
-  - Hard `COGS / Buy Box >= 15%` guard routes sub-15% anomalies to `QUARANTINED_PACK_CHECK`.
-- Ingest Hygiene: `clean_title()` (`html.unescape()` + shipping-warning strip), 13->12 EAN->UPC normalization,
-  and `raw_upc` backfill in SQLite `catalog_ingest_queue`.
-- Smart SP-API hook: only calls `spapi_upc_matcher.py --vendors FASTENAL` when UPCs actually exist.
+tools/scrape_fastenal_deals.py (v3.8 — Safe Upsert + Word-Boundary Blocklist + --run-pipeline Fix)
+--------------------------------------------------------------------------------------------------
+Upgrades in v3.8:
+- Replaces `INSERT OR REPLACE INTO verified_deals` with `upsert_verified_deal_safe()`
+  preserving terminal/audit statuses (`BLOCKED_IP_BRAND`, `REJECTED_*`, `FINALIZED`, etc.).
+- Fixes `is_blocked()` to use exact brand or word-boundary regex match on normalized brand only.
+- Strictly gates downstream `spapi_upc_matcher.py`, `auto_cross_catalog_matcher_daemon.py`,
+  and `push_full_backlog_to_sheet.py` behind explicit `--run-pipeline` flag.
+- Checks vendor-specific `FASTENAL_USER` / `FASTENAL_PASS` first before falling back to
+  shared `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS`.
+- Guards Parquet merge in `save_normalized_catalog()` against legacy rows missing key columns.
+- Preserves v3.7 `fastenal_normalized.parquet` export, `yield_if_catalog_priority`, MPN-first
+  `order_method`, `COGS / Buy Box >= 15%` guard, `clean_title()`, and `RESIDENTIAL_PROXY` support.
 """
 
 import argparse
@@ -63,7 +59,7 @@ MIN_VERIFIED_COGS_RATIO = float(os.getenv("MIN_VERIFIED_COGS_RATIO", "0.15"))
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] FastenalScraper: %(message)s"
+    format="%(asctime)s [%(levelname)s] FastenalScraper: %(message)s",
 )
 logger = logging.getLogger("FastenalScraper")
 
@@ -93,18 +89,6 @@ WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
 BASE_URL = "https://www.fastenal.com"
 SIGN_IN_URL = f"{BASE_URL}/logon/sign-in"
 SEARCH_API_PATH = "/catalog/api/product-search"
-DISTRIBUTOR_USER = (
-    os.getenv("DISTRIBUTOR_USER")
-    or os.getenv("FASTENAL_USER")
-    or os.getenv("FASTENAL_EMAIL")
-    or ""
-).strip().strip('"').strip("'")
-DISTRIBUTOR_PASS = (
-    os.getenv("DISTRIBUTOR_PASS")
-    or os.getenv("FASTENAL_PASS")
-    or os.getenv("FASTENAL_PASSWORD")
-    or ""
-).strip().strip('"').strip("'")
 KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "").strip()
 
 WEBHOOK_URL = os.getenv(
@@ -117,6 +101,19 @@ WEBHOOK_URL = os.getenv(
         ),
     ),
 ).strip()
+
+PRESERVED_STATUSES: Tuple[str, ...] = (
+    "REJECTED",
+    "REJECTED_BAD_COGS",
+    "REJECTED_PACK_AMBIGUOUS",
+    "BLOCKED_IP_BRAND",
+    "PO #1 FINALIZED",
+    "ZORO_PAUSED",
+    "PAUSED_VENDOR",
+    "LOW_VELOCITY_PRUNED",
+    "MANUAL_REVIEW",
+    "DISMISSED",
+)
 
 FASTENAL_SEARCH_TERMS = [
     "loctite adhesive",
@@ -193,6 +190,19 @@ HEADERS = {
 }
 
 
+def get_distributor_credentials() -> Tuple[str, str]:
+    """Vendor-specific FASTENAL_USER / PASS first, then shared DISTRIBUTOR_USER / PASS."""
+    def first(*names: str) -> str:
+        return next((v.strip().strip('"').strip("'") for n in names if (v := os.getenv(n))), "")
+
+    user = first("FASTENAL_USER", "FASTENAL_EMAIL")
+    pwd = first("FASTENAL_PASS", "FASTENAL_PASSWORD")
+    if not (user and pwd):
+        user = first("DISTRIBUTOR_USER", "DISTRIBUTOR_EMAIL")
+        pwd = first("DISTRIBUTOR_PASS", "DISTRIBUTOR_PASSWORD")
+    return user, pwd
+
+
 def clean_title(text: Any) -> str:
     """Ingest hygiene: unescape HTML entities and strip glued shipping warnings."""
     t = html_lib.unescape(str(text or ""))
@@ -260,13 +270,35 @@ def load_blocked_brands() -> Set[str]:
 
 
 def is_blocked(brand: str, blocked: Set[str]) -> bool:
+    """v3.8: Exact brand or word-boundary regex match on normalized brand only."""
     b = norm_brand(brand)
     if not b or b in (VENDOR_NAME, "UNKNOWN", "GENERIC", "NA") or b in blocked:
         return True
-    for blk in blocked:
-        if len(blk) >= 5 and (b == blk or b.startswith(blk + " ") or (" " + blk) in b):
-            return True
-    return False
+    return any(
+        len(blk) >= 4 and (b == blk or re.search(rf"\b{re.escape(blk)}\b", b))
+        for blk in blocked
+    )
+
+
+def upsert_verified_deal_safe(conn: sqlite3.Connection, row: Dict[str, Any]) -> int:
+    """v3.8: Safe upsert that never revives rejected, IP-blocked, or finalized rows."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(verified_deals)").fetchall()}
+    if not cols or not row.get("asin"):
+        return 0
+    row["updated_at"] = datetime.now(timezone.utc).isoformat()
+    use_cols = [c for c in row if c in cols]
+    if "asin" not in use_cols:
+        return 0
+    sets = ",".join(f"{c}=excluded.{c}" for c in use_cols if c != "asin")
+    preserved_sql = ", ".join(f"'{s}'" for s in PRESERVED_STATUSES)
+    cur = conn.execute(
+        f"INSERT INTO verified_deals ({','.join(use_cols)}) VALUES ({','.join('?' for _ in use_cols)}) "
+        f"ON CONFLICT(asin) DO UPDATE SET {sets} "
+        f"WHERE verified_deals.status NOT IN ({preserved_sql}) "
+        f"AND UPPER(COALESCE(verified_deals.notes, '')) NOT LIKE '%FINALIZED%'",
+        [row[c] for c in use_cols],
+    )
+    return cur.rowcount
 
 
 def normalize_upc(val: Any) -> str:
@@ -461,6 +493,7 @@ def harvest_via_playwright(
         logger.warning("Playwright not installed; skipping headless browser harvest.")
         return []
 
+    dist_user, dist_pass = get_distributor_credentials()
     records: List[Dict[str, Any]] = []
     seen_skus: Set[str] = set()
 
@@ -518,15 +551,15 @@ def harvest_via_playwright(
                     except Exception:
                         pass
 
-            if DISTRIBUTOR_USER and DISTRIBUTOR_PASS:
-                logger.info(f"Signing into Fastenal B2B portal as {DISTRIBUTOR_USER}...")
+            if dist_user and dist_pass:
+                logger.info(f"Signing into Fastenal B2B portal as {dist_user}...")
                 page.goto(SIGN_IN_URL, wait_until="domcontentloaded", timeout=45000)
                 page.wait_for_timeout(2000)
                 user_input = page.locator(
                     "input[type='email']:visible, input[name*='user' i]:visible, input[name*='email' i]:visible, input[id*='user' i]:visible, input[id*='email' i]:visible"
                 ).first
                 if user_input.count() > 0:
-                    user_input.fill(DISTRIBUTOR_USER, timeout=10000)
+                    user_input.fill(dist_user, timeout=10000)
                     next_btn = page.locator("button:has-text('Next'):visible, button:has-text('Continue'):visible, button[type='submit']:visible").first
                     if next_btn.count() > 0:
                         next_btn.click()
@@ -534,14 +567,14 @@ def harvest_via_playwright(
 
                     pwd_input = page.locator("input[type='password']:visible").first
                     if pwd_input.count() > 0:
-                        pwd_input.fill(DISTRIBUTOR_PASS, timeout=10000)
+                        pwd_input.fill(dist_pass, timeout=10000)
                         submit_btn = page.locator("button:has-text('Sign In'):visible, button:has-text('Log In'):visible, button[type='submit']:visible").first
                         submit_btn.click()
                         page.wait_for_timeout(4500)
 
                 html_low = page.content().lower()
                 if any(tok in html_low for tok in ("sign out", "log out", "my account", "branch")):
-                    logger.info(f"Fastenal B2B login verified ({DISTRIBUTOR_USER})—contract pricing active.")
+                    logger.info(f"Fastenal B2B login verified ({dist_user})—contract pricing active.")
                 else:
                     logger.warning("Fastenal login page did not confirm sign-out token; continuing with session cookies.")
 
@@ -623,7 +656,9 @@ def save_normalized_catalog(new_records: List[Dict[str, Any]]) -> Tuple[int, boo
     dfs = [df_new]
     if NORM_PQ.exists():
         try:
-            dfs.append(pd.read_parquet(NORM_PQ))
+            old_df = pd.read_parquet(NORM_PQ)
+            if "fastenal_sku" in old_df.columns or "mpn_clean" in old_df.columns:
+                dfs.append(old_df)
         except Exception:
             pass
     df = pd.concat(dfs, ignore_index=True)
@@ -1030,11 +1065,9 @@ def run_fastenal_keepa_finder(
         conn = sqlite3.connect(DB_PATH, timeout=60.0)
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA busy_timeout = 60000")
-        cur = conn.cursor()
-        cols = {r[1] for r in cur.execute("PRAGMA table_info(verified_deals)").fetchall()}
         now_iso = datetime.now(timezone.utc).isoformat()
         for item in qualified:
-            row_map = {
+            upsert_verified_deal_safe(conn, {
                 "asin": item["asin"],
                 "title": item["title"],
                 "brand": item["brand"],
@@ -1055,14 +1088,7 @@ def run_fastenal_keepa_finder(
                 "status": item["status"],
                 "created_at": now_iso,
                 "updated_at": now_iso,
-            }
-            use_cols = [c for c in cols if c in row_map]
-            col_sql = ", ".join(use_cols)
-            q_sql = ", ".join("?" for _ in use_cols)
-            cur.execute(
-                f"INSERT OR REPLACE INTO verified_deals ({col_sql}) VALUES ({q_sql})",
-                [row_map[c] for c in use_cols],
-            )
+            })
         conn.commit()
         conn.close()
 
@@ -1107,7 +1133,7 @@ def run_fastenal_ingestion(max_pages_per_term: int = 5, pages: int = 3, skip_pip
         return 0, False
 
     try:
-        logger.info("Starting Fastenal B2B Catalog & Keepa Reverse-MRO Sourcing Engine (v3.7)...")
+        logger.info("Starting Fastenal B2B Catalog & Keepa Reverse-MRO Sourcing Engine (v3.8)...")
         blocked = load_blocked_brands()
 
         catalog_lookup: Dict[str, float] = {}
@@ -1163,10 +1189,10 @@ def run_fastenal_ingestion(max_pages_per_term: int = 5, pages: int = 3, skip_pip
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Fastenal B2B Catalog + Keepa Reverse-MRO Sourcing Engine v3.7")
+    parser = argparse.ArgumentParser(description="Fastenal B2B Catalog + Keepa Reverse-MRO Sourcing Engine v3.8")
     parser.add_argument("--max-pages", type=int, default=5, help="Max storefront search pages per MRO keyword")
     parser.add_argument("--keepa-pages", type=int, default=3, help="Max Keepa Finder pages (100 ASINs/page)")
-    parser.add_argument("--run-pipeline", action="store_true", help="Run cross-catalog matcher and Google Sheets sync after scraping")
+    parser.add_argument("--run-pipeline", action="store_true", help="Explicitly run SP-API UPC matcher, daemon, and Google Sheets sync")
     parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape/enqueue (skip Keepa/matcher/sheet sync)")
     args = parser.parse_args()
     count, has_upcs = run_fastenal_ingestion(
@@ -1174,6 +1200,6 @@ if __name__ == "__main__":
         pages=args.keepa_pages,
         skip_pipeline=args.skip_pipeline,
     )
-    if count > 0 and not args.skip_pipeline:
+    if args.run_pipeline and not args.skip_pipeline and count > 0:
         trigger_downstream_match_and_sync(has_any_upc=has_upcs)
     sys.exit(0)
