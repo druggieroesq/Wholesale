@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-AI Catalog Matcher (v1.3 - Resumable + Industrial MPN Verification + Dry Run)
+AI Catalog Matcher (v1.4 - Resumable + Industrial MPN Verification + Dry Run)
 GitHub path: tools/ai_catalog_matcher.py
 
 Solves missing UPCs / unmapped rows for Frontier Co-op, JB Tools, Atlantic Spice, etc. by:
@@ -128,7 +128,7 @@ def search_spapi_by_keywords(access_token: str, keywords: str):
         try:
             resp = requests.get(
                 f"{SPAPI_HOST}/catalog/2022-04-01/items",
-                headers={"x-amz-access-token": access_token, "User-Agent": "MROCatalogMatcher/1.3"},
+                headers={"x-amz-access-token": access_token, "User-Agent": "MROCatalogMatcher/1.4"},
                 params={
                     "marketplaceIds": MARKETPLACE_ID,
                     "keywords": words,
@@ -163,7 +163,10 @@ def search_spapi_by_keywords(access_token: str, keywords: str):
 
 
 def _packs(text: str) -> set:
-    pats = (r"\b(?:pack|case|bundle|set)\s+of\s+(\d+)\b", r"(?<![\d./])\b(\d+)\s*-?\s*(?:packs?|pk)\b")
+    pats = (r"\b(?:pack|case|bundle|set|box)\s+of\s+(\d+)\b",
+            r"(?<![\d./])\b(\d+)\s*-?\s*(?:packs?|pk)\b",
+            r"(?<![\d./])\b(\d+)\s*(?:/|per\s+)\s*(?:packs?|pk|pkg|bx|box)\b",  # 25/PK, 100/BX
+            r"\b(?:pk|pkg)\s*-?\s*(?:of\s+)?(\d+)\b")  # PK25, PK of 25
     return {int(m.group(1)) for p in pats for m in re.finditer(p, text or "", re.I) if int(m.group(1)) > 1}
 
 
@@ -334,7 +337,7 @@ def run_matcher(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="AI Catalog Matcher v1.3 (Gemini + SP-API)")
+    parser = argparse.ArgumentParser(description="AI Catalog Matcher v1.4 (Gemini + SP-API)")
     parser.add_argument(
         "--vendors",
         nargs="+",
