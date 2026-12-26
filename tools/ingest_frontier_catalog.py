@@ -1,18 +1,15 @@
 #!/usr/bin/env python3
 """
-tools/ingest_frontier_catalog.py (v3.6 — MPN-First + Canonical Schema + IP Blocklist + raw_upc Backfill)
----------------------------------------------------------------------------------------------------------
-Ingests Frontier_Catalog.xlsx into hunter_engine.db safely:
-1. Auto-locates Frontier_Catalog.xlsx across standard /app/data/catalogs paths.
-2. Normalizes hyphenated 11/12/13/14-digit UPCs and 14-digit case GTINs.
-3. Policy aligned with v3.3 matcher & v20.86 sheet pusher:
-   * UPC is a BONUS (`HAS_UPC`), NOT a requirement — rows pass cleanly via Item Number (`ORDER_BY_MPN`).
-   * Preserves `Whls Price` as unit wholesale cost (keeps `Case Count` separate).
-4. Enforces `clean_title()` hygiene and NFD-normalized `ip_blocklist.json` filtering.
-5. Cleans out known cross-brand UPC mismatches from `verified_deals`.
-6. Registers clean Frontier Co-op SKUs in `catalog_ingest_queue` (with `raw_upc` backfill).
-7. Smart SP-API hook: chains `spapi_upc_matcher.py` (when UPCs exist),
-   `auto_cross_catalog_matcher_daemon.py`, and `push_full_backlog_to_sheet.py` unless `--skip-pipeline`.
+tools/ingest_frontier_catalog.py (v3.7 — Word-Boundary IP Shield + --run-pipeline Gate + Finalized Guard)
+-----------------------------------------------------------------------------------------------------------
+Upgrades in v3.7:
+- Gates downstream `spapi_upc_matcher.py`, `auto_cross_catalog_matcher_daemon.py`, and
+  `push_full_backlog_to_sheet.py` behind explicit `--run-pipeline` flag (prevents Keepa token contention).
+- Fixes `is_blocked()` to use exact brand or word-boundary regex match on `brand` only
+  (removes raw substring matching against `title` to avoid false-positive drops).
+- Adds `NOT LIKE '%FINALIZED%'` guard to `clean_bad_frontier_deals()`.
+- Preserves v3.6 MPN-first `order_method`, `clean_title()`, 13->12 EAN->UPC normalization,
+  canonical Parquet export, and `raw_upc` backfill.
 """
 
 import argparse
@@ -135,14 +132,16 @@ def load_blocked_brands() -> Set[str]:
 
 
 def is_blocked(brand: str, title: str, blocked: Set[str]) -> bool:
+    """v3.7: Exact brand or word-boundary regex match on normalized brand only."""
     b = norm_brand(brand)
-    t = norm_brand(title)
+    if not b or b in ("UNKNOWN", "GENERIC", "NA"):
+        return False
     if b in blocked:
         return True
-    for blk in blocked:
-        if len(blk) >= 5 and (b == blk or b.startswith(blk + " ") or (" " + blk + " ") in f" {t} "):
-            return True
-    return False
+    return any(
+        len(blk) >= 4 and (b == blk or re.search(rf"\b{re.escape(blk)}\b", b))
+        for blk in blocked
+    )
 
 
 def safe_execute(
@@ -218,6 +217,7 @@ def clean_bad_frontier_deals(conn: sqlite3.Connection) -> int:
             notes = TRIM(COALESCE(notes, '') || ' [AUTO-REJECTED: NON-FRONTIER CROSS-BRAND MISMATCH]')
         WHERE UPPER(COALESCE(vendor, '')) LIKE '%FRONTIER%'
           AND status IN ('MANUAL_REVIEW', 'QUARANTINED_PACK_CHECK')
+          AND UPPER(COALESCE(notes, '')) NOT LIKE '%FINALIZED%'
           AND ({like_clauses})
         """,
         params,
@@ -226,14 +226,14 @@ def clean_bad_frontier_deals(conn: sqlite3.Connection) -> int:
     return rejected
 
 
-def ingest_frontier(xlsx_path: Path, skip_pipeline: bool = False) -> None:
+def ingest_frontier(xlsx_path: Path, skip_pipeline: bool = False, run_pipeline: bool = False) -> None:
     target_path = resolve_frontier_file(xlsx_path)
     if not target_path.exists():
         logger.error(f"Frontier file not found at {target_path}")
         return
 
     blocked = load_blocked_brands()
-    logger.info(f"Loading Frontier catalog (v3.6): {target_path}")
+    logger.info(f"Loading Frontier catalog (v3.7): {target_path}")
     # Header row is row 2 (index 1) in Frontier_Catalog.xlsx
     df_raw = pd.read_excel(target_path, sheet_name=0, header=1, dtype=str)
     df_raw.columns = [str(c).strip() for c in df_raw.columns]
@@ -374,7 +374,7 @@ def ingest_frontier(xlsx_path: Path, skip_pipeline: bool = False) -> None:
     finally:
         conn.close()
 
-    if not skip_pipeline and len(df_out) > 0:
+    if run_pipeline and not skip_pipeline and len(df_out) > 0:
         pipeline_cmds: List[List[str]] = []
         if has_any_upc:
             pipeline_cmds.append([
@@ -393,7 +393,7 @@ def ingest_frontier(xlsx_path: Path, skip_pipeline: bool = False) -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Ingest Frontier Co-op XLSX catalog safely (v3.6)")
+    parser = argparse.ArgumentParser(description="Ingest Frontier Co-op XLSX catalog safely (v3.7)")
     parser.add_argument(
         "--file",
         type=str,
@@ -401,5 +401,6 @@ if __name__ == "__main__":
         help="Path to Frontier_Catalog.xlsx",
     )
     parser.add_argument("--skip-pipeline", action="store_true", help="Only ingest/enqueue (skip matcher & sheet sync)")
+    parser.add_argument("--run-pipeline", action="store_true", help="Explicitly run SP-API UPC matcher, daemon, and sheet backlog push")
     args = parser.parse_args()
-    ingest_frontier(Path(args.file), skip_pipeline=args.skip_pipeline)
+    ingest_frontier(Path(args.file), skip_pipeline=args.skip_pipeline, run_pipeline=args.run_pipeline)
