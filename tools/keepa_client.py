@@ -1,18 +1,26 @@
 #!/usr/bin/env python3
 """
-tools/keepa_client.py (v2.1) — Shared Keepa API Client & Token-Bucket Circuit Breaker
+tools/keepa_client.py (v2.2) — Shared Keepa API Client & Token-Bucket Circuit Breaker
 Permanent single-source-of-truth for all scrapers, CrossCatalogMatcher, and hunters.
 - Supports both GET (token/product/search) and POST (query).
 - Tuned for a 20 tokens/min bucket with optional min_tokens pacing.
-- v2.1: Adds retry handling for transient `requests.RequestException` (timeouts/resets).
+- v2.2:
+  - Adds `load_dotenv(ROOT_DIR / ".env", override=False)` so CLI/cron callers get `KEEPA_API_KEY`.
+  - Redacts `api_key` from logged network exception messages (prevents leaking key in logs).
+  - Preserves v2.1 retry handling for transient `requests.RequestException`.
 """
 
 import logging
 import os
 import time
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 import requests
+from dotenv import load_dotenv
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(ROOT_DIR / ".env", override=False)
 
 logger = logging.getLogger("KeepaClient")
 
@@ -40,6 +48,12 @@ class KeepaClient:
         self.min_tokens_floor = min_tokens_floor
         self.pace_sleep_sec = pace_sleep_sec
         self.session = requests.Session()
+
+    def _safe_err(self, exc: Exception) -> str:
+        msg = str(exc)
+        if self.api_key:
+            msg = msg.replace(self.api_key, "***")
+        return msg
 
     def _request_json(
         self,
@@ -80,7 +94,7 @@ class KeepaClient:
                     attempt,
                     self.max_retries,
                     endpoint,
-                    exc,
+                    self._safe_err(exc),
                     wait_sec,
                 )
                 time.sleep(wait_sec)
