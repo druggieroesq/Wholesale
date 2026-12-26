@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
 """
-tools/scrape_lollicupstore.py (v3.6 — MPN-First + 15% COGS Guard + SQLite Enqueue + Smart SP-API Hook)
--------------------------------------------------------------------------------------------------------
-- Authenticates to LollicupStore (`lollicupstore.com`) using universal `DISTRIBUTOR_USER` and
-  `DISTRIBUTOR_PASS` environment variables (with optional `LOLLICUP_USER` / `LOLLICUP_PASS` fallback).
-- Routes `requests.Session` and Playwright through `RESIDENTIAL_PROXY` if set (runs directly from
-  Railway when unset).
-- Policy aligned with v3.3 matcher & v20.86 sheet pusher:
-  * UPC is a BONUS (`[HAS UPC]`), NOT a requirement for LollicupStore — rows pass via MPN/SKU (`[ORDER BY MPN]`).
-  * Hard `COGS / Buy Box >= 15%` guard routes sub-15% anomalies to `QUARANTINED_PACK_CHECK`.
-- Ingest Hygiene: `clean_title()` (`html.unescape()` + shipping-warning strip) and 13->12 EAN->UPC normalization.
-- Exports canonical `LollicupStore_Catalog.csv` and `indexed/lollicupstore_normalized.csv/.parquet`
-  (no longer writes duplicate `lollicup_normalized.*`) and enqueues SKUs into SQLite `catalog_ingest_queue`.
-- Automatically chains `spapi_upc_matcher.py` ONLY when UPCs exist, then
-  `auto_cross_catalog_matcher_daemon.py` and `push_full_backlog_to_sheet.py`.
+tools/scrape_lollicupstore.py (v3.7 — Safe Upsert + Word-Boundary Blocklist + --run-pipeline Gate)
+--------------------------------------------------------------------------------------------------
+Upgrades in v3.7:
+- Replaces `INSERT OR REPLACE INTO verified_deals` with `upsert_verified_deal_safe()`
+  preserving terminal/audit statuses (`BLOCKED_IP_BRAND`, `REJECTED_*`, `FINALIZED`, etc.).
+- Fixes `is_blocked()` to use exact brand or word-boundary regex match on normalized brand only.
+- Gates downstream `spapi_upc_matcher.py`, `auto_cross_catalog_matcher_daemon.py`, and
+  `push_full_backlog_to_sheet.py` behind explicit `--run-pipeline` flag.
+- Checks vendor-specific `LOLLICUP_USER` / `LOLLICUP_PASS` first before falling back to
+  shared `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS`.
+- Guards Parquet merge in `save_catalog()` against legacy rows missing `sku` / `title` columns.
+- Preserves v3.6 Shopify `/products.json` discovery, `clean_title()`, 13->12 EAN->UPC normalization,
+  MPN-first `order_method`, `COGS / Buy Box >= 15%` guard, and `RESIDENTIAL_PROXY` support.
 """
 
 import argparse
@@ -30,7 +29,7 @@ import time
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote_plus, urljoin, urlparse
 
 import pandas as pd
@@ -67,8 +66,6 @@ INCOMING_DIR.mkdir(parents=True, exist_ok=True)
 INDEXED_DIR.mkdir(parents=True, exist_ok=True)
 
 BASE_URL = (os.getenv("LOLLICUP_URL") or "https://lollicupstore.com").rstrip("/")
-DISTRIBUTOR_USER = (os.getenv("DISTRIBUTOR_USER") or os.getenv("LOLLICUP_USER") or "").strip()
-DISTRIBUTOR_PASS = (os.getenv("DISTRIBUTOR_PASS") or os.getenv("LOLLICUP_PASS") or "").strip()
 KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "").strip()
 SEEN_ASINS_FILE = DATA_DIR / "lollicupstore_keepa_seen_asins.json"
 SCRAPER_LOCK = Path("/tmp/scrape_lollicupstore.lock")
@@ -84,6 +81,19 @@ WEBHOOK_URL = os.getenv(
         ),
     ),
 ).strip()
+
+PRESERVED_STATUSES: Tuple[str, ...] = (
+    "REJECTED",
+    "REJECTED_BAD_COGS",
+    "REJECTED_PACK_AMBIGUOUS",
+    "BLOCKED_IP_BRAND",
+    "PO #1 FINALIZED",
+    "ZORO_PAUSED",
+    "PAUSED_VENDOR",
+    "LOW_VELOCITY_PRUNED",
+    "MANUAL_REVIEW",
+    "DISMISSED",
+)
 
 COLLECTION_HANDLES = [
     "all",
@@ -132,6 +142,19 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept": "application/json,text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 }
+
+
+def get_distributor_credentials() -> Tuple[str, str]:
+    """Vendor-specific LOLLICUP_USER / PASS first, then shared DISTRIBUTOR_USER / PASS."""
+    def first(*names: str) -> str:
+        return next((v.strip().strip('"').strip("'") for n in names if (v := os.getenv(n))), "")
+
+    user = first("LOLLICUP_USER", "LOLLICUP_EMAIL")
+    pwd = first("LOLLICUP_PASS", "LOLLICUP_PASSWORD")
+    if not (user and pwd):
+        user = first("DISTRIBUTOR_USER", "DISTRIBUTOR_EMAIL")
+        pwd = first("DISTRIBUTOR_PASS", "DISTRIBUTOR_PASSWORD")
+    return user, pwd
 
 
 def clean_title(text: Any) -> str:
@@ -210,11 +233,35 @@ def load_blocked_brands() -> Set[str]:
 
 
 def is_blocked(brand: str, title: str, blocked: Set[str]) -> bool:
+    """v3.7: Exact brand or word-boundary regex match on normalized brand only."""
     b_up = norm_brand(brand)
-    t_up = norm_brand(title)
     if not b_up or b_up in ("LOLLICUP", VENDOR_NAME, "UNKNOWN", "GENERIC") or b_up in blocked:
         return True
-    return any(b and len(b) >= 4 and (b == b_up or b in t_up) for b in blocked)
+    return any(
+        b and len(b) >= 4 and (b == b_up or re.search(rf"\b{re.escape(b)}\b", b_up))
+        for b in blocked
+    )
+
+
+def upsert_verified_deal_safe(conn: sqlite3.Connection, row: Dict[str, Any]) -> int:
+    """v3.7: Safe upsert that never revives rejected, IP-blocked, or finalized rows."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(verified_deals)").fetchall()}
+    if not cols or not row.get("asin"):
+        return 0
+    row["updated_at"] = datetime.now(timezone.utc).isoformat()
+    use_cols = [c for c in row if c in cols]
+    if "asin" not in use_cols:
+        return 0
+    sets = ",".join(f"{c}=excluded.{c}" for c in use_cols if c != "asin")
+    preserved_sql = ", ".join(f"'{s}'" for s in PRESERVED_STATUSES)
+    cur = conn.execute(
+        f"INSERT INTO verified_deals ({','.join(use_cols)}) VALUES ({','.join('?' for _ in use_cols)}) "
+        f"ON CONFLICT(asin) DO UPDATE SET {sets} "
+        f"WHERE verified_deals.status NOT IN ({preserved_sql}) "
+        f"AND UPPER(COALESCE(verified_deals.notes, '')) NOT LIKE '%FINALIZED%'",
+        [row[c] for c in use_cols],
+    )
+    return cur.rowcount
 
 
 def normalize_upc(val: Any) -> str:
@@ -227,7 +274,8 @@ def normalize_upc(val: Any) -> str:
 
 
 def login_lollicup_session(sess: requests.Session) -> requests.Session:
-    if not DISTRIBUTOR_USER or not DISTRIBUTOR_PASS:
+    dist_user, dist_pass = get_distributor_credentials()
+    if not dist_user or not dist_pass:
         return sess
     try:
         from playwright.sync_api import sync_playwright
@@ -247,14 +295,14 @@ def login_lollicup_session(sess: requests.Session) -> requests.Session:
             email_loc = page.locator("input[type='email']:visible, input[name='customer[email]']:visible").first
             pass_loc = page.locator("input[type='password']:visible, input[name='customer[password]']:visible").first
             if email_loc.count() > 0 and pass_loc.count() > 0:
-                email_loc.fill(DISTRIBUTOR_USER, timeout=12000)
-                pass_loc.fill(DISTRIBUTOR_PASS, timeout=12000)
+                email_loc.fill(dist_user, timeout=12000)
+                pass_loc.fill(dist_pass, timeout=12000)
                 page.locator("button[type='submit']:visible, input[type='submit']:visible").first.click(timeout=12000)
                 page.wait_for_timeout(4500)
             for c in ctx.cookies():
                 sess.cookies.set(c["name"], c["value"], domain=c.get("domain", ".lollicupstore.com"))
             browser.close()
-            logger.info("Authenticated LollicupStore B2B session for %s on %s", DISTRIBUTOR_USER, BASE_URL)
+            logger.info("Authenticated LollicupStore B2B session for %s on %s", dist_user, BASE_URL)
     except Exception as exc:
         logger.warning("LollicupStore Playwright login fallback (using public B2B catalog): %s", exc)
     return sess
@@ -516,7 +564,9 @@ def save_catalog(rows: List[Dict[str, Any]]) -> None:
     pq_path = INDEXED_DIR / "lollicupstore_normalized.parquet"
     if pq_path.exists():
         try:
-            dfs.append(pd.read_parquet(pq_path))
+            old_df = pd.read_parquet(pq_path)
+            if "sku" in old_df.columns and "title" in old_df.columns:
+                dfs.append(old_df)
         except Exception:
             pass
 
@@ -765,11 +815,9 @@ def run_lollicup_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float
         conn = sqlite3.connect(DB_PATH, timeout=60.0)
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA busy_timeout = 60000")
-        cur = conn.cursor()
-        cols = {r[1] for r in cur.execute("PRAGMA table_info(verified_deals)").fetchall()}
         now_iso = datetime.now(timezone.utc).isoformat()
         for item in qualified:
-            row_map = {
+            upsert_verified_deal_safe(conn, {
                 "asin": item["asin"],
                 "title": item["title"],
                 "brand": item["brand"],
@@ -790,14 +838,7 @@ def run_lollicup_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float
                 "status": item["status"],
                 "created_at": now_iso,
                 "updated_at": now_iso,
-            }
-            use_cols = [c for c in cols if c in row_map]
-            col_sql = ", ".join(use_cols)
-            q_sql = ", ".join("?" for _ in use_cols)
-            cur.execute(
-                f"INSERT OR REPLACE INTO verified_deals ({col_sql}) VALUES ({q_sql})",
-                [row_map[c] for c in use_cols],
-            )
+            })
         conn.commit()
         conn.close()
 
@@ -809,11 +850,12 @@ def run_lollicup_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="LollicupStore Full B2B Catalog Scraper + Keepa Discovery (v3.6)")
+    parser = argparse.ArgumentParser(description="LollicupStore Full B2B Catalog Scraper + Keepa Discovery (v3.7)")
     parser.add_argument("--max-items", type=int, default=15000)
     parser.add_argument("--max-pages", type=int, default=6)
     parser.add_argument("--keepa-pages", type=int, default=3)
     parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape/enqueue (skip Keepa/matcher/sheet sync)")
+    parser.add_argument("--run-pipeline", action="store_true", help="Explicitly run SP-API UPC matcher, daemon, and Google Sheets sync")
     args = parser.parse_args()
 
     lock_fp = open(SCRAPER_LOCK, "w")
@@ -845,9 +887,9 @@ def main() -> None:
         keepa_leads = 0
         if not args.skip_pipeline:
             keepa_leads = run_lollicup_keepa_finder(blocked, catalog_lookup, pages=args.keepa_pages)
-        logger.info("LollicupStore v3.6 complete: portal_skus=%d, has_upcs=%s, keepa_leads=%d", len(records), has_any_upc, keepa_leads)
+        logger.info("LollicupStore v3.7 complete: portal_skus=%d, has_upcs=%s, keepa_leads=%d", len(records), has_any_upc, keepa_leads)
 
-        if not args.skip_pipeline and (len(records) > 0 or keepa_leads > 0):
+        if args.run_pipeline and not args.skip_pipeline and (len(records) > 0 or keepa_leads > 0):
             pipeline_cmds: List[List[str]] = []
             if has_any_upc:
                 pipeline_cmds.append([
