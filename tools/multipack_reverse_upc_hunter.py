@@ -1,27 +1,18 @@
 #!/usr/bin/env python3
 """
-tools/multipack_reverse_upc_hunter.py (v3.9 — Free /token Pre-Flight Gate + Smaller Batch Size + 2-Stage Funnel)
------------------------------------------------------------------------------------------------------------------
-Reverse-maps wholesale distributor catalogs against Amazon US using Keepa API in a 2-stage funnel:
-  - Pass 1 (Catalog Sweep): `stats=90` WITHOUT `buybox=1` (1 token/SKU -> 3x throughput).
-    Still receives full offerCountFBA, offerCountFBM, totalOfferCount, Amazon retail presence,
-    monthlySold, BSR drops, avg90 pricing, and FBA fees.
-  - Pass 2 (Optional Finalists Only, `--verify-buybox-finalists`): `stats=90&buybox=1` (3 tokens/SKU)
-    only on SKUs that pass all profit, velocity, low-competition, and 15% COGS gates.
+tools/multipack_reverse_upc_hunter.py (v4.0 - Low-Competition Multipack Finder)
 
-v3.9 Upgrades:
-- Adds `wait_for_keepa_tokens()` pre-flight check against `https://api.keepa.com/token` (free call).
-  Calculates exact sleep seconds from `refillIn` / `refillRate` so the script waits cleanly for
-  refills instead of triggering HTTP 429 rate-limit bounces.
-- Lowers default `--batch-size` from 100 to 25 (max 100) so batches clear quickly on 20 tok/min plans.
-- Preserves v3.8 `upc_gtin14` support, duplicate Parquet skipping, and 15% COGS floor.
+1. UPC lookup      : find the Amazon listings for each catalog item.
+2. Family expansion: pull sibling pack sizes (same flavor/color/size) from the variation parent.
+3. Screen          : true pack cost, Amazon out of stock, few new offers.
+4. Verify          : finalists only, fetch live offers and count real FBA sellers.
+Output: ranked CSV (PASS / REVIEW / REJECT). The deals DB is written only with --write-db.
 """
-
 import argparse
+import csv
 import fcntl
 import json
 import logging
-import math
 import os
 import re
 import sqlite3
@@ -30,506 +21,442 @@ import time
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Set, Tuple
 
 import pandas as pd
 import requests
 from dotenv import load_dotenv
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-if str(ROOT_DIR) not in sys.path:
-    sys.path.insert(0, str(ROOT_DIR))
-
 load_dotenv(ROOT_DIR / ".env", override=True)
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] ReverseUPCHunter: %(message)s",
-)
-logger = logging.getLogger("ReverseUPCHunter")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] MultipackHunter: %(message)s")
+log = logging.getLogger("MultipackHunter")
 
 DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data"))
 if not DATA_DIR.exists():
     DATA_DIR = ROOT_DIR / "data"
-
 DB_PATH = os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db"))
 INDEXED_DIR = DATA_DIR / "catalogs" / "wholesale_catalogs" / "indexed"
-BLOCKLIST_PATH = DATA_DIR / "ip_blocklist.json"
-HUNTER_LOCK = Path("/tmp/multipack_reverse_upc_hunter.lock")
+KEY = (os.getenv("KEEPA_API_KEY") or "").strip()
+LOCK = Path("/tmp/multipack_reverse_upc_hunter.lock")
+EXCLUDED = ("ZORO", "MIDLAND")
+SKIP_FILES = {f"{s}_normalized.parquet" for s in ("atlantic", "jb", "global", "lollicup", "motion", "midland", "midland_metal")}
 
-KEEPA_API_KEY = (os.getenv("KEEPA_API_KEY") or "").strip()
-KEEPA_PRODUCT_URL = "https://api.keepa.com/product"
-KEEPA_TOKEN_URL = "https://api.keepa.com/token"
-KEEPA_DOMAIN_US = 1
-
-MIN_VELOCITY = int(os.getenv("MIN_MONTHLY_VELOCITY", "30"))
-MIN_NET_PROFIT = float(os.getenv("MIN_UNIT_NET_PROFIT", "2.50"))
-MIN_PROFIT_POOL = float(os.getenv("MIN_MONTHLY_PROFIT_POOL", "100.00"))
-MIN_COGS_RATIO = float(os.getenv("MIN_VERIFIED_COGS_RATIO", "0.15"))
-MAX_FBA_SELLERS = int(os.getenv("MAX_FBA_SELLERS", "6"))
-MIN_TOKEN_FLOOR = int(os.getenv("KEEPA_MIN_TOKEN_FLOOR", "5"))
-MAX_TOKEN_WAIT_SECONDS = int(os.getenv("KEEPA_MAX_TOKEN_WAIT_SECONDS", "900"))
-
-EXCLUDED_VENDORS = {"ZORO", "MIDLAND", "MIDLAND METAL"}
-SKIP_DUPLICATE_PARQUETS = {
-    "atlantic_normalized.parquet",
-    "jb_normalized.parquet",
-    "global_normalized.parquet",
-    "lollicup_normalized.parquet",
-    "motion_normalized.parquet",
-    "midland_normalized.parquet",
-    "midland_metal_normalized.parquet",
-}
+STRONG = [r"\b(?:pack|bundle|lot|case)\s+of\s+(\d{1,4})\b",
+          r"(?<![\d./])\b(\d{1,4})\s*-?\s*(?:packs?|pk)\b",
+          r"\b(?:qty|quantity)\s*[:\-]?\s*(\d{1,4})\b"]
+WEAK = [r"\b(?:set|box)\s+of\s+(\d{1,4})\b",
+        r"(?<![\d./])\b(\d{1,4})\s*-?\s*(?:ct|count|pcs?|pieces?)\b",
+        r"\b(\d{1,4})\s*(?:/|per\s+)(?:case|cs|box|bx|pack|pk)\b"]
+QTY_DIMENSION = re.compile(r"count|quantity|pack|number of items", re.I)
 
 
-def norm_brand(text: Any) -> str:
+def counts(text, patterns):
+    out = {int(m.group(1)) for p in patterns for m in re.finditer(p, text or "", re.I) if int(m.group(1)) > 1}
+    if patterns is STRONG and re.search(r"\btwin[\s-]?pack\b", text or "", re.I):
+        out.add(2)
+    return out
+
+
+def norm_brand(text):
     s = unicodedata.normalize("NFKD", str(text or ""))
-    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
-    s = s.upper().replace("'", "").replace("’", "").replace(".", "")
-    s = re.sub(r"[^A-Z0-9&+\s-]", " ", s)
+    s = "".join(c for c in s if unicodedata.category(c) != "Mn").upper()
+    s = re.sub(r"[^A-Z0-9&+\s-]", " ", s.replace("'", "").replace("\u2019", "").replace(".", ""))
     return re.sub(r"\s+", " ", s).strip()
 
 
-def normalize_upc(val: Any) -> str:
-    digits = re.sub(r"\D", "", str(val or ""))
-    if not digits or len(set(digits)) <= 1:
+def norm_upc(val):
+    s = str(val or "").strip()
+    if s.endswith(".0"):
+        s = s[:-2]
+    d = re.sub(r"\D", "", s)
+    if len(set(d)) <= 1:
         return ""
-    if len(digits) == 14 and digits.startswith("00"):
-        digits = digits[2:]
-    elif len(digits) == 13 and digits.startswith("0"):
-        digits = digits[1:]
-    elif len(digits) == 11:
-        digits = "0" + digits
-    return digits if len(digits) in (12, 13, 14) else ""
+    if len(d) == 14 and d.startswith("00"):
+        d = d[2:]
+    elif len(d) == 13 and d.startswith("0"):
+        d = d[1:]
+    elif len(d) == 11:
+        d = "0" + d
+    return d if len(d) in (12, 13, 14) else ""
 
 
-def load_blocked_brands() -> Set[str]:
-    blocked: Set[str] = set()
-    for p in (BLOCKLIST_PATH, ROOT_DIR / "data" / "ip_blocklist.json"):
+def num(val, default=0.0):
+    try:
+        v = float(str(val).replace("$", "").replace(",", ""))
+        return v if v == v else default  # reject NaN
+    except (TypeError, ValueError):
+        return default
+
+
+def load_blocked():
+    out = set()
+    for p in (DATA_DIR / "ip_blocklist.json", ROOT_DIR / "data" / "ip_blocklist.json"):
         if not p.exists():
             continue
-        try:
-            raw = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(raw, list):
-                blocked |= {norm_brand(b) for b in raw if isinstance(b, str) and b}
-            elif isinstance(raw, dict):
-                blocked |= {norm_brand(b) for b in raw.get("permanent_blocks", []) if b}
-                for entry in raw.get("brands", []):
-                    if isinstance(entry, str) and entry:
-                        blocked.add(norm_brand(entry))
-                    elif isinstance(entry, dict) and entry.get("status") == "PERMANENT_BLOCK":
-                        blocked.add(norm_brand(entry.get("brand", "")))
-        except Exception:
-            pass
-    return {b for b in blocked if b}
+        raw = json.loads(p.read_text(encoding="utf-8"))  # a broken blocklist must stop the run
+        if isinstance(raw, list):
+            raw = {"brands": raw}
+        out |= {norm_brand(b) for b in raw.get("permanent_blocks", [])}
+        for e in raw.get("brands", []):
+            if isinstance(e, str):
+                out.add(norm_brand(e))
+            elif e.get("status") == "PERMANENT_BLOCK":
+                out.add(norm_brand(e.get("brand")))
+    return out - {""}
 
 
-def is_brand_blocked(brand: str, blocked: Set[str]) -> bool:
+def blocked_brand(brand, blocked):
     b = norm_brand(brand)
-    if not b or len(b) < 2:
-        return True
-    if b in blocked:
-        return True
-    for blk in blocked:
-        if len(blk) >= 5 and (b == blk or b.startswith(blk + " ") or (" " + blk) in b):
-            return True
-    return False
+    return len(b) < 2 or b in blocked or any(
+        len(x) >= 5 and (b.startswith(x + " ") or f" {x}" in b) for x in blocked)
 
 
-def wait_for_keepa_tokens(needed: int) -> int:
-    """
-    Free pre-flight check against Keepa `/token`.
-    Sleeps cleanly until `tokensLeft >= needed + MIN_TOKEN_FLOOR` instead of hitting HTTP 429.
-    Returns the last observed `tokensLeft` (or -1 if timeout/unreachable).
-    """
-    if not KEEPA_API_KEY:
-        return -1
-
-    target = max(1, needed + MIN_TOKEN_FLOOR)
-    waited = 0.0
-
-    while waited <= MAX_TOKEN_WAIT_SECONDS:
-        try:
-            resp = requests.get(KEEPA_TOKEN_URL, params={"key": KEEPA_API_KEY}, timeout=15)
-            resp.raise_for_status()
-            data = resp.json()
-            tokens_left = int(data.get("tokensLeft", 0))
-            refill_in_ms = int(data.get("refillIn", 60000))
-            refill_rate = max(1, int(data.get("refillRate", 20)))
-
-            if tokens_left >= target:
-                return tokens_left
-
-            deficit = target - tokens_left
-            refill_in_s = max(2.0, refill_in_ms / 1000.0)
-            # Each minute refills `refill_rate` tokens
-            est_wait_s = refill_in_s if deficit <= refill_rate else (refill_in_s + math.ceil((deficit - refill_rate) / refill_rate) * 60.0)
-            sleep_s = min(90.0, max(5.0, est_wait_s))
-
-            logger.info(
-                f"Keepa token gate: tokensLeft={tokens_left} < target={target} "
-                f"(refillRate={refill_rate}/min, refillIn={refill_in_s:.0f}s) — sleeping {sleep_s:.0f}s..."
-            )
-            time.sleep(sleep_s)
-            waited += sleep_s
-        except Exception as exc:
-            logger.warning(f"Keepa /token check failed ({exc}); sleeping 15s...")
-            time.sleep(15)
-            waited += 15
-
-    logger.warning(f"Timed out waiting {MAX_TOKEN_WAIT_SECONDS}s for Keepa tokens.")
-    return -1
-
-
-def keepa_get_products(
-    codes: List[str],
-    code_type: str = "code",
-    use_buybox: bool = False,
-) -> Tuple[List[Dict[str, Any]], int]:
-    """
-    Queries Keepa /product in batches up to 100 codes with a free `/token` pre-flight gate.
-    - Pass 1 (`use_buybox=False`): `stats=90` -> 1 token/SKU (3x faster scanning).
-    - Pass 2 (`use_buybox=True`):  `stats=90&buybox=1` -> 3 tokens/SKU (finalists only).
-    """
-    if not KEEPA_API_KEY or not codes:
-        return [], 0
-
-    batch = codes[:100]
-    est_cost = len(batch) * (3 if use_buybox else 1)
-
-    tokens_ready = wait_for_keepa_tokens(est_cost)
-    if tokens_ready == -1:
-        return [], -1
-
-    params: Dict[str, Any] = {
-        "key": KEEPA_API_KEY,
-        "domain": KEEPA_DOMAIN_US,
-        code_type: ",".join(batch),
-        "stats": 90,
-        "history": 0,
-    }
-    if use_buybox:
-        params["buybox"] = 1
-
-    for attempt in range(1, 4):
-        try:
-            resp = requests.get(KEEPA_PRODUCT_URL, params=params, timeout=45)
-            if resp.status_code == 429:
-                wait_s = 20 * attempt
-                logger.warning(f"Keepa HTTP 429 (unexpected after gate) — sleeping {wait_s}s (attempt {attempt}/3)...")
-                time.sleep(wait_s)
-                wait_for_keepa_tokens(est_cost)
-                continue
-            resp.raise_for_status()
-            data = resp.json()
-            tokens_left = int(data.get("tokensLeft", 0))
-            return data.get("products") or [], tokens_left
-        except Exception as exc:
-            logger.warning(f"Keepa request error (attempt {attempt}/3): {exc}")
-            time.sleep(3 * attempt)
-
-    return [], -1
-
-
-def extract_keepa_metrics(prod: Dict[str, Any]) -> Dict[str, Any]:
-    """Extracts pricing, competition, and velocity cleanly without requiring buybox=1."""
-    stats = prod.get("stats") or {}
-    current = stats.get("current") or []
-    avg90 = stats.get("avg90") or []
-
-    def _cents(arr: List[Any], idx: int) -> float:
-        if idx < len(arr) and arr[idx] is not None and arr[idx] > 0:
-            return round(float(arr[idx]) / 100.0, 2)
-        return 0.0
-
-    amz_price = _cents(current, 0)
-    new_price = _cents(current, 1)
-    bb_price = _cents(current, 18)
-    avg90_bb = _cents(avg90, 18) or _cents(avg90, 1)
-
-    active_prices = [p for p in (bb_price, new_price) if p > 0]
-    effective_price = min(active_prices) if active_prices else (avg90_bb or 0.0)
-    if avg90_bb > 0 and effective_price > 0:
-        effective_price = min(effective_price, avg90_bb)
-
-    fba_sellers = int(prod.get("offerCountFBA") or stats.get("offerCountFBA") or 0)
-    fbm_sellers = int(prod.get("offerCountFBM") or stats.get("offerCountFBM") or 0)
-    total_offers = int(prod.get("totalOfferCount") or stats.get("totalOfferCount") or (fba_sellers + fbm_sellers))
-
-    monthly_sold = int(prod.get("monthlySold") or 0)
-    drops90 = int(stats.get("salesRankDrops90") or 0)
-    velocity = monthly_sold if monthly_sold > 0 else (max(1, round((drops90 / 3.0) * 1.15)) if drops90 > 0 else 0)
-
-    fba_fees_raw = prod.get("fbaFees") or {}
-    pick_pack = float(fba_fees_raw.get("pickAndPackFee") or 0) / 100.0 if isinstance(fba_fees_raw, dict) else 0.0
-    fba_fee = round(pick_pack, 2) if pick_pack > 0 else round(max(3.50, effective_price * 0.17), 2)
-
-    bb_seller = str(stats.get("buyBoxSellerId") or prod.get("buyBoxSellerId") or "")
-    amazon_has_bb = (bb_seller == "ATVPDKIKX0DER") or (amz_price > 0 and bb_price > 0 and abs(amz_price - bb_price) <= 0.10)
-
-    return {
-        "asin": str(prod.get("asin") or "").strip().upper(),
-        "title": str(prod.get("title") or "").strip()[:180],
-        "brand": str(prod.get("brand") or "").strip(),
-        "effective_price": effective_price,
-        "amz_price": amz_price,
-        "fba_sellers": max(0, fba_sellers),
-        "fbm_sellers": max(0, fbm_sellers),
-        "total_offers": max(0, total_offers),
-        "velocity": velocity,
-        "bsr": int(current[3]) if len(current) > 3 and current[3] and current[3] > 0 else 0,
-        "fba_fee": fba_fee,
-        "amazon_has_bb": amazon_has_bb,
-        "upc_list": [normalize_upc(u) for u in (prod.get("upcList") or []) if normalize_upc(u)],
-    }
-
-
-def load_candidate_rows(vendors: List[str], max_per_vendor: int) -> List[Dict[str, Any]]:
-    rows: List[Dict[str, Any]] = []
-    allowed = {v.strip().upper() for v in vendors if v.strip() and v.strip().upper() not in EXCLUDED_VENDORS}
-
-    if not INDEXED_DIR.exists():
-        return rows
-
-    for pq in sorted(INDEXED_DIR.glob("*_normalized.parquet")):
-        if pq.name in SKIP_DUPLICATE_PARQUETS:
+def load_catalog(vendors, per_vendor, cost_is, seen):
+    allowed = [v.strip().upper() for v in vendors if v.strip()]
+    rows = {}
+    for f in sorted(INDEXED_DIR.glob("*_normalized.parquet")):
+        if f.name in SKIP_FILES:
             continue
         try:
-            df = pd.read_parquet(pq)
-        except Exception:
+            df = pd.read_parquet(f)
+        except Exception as e:
+            log.warning(f"Unreadable catalog {f.name}: {e}")
             continue
         if df.empty or "vendor" not in df.columns:
             continue
-        vendor_val = str(df["vendor"].iloc[0] or "").strip().upper()
-        if any(bad in vendor_val for bad in EXCLUDED_VENDORS):
+        vendor = str(df["vendor"].iloc[0]).strip().upper()
+        if any(x in vendor for x in EXCLUDED) or (allowed and not any(a in vendor or vendor in a for a in allowed)):
             continue
-        if allowed and not any(a in vendor_val or vendor_val in a for a in allowed):
-            continue
-
-        upc_cols = [c for c in ("upc", "upc_raw", "upc_gtin14", "gtin14") if c in df.columns]
-        if not upc_cols:
-            continue
-
-        def _best_upc(row: pd.Series) -> str:
-            for c in upc_cols:
-                u = normalize_upc(row.get(c))
-                if u:
-                    return u
-            return ""
-
-        df["_norm_upc"] = df[upc_cols].apply(_best_upc, axis=1)
-        valid = df[df["_norm_upc"] != ""].drop_duplicates(subset=["_norm_upc"]).head(max_per_vendor)
-        if not valid.empty:
-            logger.info(f"  -> {pq.name}: loaded {len(valid):,} unique UPC rows ({vendor_val})")
-        for rec in valid.to_dict(orient="records"):
-            cost = float(rec.get("wholesale_cost") or rec.get("unit_cost") or 0.0)
-            if cost <= 0.05:
+        added = 0
+        for r in df.to_dict("records"):
+            if added >= per_vendor:
+                break
+            upc = next((u for c in ("upc", "upc_raw", "upc_gtin14", "gtin14") if (u := norm_upc(r.get(c)))), "")
+            cost = num(r.get("wholesale_cost")) or num(r.get("unit_cost"))
+            if not upc or cost <= 0.05 or upc in seen:
                 continue
-            rows.append({
-                "vendor": vendor_val,
-                "brand": str(rec.get("brand") or ""),
-                "upc": rec["_norm_upc"],
-                "mpn": str(rec.get("mpn") or rec.get("sku") or ""),
-                "title": str(rec.get("title") or ""),
-                "wholesale_cost": cost,
-                "pack_qty": max(1, int(float(rec.get("pack_qty") or 1))),
-                "direct_url": str(rec.get("direct_url") or ""),
-            })
+            if cost_is == "case":
+                cost /= max(1.0, num(r.get("pack_qty"), 1.0))
+            offer = {"vendor": vendor, "upc": upc, "cost": round(cost, 4), "title": str(r.get("title") or ""),
+                     "brand": str(r.get("brand") or ""), "mpn": str(r.get("mpn") or r.get("sku") or ""),
+                     "url": str(r.get("direct_url") or "")}
+            added += upc not in rows
+            if upc not in rows or cost < rows[upc]["cost"]:
+                rows[upc] = offer  # cheapest supplier among those loaded
     return rows
 
 
-def upsert_verified_deal(conn: sqlite3.Connection, row: Dict[str, Any]) -> None:
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(verified_deals)").fetchall()}
-    if not cols:
-        return
-    now_iso = datetime.now(timezone.utc).isoformat()
-    row["created_at"] = now_iso
-    row["updated_at"] = now_iso
-    use_cols = [c for c in cols if c in row]
-    conn.execute(
-        f"INSERT OR REPLACE INTO verified_deals ({','.join(use_cols)}) VALUES ({','.join('?' for _ in use_cols)})",
-        [row[c] for c in use_cols],
-    )
-
-
-def run_hunter(
-    vendors: List[str],
-    max_per_vendor: int = 500,
-    batch_size: int = 25,
-    verify_buybox_finalists: bool = False,
-) -> None:
-    if not KEEPA_API_KEY:
-        logger.error("KEEPA_API_KEY missing; aborting.")
-        return
-
-    batch_size = max(1, min(100, int(batch_size)))
-    blocked = load_blocked_brands()
-    candidates = load_candidate_rows(vendors, max_per_vendor=max_per_vendor)
-    logger.info(
-        f"Loaded {len(candidates):,} unique-UPC catalog rows for Pass 1 "
-        f"(batch_size={batch_size} | stats=90, NO buybox=1 -> 1 token/SKU | "
-        f"verify_buybox_finalists={verify_buybox_finalists})."
-    )
-    if not candidates:
-        return
-
-    conn = sqlite3.connect(DB_PATH, timeout=60.0)
-    conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute("PRAGMA busy_timeout = 60000")
-
-    promoted = 0
-    quarantined = 0
-    finalists: List[Dict[str, Any]] = []
-
-    for i in range(0, len(candidates), batch_size):
-        chunk = candidates[i : i + batch_size]
-        upc_map = {c["upc"]: c for c in chunk}
-        products, tokens_left = keepa_get_products(list(upc_map.keys()), code_type="code", use_buybox=False)
-
-        for prod in products:
-            m = extract_keepa_metrics(prod)
-            if not m["asin"] or m["effective_price"] < 8.50:
-                continue
-            if is_brand_blocked(m["brand"], blocked):
-                continue
-            if m["velocity"] < MIN_VELOCITY:
-                continue
-            if m["fba_sellers"] > MAX_FBA_SELLERS:
-                continue
-
-            matched_cand = None
-            for u in m["upc_list"]:
-                if u in upc_map:
-                    matched_cand = upc_map[u]
-                    break
-            if not matched_cand:
-                continue
-
-            ws_cost = matched_cand["wholesale_cost"]
-            if ws_cost >= m["effective_price"]:
-                continue
-
-            cogs_ratio = ws_cost / m["effective_price"]
-            ref_fee = m["effective_price"] * (0.08 if m["effective_price"] < 10.0 else 0.15)
-            net_profit = round(m["effective_price"] - ref_fee - m["fba_fee"] - ws_cost, 2)
-            roi_pct = round((net_profit / max(0.01, ws_cost)) * 100.0, 1)
-            our_share = max(1.0, m["velocity"] / float(m["fba_sellers"] + 1))
-            your_pool = round(our_share * net_profit, 2)
-
-            if net_profit < MIN_NET_PROFIT or roi_pct < 20.0 or your_pool < MIN_PROFIT_POOL:
-                continue
-
-            status = "QUARANTINED_PACK_CHECK" if cogs_ratio < MIN_COGS_RATIO else "ACTIVE"
-            if status == "QUARANTINED_PACK_CHECK":
-                quarantined += 1
-            else:
-                promoted += 1
-
-            deal = {
-                "asin": m["asin"],
-                "title": m["title"] or matched_cand["title"][:180],
-                "brand": norm_brand(m["brand"] or matched_cand["brand"]),
-                "vendor": matched_cand["vendor"],
-                "mpn": matched_cand["mpn"],
-                "upc": matched_cand["upc"],
-                "wholesale_cost": ws_cost,
-                "buy_box_price": m["effective_price"],
-                "net_profit": net_profit,
-                "roi_pct": roi_pct,
-                "roi_percent": roi_pct,
-                "monthly_velocity": m["velocity"],
-                "monthly_profit_pool": round(m["velocity"] * net_profit, 2),
-                "competitive_fba": m["fba_sellers"],
-                "fbm_sellers": m["fbm_sellers"],
-                "sales_rank": m["bsr"],
-                "direct_url": matched_cand["direct_url"],
-                "confidence_tier": "[0-FBA CATALOG LEAD]" if m["fba_sellers"] == 0 else "[VERIFIED WHOLESALE]",
-                "notes": (
-                    f"[HAS UPC] Pass 1 (1 tok/SKU) | {m['fba_sellers']} FBA / {m['fbm_sellers']} FBM | "
-                    f"COGS {cogs_ratio * 100:.1f}% | Pool ${your_pool:.2f}/mo"
-                ),
-                "status": status,
-            }
-            if verify_buybox_finalists and status == "ACTIVE":
-                finalists.append(deal)
-            else:
-                upsert_verified_deal(conn, deal)
-
-        conn.commit()
-        logger.info(
-            f"Pass 1 progress: {min(i + batch_size, len(candidates))}/{len(candidates)} | "
-            f"promoted={promoted} | quarantined={quarantined} | tokensLeft={tokens_left}"
-        )
-
-    # Pass 2: Finalists Only with buybox=1 (3 tokens/SKU)
-    if verify_buybox_finalists and finalists:
-        p2_batch = max(1, min(batch_size, 30))
-        logger.info(
-            f"Running Pass 2 (buybox=1, 3 tok/SKU, batch_size={p2_batch}) on {len(finalists)} finalist ASINs..."
-        )
-        for j in range(0, len(finalists), p2_batch):
-            f_chunk = finalists[j : j + p2_batch]
-            f_map = {d["asin"]: d for d in f_chunk}
-            products, tokens_left = keepa_get_products(list(f_map.keys()), code_type="asin", use_buybox=True)
-            for prod in products:
-                m = extract_keepa_metrics(prod)
-                deal = f_map.get(m["asin"])
-                if not deal:
-                    continue
-                if m["amazon_has_bb"]:
-                    deal["notes"] = f"[AMZ ON BUYBOX] | {deal['notes']}"
-                    deal["status"] = "MANUAL_REVIEW"
-                else:
-                    deal["notes"] = f"[PASS 2 BB VERIFIED] | {deal['notes']}"
-                upsert_verified_deal(conn, deal)
-            conn.commit()
-            logger.info(
-                f"Pass 2 progress: {min(j + p2_batch, len(finalists))}/{len(finalists)} | tokensLeft={tokens_left}"
-            )
-
-    conn.close()
-    logger.info(f"DONE: promoted={promoted} | quarantined={quarantined} | pass2_finalists={len(finalists)}")
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Multipack Reverse UPC Hunter v3.9 (Free /token Gate + 2-Stage Funnel)")
-    parser.add_argument(
-        "--vendors",
-        type=str,
-        default="PetEdge,Fastenal,Ferguson,Marlo Beauty Supply,Atlantic Spice,JB Tools,Prime National,Contarmarket,BCI,Affirma,Frontier Co-op,EE Distribution,Global Industrial,MSC Direct,Motion Industries,Imperial Dade,Clearbrand,LollicupStore,Wawak,WeinersLtd",
-        help="Comma-separated list of vendors to scan",
-    )
-    parser.add_argument("--max-per-vendor", type=int, default=500, help="Max unique UPCs per vendor per run")
-    parser.add_argument("--batch-size", type=int, default=25, help="UPCs per Keepa batch (default 25, max 100)")
-    parser.add_argument(
-        "--verify-buybox-finalists",
-        action="store_true",
-        help="Run Pass 2 (buybox=1, 3 tokens/SKU) on Pass 1 winners only",
-    )
-    args = parser.parse_args()
-
-    lock_fp = open(HUNTER_LOCK, "w")
-    try:
-        fcntl.flock(lock_fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        logger.info("Another ReverseUPCHunter instance is already running; exiting.")
-        lock_fp.close()
-        return
-
-    try:
-        vendor_list = [v.strip() for v in args.vendors.split(",") if v.strip()]
-        run_hunter(
-            vendors=vendor_list,
-            max_per_vendor=args.max_per_vendor,
-            batch_size=args.batch_size,
-            verify_buybox_finalists=args.verify_buybox_finalists,
-        )
-    finally:
+def keepa(params, est_tokens):
+    """One /product call behind the free /token gate. None means the request failed."""
+    for attempt in range(1, 6):
         try:
-            fcntl.flock(lock_fp, fcntl.LOCK_UN)
-            lock_fp.close()
-        except Exception:
-            pass
+            t = requests.get("https://api.keepa.com/token", params={"key": KEY}, timeout=15).json()
+            left, rate = int(t.get("tokensLeft", 0)), max(1, int(t.get("refillRate", 20)))
+            # a balance caps at one hour of refill, so never wait for more than that
+            target = min(est_tokens + 5, rate * 60)
+            if left < target:
+                wait = min(900, (target - left) / rate * 60 + 2)
+                log.info(f"Waiting {wait:.0f}s for Keepa tokens ({left}/{target})")
+                time.sleep(wait)
+            r = requests.get("https://api.keepa.com/product",
+                             params={"key": KEY, "domain": 1, "stats": 90, "history": 0, **params}, timeout=90)
+            if r.status_code == 429:
+                time.sleep(30 * attempt)
+                continue
+            r.raise_for_status()
+            return r.json().get("products") or []
+        except Exception as e:
+            log.warning(f"Keepa error ({attempt}/5): {type(e).__name__}")  # message may contain the key
+            time.sleep(5 * attempt)
+    return None
+
+
+def chunks(seq, n):
+    seq = list(seq)
+    return (seq[i:i + n] for i in range(0, len(seq), n))
+
+
+def stat(p, key, idx):
+    arr = (p.get("stats") or {}).get(key) or []
+    return arr[idx] if idx < len(arr) and isinstance(arr[idx], (int, float)) else -1
+
+
+def family_key(variation):
+    """Variation attributes with the quantity part removed: equal keys = same item, different pack."""
+    key = []
+    for a in variation.get("attributes") or []:
+        dim, val = str(a.get("dimension") or ""), str(a.get("value") or "")
+        if QTY_DIMENSION.search(dim):
+            continue
+        val = re.sub(r"\(?\s*(?:pack|case|set)\s+of\s+\d+\s*\)?|\b\d+\s*-?\s*(?:packs?|pk)\b", "", val, flags=re.I)
+        key.append((dim.lower(), val.strip(" ,()-").lower()))
+    return tuple(sorted(key))
+
+
+def discover(rows, batch):
+    """Returns ({asin: (product, catalog_row)}, scanned_upcs)."""
+    found, scanned = {}, []
+    for chunk in chunks(rows, batch):
+        products = keepa({"code": ",".join(chunk)}, len(chunk))
+        if products is None:
+            break
+        scanned += chunk
+        for p in products:
+            codes = {norm_upc(c) for c in (p.get("upcList") or []) + (p.get("eanList") or [])}
+            hit = next((rows[c] for c in codes if c in rows), None)
+            if hit and p.get("asin"):
+                found[p["asin"]] = (p, hit)
+
+    parents = {p["parentAsin"] for p, _ in found.values() if p.get("parentAsin")}
+    wanted = {}
+    for chunk in chunks(parents, batch):
+        for parent in keepa({"asin": ",".join(chunk)}, len(chunk)) or []:
+            variations = {v["asin"]: v for v in parent.get("variations") or []}
+            for asin, (p, row) in list(found.items()):
+                if p.get("parentAsin") != parent.get("asin") or asin not in variations:
+                    continue
+                key = family_key(variations[asin])
+                for sib, v in variations.items():
+                    if sib not in found and family_key(v) == key:
+                        wanted[sib] = row
+    for chunk in chunks(wanted, batch):
+        for p in keepa({"asin": ",".join(chunk)}, len(chunk)) or []:
+            if p.get("asin") in wanted:
+                found[p["asin"]] = (p, wanted[p["asin"]])
+    log.info(f"{len(found)} listings found ({len(wanted)} sibling pack sizes added)")
+    return found, scanned
+
+
+def pack_multiplier(p, row):
+    """(catalog units per Amazon sale, doubt). Multiplier None = cannot be priced."""
+    title, cat = p.get("title") or "", row["title"]
+    amz, sup = counts(title, STRONG), counts(cat, STRONG)
+    if len(amz) > 1 or len(sup) > 1:
+        return None, "conflicting pack counts"
+    a, c = next(iter(amz), 1), next(iter(sup), 1)
+    if a % c:
+        return None, f"Amazon {a}-pack cannot be built from supplier {c}-packs"
+    doubt = ""
+    meta = max(p.get("numberOfItems") or 0, p.get("packageQuantity") or 0)
+    if not amz:
+        weak = counts(title, WEAK)
+        if (weak or meta > 1) and weak != counts(cat, WEAK):
+            doubt = f"possible multipack not stated clearly (metadata={meta}, title={sorted(weak)})"
+    elif meta > 1 and meta != a:
+        doubt = f"title says {a}, Keepa metadata says {meta}"
+    return a // c, doubt
+
+
+def evaluate(p, row, singles, args):
+    units, doubt = pack_multiplier(p, row)
+    d = {"verdict": "REJECT", "reason": doubt, "asin": p["asin"], "title": (p.get("title") or "")[:180],
+         "brand": p.get("brand") or row["brand"], "vendor": row["vendor"], "upc": row["upc"], "mpn": row["mpn"],
+         "supplier_title": row["title"], "supplier_unit_cost": row["cost"], "units_per_sale": units,
+         "url": row["url"], "score": 0.0}
+    if units is None or (units < 2 and not args.include_singles):
+        return d if units is None else None
+
+    bb, avg = stat(p, "current", 18), stat(p, "avg90", 18)
+    bb = bb if bb > 0 else stat(p, "current", 1)
+    prices = [x / 100 for x in (bb, avg) if x > 0]
+    price = min(prices) if prices and bb > 0 else 0.0
+    ref = num(p.get("referralFeePercentage")) or num(p.get("referralFeePercent")) or 15.0
+    fee = num((p.get("fbaFees") or {}).get("pickAndPackFee")) / 100
+    fee_known = fee > 0
+    if not fee_known:
+        fee = round(max(3.50, price * 0.18), 2)
+    weight = max(0, p.get("packageWeight") or 0)
+    cogs = round(row["cost"] * units + args.prep_per_unit * units + args.inbound_per_lb * weight / 453.6, 2)
+    net = round(price * (1 - ref / 100) - fee - cogs, 2)
+    goods = row["cost"] * units
+
+    sold = int(p.get("monthlySold") or 0)
+    velocity, estimated = sold, False
+    if not sold:
+        drops = int((p.get("stats") or {}).get("salesRankDrops90") or 0)
+        velocity, estimated = max(0, round(drops / 3)), True
+    offers = stat(p, "current", 11)
+    d.update(price=price, ref_pct=ref, fba_fee=fee, landed_cost=cogs, net_profit=net,
+             roi_pct=round(net / cogs * 100, 1), cogs_pct=round(goods / price * 100, 1) if price else None,
+             monthly_sales=velocity, new_offers=offers)
+
+    fail = ("no live price" if price < 12 else
+            "Amazon is in stock" if stat(p, "current", 0) > 0 else
+            "offer count unknown" if offers < 0 else
+            f"{offers} new offers" if offers > args.max_offers else
+            f"COGS {goods / price:.0%} outside 15-75%" if not 0.15 <= goods / price <= 0.75 else
+            f"net ${net:.2f}" if net < args.min_net else
+            f"ROI {net / cogs:.0%}" if net / cogs * 100 < args.min_roi else
+            f"only {velocity} sales/mo" if velocity < args.min_sales else "")
+    if fail:
+        d["reason"] = fail
+        return d
+
+    doubts = [doubt] if doubt else []
+    if not fee_known:
+        doubts.append("FBA fee is an estimate")
+    if estimated and p.get("parentAsin"):
+        doubts.append("sales estimated from rank shared by the whole variation family")
+    single = singles.get((p.get("parentAsin"), row["upc"]))
+    if single and units > 1 and 0 < weight < 0.6 * units * single:
+        doubts.append(f"package too light for {units} units")
+    d.update(verdict="CHECK_OFFERS", reason="; ".join(doubts))
+    return d
+
+
+def verify_offers(deals, args):
+    """Replace the rough offer count with a live FBA seller count."""
+    for chunk in chunks(deals, min(20, args.batch_size)):
+        products = keepa({"asin": ",".join(d["asin"] for d in chunk), "offers": 20}, 7 * len(chunk))
+        by_asin = {p.get("asin"): p for p in products or []}
+        for d in chunk:
+            p = by_asin.get(d["asin"]) or {}
+            offers, order = p.get("offers"), p.get("liveOffersOrder")
+            if not offers or order is None:
+                d.update(verdict="REVIEW", reason="live offers unavailable")
+                continue
+            live = [offers[i] for i in set(order) if 0 <= i < len(offers) and offers[i].get("condition") == 1]
+            fba = {o.get("sellerId") for o in live if o.get("isFBA")}
+            fbm = {o.get("sellerId") for o in live if not o.get("isFBA")}
+            d.update(fba_sellers=len(fba), fbm_sellers=len(fbm))
+            if any(o.get("isAmazon") for o in live):
+                d.update(verdict="REJECT", reason="Amazon has a live offer")
+                continue
+            if len(fba) > args.max_fba:
+                d.update(verdict="REJECT", reason=f"{len(fba)} FBA sellers")
+                continue
+            share = d["monthly_sales"] / (len(fba) + 1)  # assumes an even split with you added
+            d["your_monthly_profit"] = round(share * d["net_profit"], 2)
+            d["units_to_buy_30d"] = round(share) * d["units_per_sale"]
+            rising = max(0, stat(p, "current", 34) - stat(p, "avg90", 34)) if stat(p, "avg90", 34) >= 0 else 0
+            d["score"] = round(d["your_monthly_profit"] / (1 + rising), 2)
+            notes = [d["reason"]] if d["reason"] else []
+            if d["your_monthly_profit"] < args.min_pool:
+                d.update(verdict="REJECT", reason=f"your share only ${d['your_monthly_profit']:.0f}/mo")
+                continue
+            if rising:
+                notes.append(f"FBA sellers rising (+{rising} vs 90-day average)")
+            if len(live) <= 1:
+                notes.append("one or no sellers: check brand restriction/gating")
+            d.update(verdict="REVIEW" if notes else "PASS", reason="; ".join(notes))
+
+
+def write_db(conn, deals):
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(verified_deals)")}
+    now, done = datetime.now(timezone.utc).isoformat(), 0
+    for d in deals:
+        note = (f"[GUARD AUTO-PACK: {d['units_per_sale']}x ${d['supplier_unit_cost']:.2f} = "
+                f"${d['supplier_unit_cost'] * d['units_per_sale']:.2f}] [HUNTER v4] "
+                f"{d['fba_sellers']} FBA / {d['fbm_sellers']} FBM | Your share ${d['your_monthly_profit']:.2f}/mo")
+        row = {"asin": d["asin"], "title": d["title"], "brand": norm_brand(d["brand"]), "vendor": d["vendor"],
+               "mpn": d["mpn"], "upc": d["upc"], "wholesale_cost": d["landed_cost"], "buy_box_price": d["price"],
+               "net_profit": d["net_profit"], "roi_pct": d["roi_pct"], "roi_percent": d["roi_pct"],
+               "monthly_velocity": d["monthly_sales"], "monthly_profit_pool": round(d["monthly_sales"] * d["net_profit"], 2),
+               "competitive_fba": d["fba_sellers"], "fbm_sellers": d["fbm_sellers"], "direct_url": d["url"],
+               "notes": note, "status": "ACTIVE", "updated_at": now}
+        use = [c for c in row if c in cols]
+        sets = ",".join(f"{c}=excluded.{c}" for c in use if c != "asin")
+        # never revive rejected/blocked rows or touch finalized ones
+        done += conn.execute(
+            f"INSERT INTO verified_deals ({','.join(use)}) VALUES ({','.join('?' * len(use))}) "
+            f"ON CONFLICT(asin) DO UPDATE SET {sets} "
+            "WHERE verified_deals.status IN ('ACTIVE','QUARANTINED_PACK_CHECK') "
+            "AND UPPER(COALESCE(verified_deals.notes,'')) NOT LIKE '%FINALIZED%'",
+            [row[c] for c in use]).rowcount
+    conn.commit()
+    return done
+
+
+def run(args):
+    blocked = load_blocked()
+    state = sqlite3.connect(DATA_DIR / "hunter_scan.db")
+    state.execute("CREATE TABLE IF NOT EXISTS scanned (upc TEXT PRIMARY KEY, at REAL)")
+    seen = {r[0] for r in state.execute("SELECT upc FROM scanned WHERE at > ?", (time.time() - args.rescan_days * 86400,))}
+    rows = load_catalog(args.vendors.split(",") if args.vendors else [], args.max_per_vendor, args.cost_is, seen)
+    log.info(f"{len(rows)} catalog UPCs to scan (supplier cost treated as per {args.cost_is})")
+    if not rows:
+        return []
+    found, scanned = discover(rows, args.batch_size)
+
+    singles = {}
+    for p, row in found.values():
+        if p.get("parentAsin") and pack_multiplier(p, row) == (1, "") and (p.get("packageWeight") or 0) > 0:
+            singles[(p["parentAsin"], row["upc"])] = p["packageWeight"]
+
+    conn = sqlite3.connect(DB_PATH, timeout=60)
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    rejected = {r[0] for r in conn.execute("SELECT asin FROM rejected_asins")} if "rejected_asins" in tables else set()
+    status = dict(conn.execute("SELECT asin, status FROM verified_deals")) if "verified_deals" in tables else {}
+
+    deals = []
+    for asin, (p, row) in found.items():
+        if asin in rejected or blocked_brand(p.get("brand") or row["brand"], blocked):
+            continue
+        d = evaluate(p, row, singles, args)
+        if d:
+            d["existing_status"] = status.get(asin, "")
+            deals.append(d)
+    verify_offers([d for d in deals if d["verdict"] == "CHECK_OFFERS"], args)
+
+    order = {"PASS": 0, "REVIEW": 1, "REJECT": 2}
+    deals.sort(key=lambda d: (order[d["verdict"]], -d["score"]))
+    out = DATA_DIR / f"multipack_opportunities_{datetime.now():%Y%m%d_%H%M%S}.csv"
+    fields = ["verdict", "score", "asin", "title", "reason", "units_per_sale", "supplier_unit_cost", "landed_cost",
+              "price", "ref_pct", "fba_fee", "net_profit", "roi_pct", "cogs_pct", "monthly_sales", "new_offers",
+              "fba_sellers", "fbm_sellers", "your_monthly_profit", "units_to_buy_30d", "existing_status",
+              "vendor", "brand", "mpn", "upc", "supplier_title", "url"]
+    with out.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fields, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(deals)
+
+    passed = [d for d in deals if d["verdict"] == "PASS"]
+    log.info(f"{len(passed)} PASS | {sum(d['verdict'] == 'REVIEW' for d in deals)} REVIEW | report: {out}")
+    stale = [d["asin"] for d in deals if d["existing_status"] == "ACTIVE" and d["verdict"] == "REJECT"]
+    if stale:
+        log.warning(f"Already ACTIVE in your DB but failing now, check before buying: {', '.join(stale)}")
+    if args.write_db and "verified_deals" in tables:
+        log.info(f"Wrote {write_db(conn, passed)} rows to verified_deals")
+    conn.close()
+    # mark as scanned only after the report exists
+    state.executemany("INSERT OR REPLACE INTO scanned VALUES (?, ?)", [(u, time.time()) for u in scanned])
+    state.commit()
+    state.close()
+    return deals
+
+
+def parser():
+    a = argparse.ArgumentParser(description="Low-competition multipack finder v4.0")
+    a.add_argument("--vendors", default="", help="comma-separated; blank = all")
+    a.add_argument("--max-per-vendor", type=int, default=100)
+    a.add_argument("--batch-size", type=int, default=25)
+    a.add_argument("--cost-is", choices=("unit", "case"), default="unit",
+                   help="'case' divides supplier cost by catalog pack_qty")
+    a.add_argument("--max-offers", type=int, default=8, help="pre-screen: all new offers")
+    a.add_argument("--max-fba", type=int, default=3, help="live FBA sellers allowed")
+    a.add_argument("--min-sales", type=int, default=30)
+    a.add_argument("--min-net", type=float, default=2.50)
+    a.add_argument("--min-roi", type=float, default=30.0)
+    a.add_argument("--min-pool", type=float, default=100.0, help="your estimated monthly profit")
+    a.add_argument("--prep-per-unit", type=float, default=0.0)
+    a.add_argument("--inbound-per-lb", type=float, default=0.0)
+    a.add_argument("--rescan-days", type=int, default=7)
+    a.add_argument("--include-singles", action="store_true")
+    a.add_argument("--write-db", action="store_true")
+    return a
+
+
+def main():
+    args = parser().parse_args()
+    args.batch_size = max(1, min(100, args.batch_size))
+    if not KEY:
+        sys.exit("KEEPA_API_KEY missing")
+    with open(LOCK, "w") as fp:
+        try:
+            fcntl.flock(fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("Another hunter is already running")
+        run(args)
 
 
 if __name__ == "__main__":
