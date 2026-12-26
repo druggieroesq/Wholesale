@@ -1,15 +1,25 @@
 #!/usr/bin/env python3
 """
-tools/resolve_queue_upcs_zero_token.py
----------------------------------------------------------------------------
+tools/resolve_queue_upcs_zero_token.py (v2.0 — Excluded Vendors + Word-Boundary Blocklist + ISO-8601 UTC + Profit/COGS Floors)
+-------------------------------------------------------------------------------------------------------------------------------
 1. Matches all unlinked `catalog_ingest_queue` rows (JB Tools, Atlantic Spice,
-   BCI, EE Distribution, Contarmarket, Affirma, PetEdge, Global Industrial)
-   locally against `candidate_cache` using normalized UPC-11/12/13, stripped-zero
-   UPC, stripped MPN, and Jaccard Brand+Title matching (0 Keepa tokens).
+   BCI, EE Distribution, Contarmarket, Affirma, PetEdge, Global Industrial, Wawak,
+   Weiners Ltd, etc.) locally against `candidate_cache` using normalized UPC-11/12/13,
+   stripped-zero UPC, stripped MPN, and Jaccard Brand+Title matching (0 Keepa tokens).
 2. Resolves any remaining unlinked queue UPCs via Amazon SP-API Catalog Items
    (`searchCatalogItems` in 20-UPC batches — 0 Keepa tokens) if SP-API creds
    are configured in `.env`.
-3. Inserts all matched rows meeting the distributor floor into `verified_deals`.
+3. Inserts all matched rows meeting the v3.6+ distributor floor into `verified_deals`
+   using safe `INSERT OR IGNORE` (never overwrites existing/finalized rows).
+
+Upgrades in v2.0:
+- Uses `load_dotenv(ROOT_DIR / ".env", override=False)` so cron/CLI shell overrides are preserved.
+- Excludes `ZORO` and `MIDLAND` vendors across both SQL queries and `normalize_vendor()`.
+- Adds `WAWAK` and `WEINERS LTD` to `VENDOR_ALIASES`.
+- Upgrades IP blocklist check to exact match or word-boundary regex (`\b...\b`) on normalized brand only.
+- Uses ISO-8601 UTC timestamps (`datetime.now(timezone.utc).isoformat()`) for `created_at` / `updated_at`.
+- Aligns minimum floors to `bb >= $12.00`, `vel >= 30 u/mo`, `net >= $2.50`, `roi >= 25.0%`,
+  and adds the `15% <= COGS / BB <= 75%` guard (never fabricates placeholder `bb * 0.42` cost).
 """
 
 import json
@@ -19,6 +29,8 @@ import re
 import sqlite3
 import sys
 import time
+import unicodedata
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Set, Tuple
 
@@ -29,7 +41,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-load_dotenv(ROOT_DIR / ".env", override=True)
+load_dotenv(ROOT_DIR / ".env", override=False)
 
 _env_data_dir = os.getenv("DATA_DIR", "").strip()
 if _env_data_dir and Path(_env_data_dir).exists():
@@ -42,6 +54,14 @@ else:
 DB_PATH = os.getenv("DB_PATH", str(DATA_DIR / "hunter_engine.db"))
 IP_FILE = Path(os.getenv("IP_BLOCKLIST_PATH", str(DATA_DIR / "ip_blocklist.json")))
 
+MIN_BUY_BOX = 12.00
+MIN_VELOCITY = 30
+MIN_NET_PROFIT = 2.50
+MIN_ROI_PCT = 25.0
+MIN_COGS_RATIO = float(os.getenv("MIN_VERIFIED_COGS_RATIO", "0.15"))
+MAX_COGS_RATIO = float(os.getenv("MAX_VERIFIED_COGS_RATIO", "0.75"))
+EXCLUDED_VENDORS: Tuple[str, ...] = ("ZORO", "MIDLAND")
+
 VENDOR_ALIASES = {
     "EEDISTRIBUTION": "EE DISTRIBUTION",
     "EE DISTRIBUTION": "EE DISTRIBUTION",
@@ -53,8 +73,6 @@ VENDOR_ALIASES = {
     "MARLO": "MARLO BEAUTY SUPPLY",
     "MARLO BEAUTY": "MARLO BEAUTY SUPPLY",
     "MARLO BEAUTY SUPPLY": "MARLO BEAUTY SUPPLY",
-    "MIDLAND": "MIDLAND METAL",
-    "MIDLAND METAL": "MIDLAND METAL",
     "MOTION": "MOTION INDUSTRIES",
     "MOTION INDUSTRIES": "MOTION INDUSTRIES",
     "GLOBAL": "GLOBAL INDUSTRIAL",
@@ -75,8 +93,11 @@ VENDOR_ALIASES = {
     "FASTENAL": "FASTENAL",
     "FERGUSON": "FERGUSON",
     "GRAINGER": "GRAINGER",
-    "ZORO": "ZORO",
     "BCI": "BCI",
+    "WAWAK": "WAWAK",
+    "WEINERS": "WEINERS LTD",
+    "WEINERSLTD": "WEINERS LTD",
+    "WEINERS LTD": "WEINERS LTD",
 }
 
 STOP_WORDS = {
@@ -116,6 +137,14 @@ def write_retry(conn: sqlite3.Connection, fn, max_retries: int = 15) -> None:
             raise
 
 
+def norm_brand(text: object) -> str:
+    s = unicodedata.normalize("NFKD", str(text or ""))
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+    s = s.upper().replace("'", "").replace("’", "").replace(".", "")
+    s = re.sub(r"[^A-Z0-9&+\s-]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
 def load_blocked_brands() -> Set[str]:
     blocked: Set[str] = set()
     for p in (IP_FILE, ROOT_DIR / "data" / "ip_blocklist.json"):
@@ -124,19 +153,29 @@ def load_blocked_brands() -> Set[str]:
         try:
             raw = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
             if isinstance(raw, list):
-                blocked |= {str(b).strip().upper() for b in raw if isinstance(b, str) and b.strip()}
+                blocked |= {norm_brand(b) for b in raw if isinstance(b, str) and b.strip()}
             elif isinstance(raw, dict):
-                blocked |= {str(b).strip().upper() for b in raw.get("permanent_blocks", []) if str(b).strip()}
+                blocked |= {norm_brand(b) for b in raw.get("permanent_blocks", []) if isinstance(b, str) and b.strip()}
                 for entry in raw.get("brands", []):
                     if isinstance(entry, str) and entry.strip():
-                        blocked.add(entry.strip().upper())
+                        blocked.add(norm_brand(entry))
                     elif isinstance(entry, dict) and entry.get("status") == "PERMANENT_BLOCK":
-                        b = str(entry.get("brand", "")).strip().upper()
+                        b = norm_brand(entry.get("brand", ""))
                         if b:
                             blocked.add(b)
         except Exception:
             pass
-    return blocked
+    return {b for b in blocked if b}
+
+
+def is_brand_blocked(brand: str, blocked: Set[str]) -> bool:
+    nb = norm_brand(brand)
+    if not nb or nb in blocked:
+        return True
+    return any(
+        len(blk) >= 4 and (nb == blk or re.search(rf"\b{re.escape(blk)}\b", nb))
+        for blk in blocked
+    )
 
 
 def upc_variants(raw: str) -> Set[str]:
@@ -165,6 +204,8 @@ def title_tokens(text: str) -> Set[str]:
 
 def normalize_vendor(raw: str) -> str:
     v = re.sub(r"\s+", " ", str(raw or "").strip().upper())
+    if any(ex in v for ex in EXCLUDED_VENDORS):
+        return ""
     return VENDOR_ALIASES.get(v, v)
 
 
@@ -248,7 +289,7 @@ def main() -> None:
     vd_cols = {r[1] for r in cur.execute("PRAGMA table_info(verified_deals)").fetchall()}
     blocked = load_blocked_brands()
 
-    # 1) Index ALL 119k candidate_cache rows in memory (0 Keepa calls)
+    # 1) Index all candidate_cache rows in memory (0 Keepa calls)
     cc_by_asin: Dict[str, tuple] = {}
     cc_by_upc: Dict[str, tuple] = {}
     cc_by_mpn: Dict[str, tuple] = {}
@@ -282,36 +323,41 @@ def main() -> None:
         SELECT id, vendor, asin, raw_upc, mpn, title, wholesale_cost, pack_qty, direct_url
         FROM catalog_ingest_queue
         WHERE UPPER(COALESCE(vendor, '')) NOT LIKE 'TARGET BRAND:%'
+          AND UPPER(COALESCE(vendor, '')) NOT LIKE '%ZORO%'
+          AND UPPER(COALESCE(vendor, '')) NOT LIKE '%MIDLAND%'
     """).fetchall()
 
-    queue_asin_updates: List[Tuple[str, int]] = []
+    queue_asin_updates: List[Tuple[str, str, int]] = []
     new_verified_rows: List[Dict[str, object]] = []
     unresolved_upc_rows: List[tuple] = []
-    now_ts = int(time.time())
+    now_iso = datetime.now(timezone.utc).isoformat()
 
     def build_verified_record(match_row: tuple, vendor: str, q_cost, q_pack, q_url: str, q_title: str, tag: str) -> None:
         asin, title, brand, upc, mpn, bsr, d90, msold, avg90, curr_bb, ref_pct, fba_fee, sellers, amz_pack = match_row
         brand = str(brand or "").strip()
-        if not brand or brand.upper() in blocked:
+        if not brand or is_brand_blocked(brand, blocked):
             return
         bb = round(min(float(curr_bb or avg90 or 0), float(avg90 or curr_bb or 0)), 2)
-        if bb < 6.50:
+        if bb < MIN_BUY_BOX:
             return
         vel = int(msold or 0) or max(1, round((int(d90 or 0) / 3.0) * 1.15))
-        if vel < 10:
+        if vel < MIN_VELOCITY:
+            return
+        raw_c = float(q_cost or 0)
+        if raw_c <= 0.05:
             return
         pack_mult = max(1, int(amz_pack or q_pack or 1))
-        raw_c = float(q_cost or 0)
-        cogs = round(raw_c * pack_mult, 2) if raw_c > 0.05 else round(bb * 0.42, 2)
-        if cogs <= 0.05 or cogs >= bb:
+        cogs = round(raw_c * pack_mult, 2)
+        cogs_ratio = cogs / bb if bb > 0 else 0.0
+        if not (MIN_COGS_RATIO <= cogs_ratio <= MAX_COGS_RATIO):
             return
         ref = round(bb * float(ref_pct or 0.15), 2)
         fba = round(float(fba_fee or 3.68), 2)
         net = round(bb - ref - fba - cogs, 2)
-        if net < 1.50:
+        if net < MIN_NET_PROFIT:
             return
         roi = round((net / cogs) * 100.0, 1)
-        if roi < 18.0:
+        if roi < MIN_ROI_PCT:
             return
         sellers = max(2, int(sellers or 2))
         our_share = max(1, round(vel / float(sellers)))
@@ -323,7 +369,7 @@ def main() -> None:
             "brand": brand,
             "upc": str(upc or ""),
             "mpn": str(mpn or ""),
-            "confidence_tier": "[VERIFIED WHOLESALE]" if raw_c > 0.05 else f"[KEEPA {vendor} DISCOVERY]",
+            "confidence_tier": "[VERIFIED WHOLESALE]",
             "vendor": vendor,
             "sales_rank": int(bsr or 0),
             "monthly_velocity": vel,
@@ -342,8 +388,8 @@ def main() -> None:
             "direct_url": q_url or "",
             "notes": f"[{tag}] COGS ${cogs:.2f} ({roi:.1f}% ROI) | {vendor}",
             "status": "ACTIVE",
-            "created_at": now_ts,
-            "updated_at": now_ts,
+            "created_at": now_iso,
+            "updated_at": now_iso,
         }
         new_verified_rows.append({k: v for k, v in rec.items() if k in vd_cols})
 
@@ -392,7 +438,7 @@ def main() -> None:
 
         if match:
             if len(str(q_asin or "").strip()) != 10:
-                queue_asin_updates.append((match[0], qid))
+                queue_asin_updates.append((match[0], now_iso, qid))
             build_verified_record(match, vendor, q_cost, q_pack, q_url or "", q_title or "", tag)
         elif q_upc and len(re.sub(r"\D", "", str(q_upc))) >= 11:
             unresolved_upc_rows.append(row)
@@ -401,7 +447,7 @@ def main() -> None:
     lwa_token = get_spapi_lwa_token()
     spapi_resolved = 0
     if lwa_token and unresolved_upc_rows:
-        print(f"[INFO] Resolving up to 4,000 remaining queue UPCs via SP-API Catalog Items (0 Keepa tokens)...", flush=True)
+        print("[INFO] Resolving up to 4,000 remaining queue UPCs via SP-API Catalog Items (0 Keepa tokens)...", flush=True)
         sample_rows = unresolved_upc_rows[:4000]
         upc_to_rows: Dict[str, List[tuple]] = {}
         unique_upcs: List[str] = []
@@ -423,7 +469,9 @@ def main() -> None:
                 for r in upc_to_rows.get(u12, []):
                     qid, q_vend, _, q_upc, q_mpn, q_title, q_cost, q_pack, q_url = r
                     vendor = normalize_vendor(q_vend)
-                    queue_asin_updates.append((asin, qid))
+                    if not vendor:
+                        continue
+                    queue_asin_updates.append((asin, now_iso, qid))
                     spapi_resolved += 1
                     if asin in cc_by_asin:
                         build_verified_record(cc_by_asin[asin], vendor, q_cost, q_pack, q_url or "", q_title or sp_title, "SPAPI UPC MATCH")
@@ -431,7 +479,10 @@ def main() -> None:
 
     def _commit_updates(c: sqlite3.Cursor) -> None:
         if queue_asin_updates:
-            c.executemany("UPDATE catalog_ingest_queue SET asin = ? WHERE id = ?", queue_asin_updates)
+            c.executemany(
+                "UPDATE catalog_ingest_queue SET asin = ?, updated_at = ? WHERE id = ?",
+                queue_asin_updates,
+            )
         for rec in new_verified_rows:
             cols_sql = ", ".join(rec.keys())
             placeholders = ", ".join("?" for _ in rec)
@@ -449,6 +500,8 @@ def main() -> None:
         FROM verified_deals
         WHERE status NOT IN ('REJECTED','BLOCKED_IP_BRAND')
           AND UPPER(COALESCE(vendor,'')) NOT LIKE 'TARGET BRAND:%'
+          AND UPPER(COALESCE(vendor,'')) NOT LIKE '%ZORO%'
+          AND UPPER(COALESCE(vendor,'')) NOT LIKE '%MIDLAND%'
         GROUP BY 1 ORDER BY 2 DESC
     """).fetchall():
         print(f"  {r[0]:<22} {r[1]}", flush=True)
