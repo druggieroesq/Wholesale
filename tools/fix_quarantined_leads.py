@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
 """
-tools/fix_quarantined_leads.py (v2.3 — Guaranteed Drive-to-Zero + Fallback Model Chain + Cooldown)
+tools/fix_quarantined_leads.py (v2.4 — Guaranteed Drive-to-Zero + MANUAL_REVIEW + Fallback Model Chain + Cooldown)
 ---------------------------------------------------------------------------------------------------
-Run on-demand or in a bounded loop until quarantined count in `verified_deals` reaches 0:
+Run on-demand or in a bounded loop until quarantined / manual-review counts in `verified_deals` reach 0:
 1. Zero-Token Pass (Always Runs):
-   - QUARANTINED_MISSING_UPC (primarily BCI): backfills valid 11-14 digit UPCs from
+  - QUARANTINED_MISSING_UPC (primarily BCI): backfills valid 11-14 digit UPCs from
      `catalog_ingest_queue` and `indexed/*_normalized.parquet` and promotes to ACTIVE
      if COGS / Buy Box >= 15%.
-   - QUARANTINED_PACK_CHECK (Sub-15% COGS): detects explicit multi-pack counts in titles
+  - QUARANTINED_PACK_CHECK (Sub-15% COGS): detects explicit multi-pack counts in titles
      and repairs only if `wholesale_cost * pack_qty` lands cleanly in 15% <= COGS/BB <= 75%
      with net_profit >= $2.50.
 2. Gemini AI Diagnosis Pass (--use-ai):
-   - Rotates through fallback models (`gemini-3.5-flash-lite` -> `gemini-2.5-flash-lite` -> `gemini-2.0-flash`)
+  - Evaluates `QUARANTINED%` AND `MANUAL_REVIEW` rows (passing `notes` for pack/weight context).
+  - Rotates through fallback models (`gemini-3.5-flash-lite` -> `gemini-2.5-flash-lite` -> `gemini-2.0-flash`)
      and respects `/tmp/gemini_quota_cooldown.until` (60-min backoff on HTTP 429).
-   - Writes `/app/data/quarantine_ai_report.json`.
-   - With `--apply-ai-fixes`, every evaluated row is resolved to either `ACTIVE` (repaired pack multiplier
+  - Writes `/app/data/quarantine_ai_report.json`.
+  - With `--apply-ai-fixes`, every evaluated row is resolved to either `ACTIVE` (repaired pack multiplier
      with valid math) or `REJECTED_BAD_COGS` (corrupt/unfixable/ambiguous), guaranteeing the queue hits 0.
 """
 
@@ -174,7 +175,7 @@ def load_upc_lookup(conn: sqlite3.Connection) -> Tuple[Dict[str, str], Dict[str,
 
 
 def _call_gemini_diagnosis(rows: List[Dict[str, Any]], max_retries: int = 2) -> Dict[str, Any]:
-    """Asks Gemini to diagnose quarantined rows with fallback model chain + 429 cooldown."""
+    """Asks Gemini to diagnose quarantined / manual-review rows with fallback model chain + 429 cooldown."""
     if not GEMINI_API_KEY:
         return {"summary": "GEMINI_API_KEY not set; skipped AI diagnosis.", "items": []}
     if _in_gemini_cooldown():
@@ -182,7 +183,8 @@ def _call_gemini_diagnosis(rows: List[Dict[str, Any]], max_retries: int = 2) -> 
 
     prompt = (
         "You are an Amazon FBA wholesale data-hygiene engineer. "
-        "Analyze these quarantined wholesale leads where COGS/Buy Box looks suspicious or UPC is missing. "
+        "Analyze these quarantined or manual-review wholesale leads where COGS/Buy Box looks suspicious, "
+        "pack/size verification is flagged, or UPC is missing. "
         "For each item, classify its likely root cause as ONE of:\n"
         "- PACK_MULTIPLIER (wholesale_cost is for 1 unit, Amazon title is a multipack; include suggested pack_qty integer)\n"
         "- CORRUPT_PRICE (wholesale_cost is clearly a bad/placeholder price like $1.50 for a cast iron pan or pillow)\n"
@@ -252,18 +254,20 @@ def run_ai_diagnosis_and_fixes(
     sample_rows = cur.execute("""
         SELECT asin, vendor, status, wholesale_cost, buy_box_price,
                ROUND((wholesale_cost / NULLIF(buy_box_price, 0)) * 100.0, 1) AS cogs_pct,
-               monthly_velocity, title
+               monthly_velocity, title, COALESCE(notes, '') AS notes
         FROM verified_deals
         WHERE UPPER(COALESCE(status, '')) LIKE 'QUARANTINED%'
-        ORDER BY CASE status
+           OR UPPER(COALESCE(status, '')) = 'MANUAL_REVIEW'
+        ORDER BY CASE UPPER(COALESCE(status, ''))
             WHEN 'QUARANTINED_PACK_CHECK' THEN 1
-            ELSE 2
+            WHEN 'MANUAL_REVIEW' THEN 2
+            ELSE 3
         END, buy_box_price DESC
         LIMIT ?
     """, (int(ai_limit),)).fetchall()
 
     if not sample_rows:
-        logger.info("No quarantined rows left for Gemini AI diagnosis.")
+        logger.info("No quarantined or manual-review rows left for Gemini AI diagnosis.")
         return
 
     payload = [
@@ -275,11 +279,15 @@ def run_ai_diagnosis_and_fixes(
             "buy_box_price": round(float(r["buy_box_price"] or 0), 2),
             "cogs_pct": r["cogs_pct"],
             "title": str(r["title"] or "")[:120],
+            "notes": str(r["notes"] or "")[:160],
         }
         for r in sample_rows
     ]
 
-    logger.info("Sending %d quarantined rows to Gemini (primary=%s) for root-cause diagnosis...", len(payload), GEMINI_MODEL)
+    logger.info(
+        "Sending %d quarantined/manual-review rows to Gemini (primary=%s) for root-cause diagnosis...",
+        len(payload), GEMINI_MODEL,
+    )
     result = _call_gemini_diagnosis(payload)
     items = result.get("items") or []
     summary = str(result.get("summary") or "")
@@ -492,10 +500,10 @@ def repair_quarantined(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Quarantine Lead Repair + Gemini AI Diagnosis (v2.3)")
+    parser = argparse.ArgumentParser(description="Quarantine Lead Repair + Gemini AI Diagnosis (v2.4)")
     parser.add_argument("--dry-run", action="store_true", help="Preview counts without modifying SQLite")
-    parser.add_argument("--use-ai", action="store_true", help="Ask Gemini to diagnose remaining quarantined leads")
-    parser.add_argument("--ai-limit", type=int, default=25, help="Max quarantined rows to send to Gemini")
+    parser.add_argument("--use-ai", action="store_true", help="Ask Gemini to diagnose remaining quarantined/manual-review leads")
+    parser.add_argument("--ai-limit", type=int, default=25, help="Max quarantined/manual-review rows to send to Gemini")
     parser.add_argument("--apply-ai-fixes", action="store_true", help="Promote valid pack fixes to ACTIVE and archive all other evaluated rows to REJECTED_BAD_COGS")
     args = parser.parse_args()
     repair_quarantined(
