@@ -1,25 +1,14 @@
 #!/usr/bin/env python3
 """
-tools/auto_cross_catalog_matcher_daemon.py (v3.10 — Per-Unit Cost Fix + Preventive COGS/Pack Guard + Keepa Priority Lock)
----------------------------------------------------------------------------------------------------------------------------
-Universal Cross-Catalog Matcher & Keepa Hydration Daemon:
-- v3.9 FIX: `unit_cost` in normalized Parquet catalogs is already per single unit.
-  Removed the `raw_unit_cost / divisor` branch that caused false sub-15% COGS anomalies.
-- Dynamically loads normalized distributor catalogs from data/catalogs/wholesale_catalogs/indexed/
-  (*.parquet / *.csv), skipping Zoro, Midland Metal, and older short-name duplicate Parquet files.
-- Builds a direct `asin_index` for catalogs carrying Amazon ASINs (e.g., `clearbrand_normalized.parquet`
-  where `mpn_clean` holds `B0...` ASINs). Match priority: `EXACT_ASIN` -> `EXACT_UPC` -> `BRAND_MPN`.
-- Preventive Ingest Guard (`validate_and_normalize_deal`):
-  - Only explicit sellable-unit wording ("Pack of 6", "6-Pack") multiplies cost, and never twice.
-  - Hard-rejects corrupt/placeholder pricing and unresolved sub-15% or >75% COGS directly to
-    `REJECTED_BAD_COGS` / `REJECTED_PACK_AMBIGUOUS` at ingest time.
-- Policy split:
-  - BCI: requires valid UPC/GTIN + valid COGS to promote to ACTIVE (otherwise QUARANTINED_MISSING_UPC).
-  - All other distributors: UPC is a BONUS (`[HAS UPC]`), NOT a requirement — rows pass via ASIN/MPN/SKU.
-- Hydrates staged `NEEDS_KEEPA_HYDRATION` rows in batches of 100 via Keepa API with clean 429 early-exit.
-- Yields automatically before spending Keepa tokens when `multipack_reverse_upc_hunter.py` holds
-  `/tmp/keepa_catalog_priority.lock` (via `tools/keepa_priority.py`).
-- Preserves all terminal/audit statuses on `ON CONFLICT(asin) DO UPDATE`.
+tools/auto_cross_catalog_matcher_daemon.py (v3.11 — Word-Boundary Brand Match + Strict DO UPDATE WHERE Guard)
+---------------------------------------------------------------------------------------------------------------
+Upgrades in v3.11:
+- Tightens `_brands_compatible()` with exact/word-boundary regex matching instead of raw substring checks.
+- Adds strict `WHERE COALESCE(verified_deals.status, '') NOT IN (...) AND ... NOT LIKE '%FINALIZED%'`
+  guard directly to `ON CONFLICT(asin) DO UPDATE` so terminal/audit/finalized rows are never mutated.
+- Preserves v3.10 per-unit cost fix, preventive COGS/pack guard (`validate_and_normalize_deal`),
+  `EXACT_ASIN -> EXACT_UPC -> BRAND_MPN` match priority, Keepa priority lock (`yield_if_catalog_priority`),
+  and BCI UPC-only policy split.
 """
 
 import argparse
@@ -74,7 +63,7 @@ MAX_PACK_QTY = 144
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] CrossCatalogMatcher: %(message)s"
+    format="%(asctime)s [%(levelname)s] CrossCatalogMatcher: %(message)s",
 )
 logger = logging.getLogger("CrossCatalogMatcher")
 
@@ -488,11 +477,18 @@ def load_all_indexed_catalogs() -> Tuple[Dict[str, List[dict]], Dict[str, List[d
 
 
 def _brands_compatible(amz_brand: str, cat_brand: str, vendor: str) -> bool:
+    """v3.11: Exact or word-boundary regex match on normalized brands."""
     ab, cb, vb = clean_token(amz_brand), clean_token(cat_brand), clean_token(vendor)
     if not ab or len(ab) < 2:
         return False
     if cb and cb != vb:
-        return (ab in cb) or (cb in ab)
+        if ab == cb:
+            return True
+        if len(ab) >= 4 and re.search(rf"\b{re.escape(ab)}\b", cb):
+            return True
+        if len(cb) >= 4 and re.search(rf"\b{re.escape(cb)}\b", ab):
+            return True
+        return False
     return True
 
 
@@ -1003,11 +999,10 @@ def run_cross_catalog_match() -> int:
                     direct_url = COALESCE(NULLIF(excluded.direct_url, ''), verified_deals.direct_url),
                     upc = COALESCE(NULLIF(excluded.upc, ''), verified_deals.upc),
                     mpn = COALESCE(NULLIF(excluded.mpn, ''), verified_deals.mpn),
-                    status = CASE
-                        WHEN verified_deals.status IN ({preserved_sql}) THEN verified_deals.status
-                        ELSE excluded.status
-                    END,
+                    status = excluded.status,
                     updated_at = excluded.updated_at
+                WHERE COALESCE(verified_deals.status, '') NOT IN ({preserved_sql})
+                  AND UPPER(COALESCE(verified_deals.notes, '')) NOT LIKE '%FINALIZED%'
             """, (
                 asin,
                 title or best_offer["sku"]["title"][:180],
@@ -1056,7 +1051,7 @@ def run_cross_catalog_match() -> int:
 
 
 def run_daemon(interval_seconds: int = 1800) -> None:
-    logger.info(f"Auto Cross-Catalog Matcher & Hydrator Daemon v3.10 ACTIVE (interval: {interval_seconds}s)...")
+    logger.info(f"Auto Cross-Catalog Matcher & Hydrator Daemon v3.11 ACTIVE (interval: {interval_seconds}s)...")
     while True:
         try:
             run_cross_catalog_match()
@@ -1069,7 +1064,7 @@ def run_daemon(interval_seconds: int = 1800) -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Universal Cross-Catalog Matcher & Keepa Hydrator Daemon v3.10")
+    parser = argparse.ArgumentParser(description="Universal Cross-Catalog Matcher & Keepa Hydrator Daemon v3.11")
     parser.add_argument("--run-once", action="store_true", help="Run a single match + hydration pass and exit")
     parser.add_argument("--interval", type=int, default=1800, help="Loop interval in seconds")
     args = parser.parse_args()
