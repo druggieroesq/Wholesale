@@ -1,19 +1,15 @@
 #!/usr/bin/env python3
 """
-tools/scrape_marlo_beauty.py (v3.7 — Safe Upsert + Word-Boundary Blocklist + --run-pipeline Gate)
---------------------------------------------------------------------------------------------------
-Upgrades in v3.7:
-- Replaces `INSERT OR REPLACE INTO verified_deals` with `upsert_verified_deal_safe()`
-  preserving terminal/audit statuses (`BLOCKED_IP_BRAND`, `REJECTED_*`, `FINALIZED`, etc.).
-- Fixes `is_blocked()` to use exact brand or word-boundary regex match on normalized brand only
-  (removes raw substring matching against `title` to avoid false-positive drops).
-- Gates downstream `spapi_upc_matcher.py`, `auto_cross_catalog_matcher_daemon.py`, and
-  `push_full_backlog_to_sheet.py` behind explicit `--run-pipeline` flag.
-- Checks vendor-specific `MARLO_USER` / `MARLO_PASS` first before falling back to
-  shared `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS`.
-- Guards Parquet merge against legacy rows missing `sku` / `title` columns.
-- Preserves v3.6 MPN-first `order_method`, `COGS / Buy Box >= 15%` guard, `clean_title()`,
-  13->12 EAN->UPC normalization, `MARLO_COOKIE`, and `RESIDENTIAL_PROXY` support.
+tools/scrape_marlo_beauty.py (v3.8 — Live /c... Category Discovery + Safe Upsert + Word-Boundary Blocklist)
+-------------------------------------------------------------------------------------------------------------
+Upgrades in v3.8:
+- Replaces dead category URLs (404) with Marlo Beauty's live `/c<id>` URL format.
+- Adds `discover_live_category_urls()` to auto-discover live `/c<id>` category links from
+  the authenticated homepage so future URL slug changes don't yield `portal_skus=0`.
+- Bumps `USER_AGENT` to match modern Chromium/Edge.
+- Preserves v3.7 safe upsert (`upsert_verified_deal_safe`), word-boundary `is_blocked()`,
+  `--run-pipeline` gate, vendor-specific `MARLO_USER` / `MARLO_PASS`, Parquet merge guard,
+  `COGS / Buy Box >= 15%` guard, `MARLO_COOKIE`, and `RESIDENTIAL_PROXY` support.
 """
 
 import argparse
@@ -108,21 +104,22 @@ PRESERVED_STATUSES: Tuple[str, ...] = (
     "DISMISSED",
 )
 
+# Fallback live `/c...` category URLs (auto-augmented from homepage in v3.8)
 CATEGORY_URLS = [
-    f"{BASE_URL}/hair/shampoo-conditioner",
-    f"{BASE_URL}/hair/styling-products",
-    f"{BASE_URL}/hair/hair-color-developers",
-    f"{BASE_URL}/hair/appliances-tools",
-    f"{BASE_URL}/hair/treatments-masks",
-    f"{BASE_URL}/nails/gel-polish-lacquer",
-    f"{BASE_URL}/nails/nail-care-implements",
-    f"{BASE_URL}/nails/acrylic-dip-systems",
-    f"{BASE_URL}/skin-spa/waxing-hair-removal",
-    f"{BASE_URL}/skin-spa/facial-skincare",
-    f"{BASE_URL}/skin-spa/massage-body",
-    f"{BASE_URL}/barber/clippers-trimmers-blades",
-    f"{BASE_URL}/barber/shaving-grooming",
-    f"{BASE_URL}/salon-essentials/capes-towels-sanitation",
+    f"{BASE_URL}/apparel/barber-apparel/c2_185",
+    f"{BASE_URL}/apparel/salon-apparel/c2_1021",
+    f"{BASE_URL}/apparel/spa-apparel/c2_1057",
+    f"{BASE_URL}/appliances/clippers-trimmers/c16_18",
+    f"{BASE_URL}/appliances/clippers-trimmers/blades-attachments/c16_18_918",
+    f"{BASE_URL}/appliances/clippers-trimmers/clippers/c16_18_916",
+    f"{BASE_URL}/appliances/clippers-trimmers/trimmers/c16_18_917",
+    f"{BASE_URL}/appliances/clippers-trimmers/shavers/c16_18_1654",
+    f"{BASE_URL}/appliances/hair-dryers/c16_129",
+    f"{BASE_URL}/barber/c35",
+    f"{BASE_URL}/barber/aftershaves-colognes/c35_1615",
+    f"{BASE_URL}/barber/barber-basics/c35_221",
+    f"{BASE_URL}/barber/beard-body/c35_934",
+    f"{BASE_URL}/barber/men-s-haircare-hair-color/c35_935",
 ]
 
 SEARCH_TERMS = [
@@ -177,7 +174,7 @@ MARLO_SALON_BRANDS = [
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"
 )
 
 
@@ -272,7 +269,7 @@ def load_blocked_brands() -> Set[str]:
 
 
 def is_blocked(brand: str, title: str, blocked: Set[str]) -> bool:
-    """v3.7: Exact brand or word-boundary regex match on normalized brand only."""
+    """Exact brand or word-boundary regex match on normalized brand only."""
     b = norm_brand(brand)
     if not b or b in ("MARLO", "MARLO BEAUTY", VENDOR_NAME, "UNKNOWN", "GENERIC", "NA") or b in blocked:
         return True
@@ -283,7 +280,7 @@ def is_blocked(brand: str, title: str, blocked: Set[str]) -> bool:
 
 
 def upsert_verified_deal_safe(conn: sqlite3.Connection, row: Dict[str, Any]) -> int:
-    """v3.7: Safe upsert that never revives rejected, IP-blocked, or finalized rows."""
+    """Safe upsert that never revives rejected, IP-blocked, or finalized rows."""
     cols = {r[1] for r in conn.execute("PRAGMA table_info(verified_deals)").fetchall()}
     if not cols or not row.get("asin"):
         return 0
@@ -447,6 +444,27 @@ def create_authenticated_marlo_session() -> requests.Session:
         logger.warning(f"Marlo Beauty Playwright login notice: {exc}")
 
     return sess
+
+
+def discover_live_category_urls(session: requests.Session) -> List[str]:
+    """v3.8: Fetches live `/c<id>` category URLs from Marlo Beauty's homepage."""
+    discovered: Set[str] = set()
+    try:
+        r = session.get(f"{BASE_URL}/", timeout=20)
+        if r.status_code == 200 and r.text:
+            soup = BeautifulSoup(r.text, "html.parser")
+            for a in soup.find_all("a", href=True):
+                href = urljoin(BASE_URL, a["href"].strip()).split("?")[0].split("#")[0].rstrip("/")
+                if href.startswith(f"{BASE_URL}/") and re.search(r"/c\d+(?:_\d+)?$", href):
+                    discovered.add(href)
+    except Exception as exc:
+        logger.warning(f"Could not auto-discover live Marlo category URLs: {exc}")
+
+    if discovered:
+        merged = sorted(discovered)
+        logger.info(f"Auto-discovered {len(merged)} live Marlo Beauty /c... category URLs.")
+        return merged
+    return list(CATEGORY_URLS)
 
 
 def extract_cards_from_html(html_doc: str, blocked: Set[str], inbound_per_unit: float) -> List[Dict[str, Any]]:
@@ -859,12 +877,12 @@ def run_marlo_beauty_ingestion(
     skip_pipeline: bool = False,
     run_pipeline: bool = False,
 ) -> int:
-    logger.info("Starting authenticated full-catalog Marlo Beauty Supply scrape (v3.7)...")
+    logger.info("Starting authenticated full-catalog Marlo Beauty Supply scrape (v3.8)...")
     blocked = load_blocked_brands()
     session = create_authenticated_marlo_session()
 
     collected: Dict[str, Dict[str, Any]] = {}
-    targets: List[str] = list(CATEGORY_URLS)
+    targets: List[str] = discover_live_category_urls(session)
     for term in SEARCH_TERMS:
         targets.append(f"{BASE_URL}/search.php?search_query={quote_plus(term)}")
 
@@ -949,7 +967,7 @@ def run_marlo_beauty_ingestion(
             catalog_lookup[r["clean_mpn"]] = float(r["unit_cost"])
 
     keepa_leads = run_marlo_keepa_finder(blocked, catalog_lookup, pages=keepa_pages) if (not dry_run and not skip_pipeline) else 0
-    logger.info("Marlo Beauty v3.7 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
+    logger.info("Marlo Beauty v3.8 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
 
     if run_pipeline and not dry_run and not skip_pipeline and (len(rows) > 0 or keepa_leads > 0):
         pipeline_cmds: List[List[str]] = []
@@ -972,7 +990,7 @@ def run_marlo_beauty_ingestion(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Authenticated Marlo Beauty Supply Catalog Scraper (v3.7)")
+    parser = argparse.ArgumentParser(description="Authenticated Marlo Beauty Supply Catalog Scraper (v3.8)")
     parser.add_argument("--max-items", type=int, default=15000)
     parser.add_argument("--max-pages", type=int, default=6)
     parser.add_argument("--keepa-pages", type=int, default=3)
