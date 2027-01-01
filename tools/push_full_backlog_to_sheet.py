@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
-tools/push_full_backlog_to_sheet.py (v20.88 — Word-Boundary Blocklist + Safe Quarantine Guards)
-------------------------------------------------------------------------------------------------
-Upgrades in v20.88:
-- Fixes `is_brand_blocked()` to use exact brand or word-boundary regex match on normalized brand only
-  (removes raw substring matching that could falsely drop valid brands).
-- Protects terminal/audit statuses (`BLOCKED_IP_BRAND`, `REJECTED_*`, `FINALIZED`, etc.) inside
-  `quarantine_leads()` and `mark_batch_synced()` so audited rows are never overwritten.
-- Syncs `EXCLUDED_STATUSES` with `REJECTED_BAD_COGS`, `REJECTED_PACK_AMBIGUOUS`, and `PO #1 FINALIZED`.
-- Preserves v20.87 Wawak/WeinersLtd tokens, UPC-optional MPN-first policy (BCI UPC-only),
-  COGS/Buy Box >= 15% quarantine chokepoint, note deduplication, and webhook locking.
+tools/push_full_backlog_to_sheet.py (v20.89 — Webhook Ack Fix + load_dotenv + --dry-run)
+----------------------------------------------------------------------------------------
+Upgrades in v20.89:
+- Calls `load_dotenv(ROOT_DIR / ".env", override=True)` so `GOOGLE_SHEETS_WEBHOOK_URL` /
+  `SHEET_WEBHOOK_URL` are always loaded properly instead of silently hitting the fallback URL.
+- Fixes `post_batch_with_retry()` acceptance check: accepts `status in ("ok", "success")`
+  (or `ok=True` / `success=True`) even when Apps Script does not echo back `"action"`.
+- Logs which webhook URL is targeted and adds a `--dry-run` flag to inspect exact per-vendor
+  counts collected from `hunter_engine.db` without posting to Google Sheets.
+- Preserves v20.88 word-boundary blocklist, safe quarantine guards, COGS >= 15% chokepoint,
+  and webhook locking.
 """
 
 import argparse
@@ -23,13 +24,17 @@ import sqlite3
 import sys
 import time
 import unicodedata
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import requests
+from dotenv import load_dotenv
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(ROOT_DIR / ".env", override=True)
+
 DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data"))
 if not DATA_DIR.exists():
     DATA_DIR = ROOT_DIR / "data"
@@ -41,7 +46,7 @@ WEBHOOK_URL = (
     or os.getenv("SHEET_WEBHOOK_URL")
     or os.getenv("BUY_LIST_WEBHOOK_URL")
     or "https://script.google.com/macros/s/AKfycbwwRsM3DWfYtE0D_Tr6cmayvo-twV8gXMLo0MzT8bvqbqsIRFbWIJpoQRW7TzDcxR9Y/exec"
-)
+).strip()
 
 PROCESS_LOCK = Path("/tmp/push_full_backlog.lock")
 WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
@@ -203,7 +208,7 @@ def load_blocked_brands() -> Set[str]:
 
 
 def is_brand_blocked(brand: Any, blocked: Set[str]) -> bool:
-    """v20.88: Exact brand or word-boundary regex match on normalized brand only."""
+    """v20.88+: Exact brand or word-boundary regex match on normalized brand only."""
     b = norm_brand(brand)
     if not b:
         return False
@@ -412,7 +417,6 @@ def collect_backlog_leads(
             cogs_ratio = round(ws / bb, 4) if bb > 0 else 0.0
             vendor_up = vendor.upper()
 
-            # Hard Quarantine Chokepoint: Sub-15% COGS or Pack-Check mismatch
             flag_reason = ""
             q_status = "QUARANTINED_PACK_CHECK"
             if cogs_ratio < MIN_VERIFIED_COGS_RATIO:
@@ -441,7 +445,6 @@ def collect_backlog_leads(
                 seen_asins.add(asin)
                 continue
 
-            # Tag order method cleanly for non-UPC vs UPC rows
             if has_valid_upc(upc):
                 if "[HAS UPC]" not in notes.upper():
                     notes = dedupe_notes(f"[HAS UPC] | {notes}" if notes else "[HAS UPC]")
@@ -597,14 +600,15 @@ def post_batch_with_retry(
                 try:
                     data = resp.json()
                 except Exception:
-                    print(f"  [WARN] Non-JSON Apps Script response (attempt {attempt + 1}/{max_retries})", flush=True)
+                    print(f"  [WARN] Non-JSON Apps Script response (attempt {attempt + 1}/{max_retries}): {resp.text[:160]}", flush=True)
                     data = {}
 
-                if data.get("status") in ("ok", "success") and data.get("action"):
+                status_ok = str(data.get("status") or "").lower() in ("ok", "success") or data.get("ok") is True or data.get("success") is True
+                if status_ok:
                     mark_batch_synced(batch)
                     return True
 
-                msg = str(data.get("message") or resp.text[:160])
+                msg = str(data.get("message") or data.get("error") or resp.text[:160])
                 print(f"  [WARN] Apps Script rejected batch: {msg} (attempt {attempt + 1}/{max_retries})", flush=True)
         except Exception as exc:
             print(f"  [WARN] Request error: {exc} (attempt {attempt + 1}/{max_retries})", flush=True)
@@ -623,13 +627,16 @@ def post_batch_with_retry(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Stream backlog leads to Google Sheets safely (v20.88).")
+    parser = argparse.ArgumentParser(description="Stream backlog leads to Google Sheets safely (v20.89).")
     parser.add_argument("--batch-size", type=int, default=75)
     parser.add_argument("--max-modeled", type=int, default=30000)
     parser.add_argument("--reset-sync", action="store_true")
     parser.add_argument("--purge-sheet", action="store_true")
     parser.add_argument("--sync-blocklist", action="store_true")
+    parser.add_argument("--dry-run", action="store_true", help="Inspect collected per-vendor counts without pushing to Sheets")
     args = parser.parse_args()
+
+    print(f"[INFO] Target webhook URL: {WEBHOOK_URL[:72]}...", flush=True)
 
     proc_fd = open(PROCESS_LOCK, "w")
     try:
@@ -642,7 +649,7 @@ def main() -> None:
         _ensure_tables_and_columns()
         blocked = load_blocked_brands()
 
-        if args.sync_blocklist or args.reset_sync or args.purge_sheet:
+        if not args.dry_run and (args.sync_blocklist or args.reset_sync or args.purge_sheet):
             sync_blocklist_to_sheet(blocked)
 
         leads, quarantined = collect_backlog_leads(
@@ -651,16 +658,24 @@ def main() -> None:
             blocked_brands=blocked,
         )
 
-        if quarantined:
+        if quarantined and not args.dry_run:
             quarantine_leads(quarantined)
             print(f"[INFO] Quarantined {len(quarantined):,} Sub-15% COGS / Pack-Check / BCI-UPC leads into reverify_queue.", flush=True)
 
         total = len(leads)
         verified_cnt = sum(1 for l in leads if is_verified_vendor(l.get("vendor")))
         print(
-            f"[INFO] Collected {total:,} clean leads ({verified_cnt:,} verified/discovery, {total - verified_cnt:,} modeled).",
+            f"[INFO] Collected {total:,} clean leads ({verified_cnt:,} verified/discovery, {total - verified_cnt:,} modeled | {len(quarantined):,} quarantined).",
             flush=True,
         )
+
+        if args.dry_run:
+            counts = Counter(str(l.get("vendor") or "UNKNOWN") for l in leads)
+            print("[DRY-RUN] Leads collected by vendor:")
+            for v, c in counts.most_common():
+                print(f"  {v}: {c:,}")
+            return
+
         if total == 0:
             print("[DONE] No unsynced leads to push.", flush=True)
             return
