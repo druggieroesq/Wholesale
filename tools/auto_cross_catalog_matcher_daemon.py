@@ -126,6 +126,7 @@ DUPLICATE_STEM_PREFERENCES: Dict[str, str] = {
     "global_normalized": "global_industrial_normalized",
     "lollicup_normalized": "lollicupstore_normalized",
     "motion_normalized": "motion_industries_normalized",
+    "marlo_normalized": "marlo_beauty_normalized",
 }
 
 PRESERVED_STATUSES: Tuple[str, ...] = (
