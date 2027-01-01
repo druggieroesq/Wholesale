@@ -5,6 +5,7 @@ tools/scrape_atlantic_spice.py (v3.8 — --match-only + Real MPN/JSON-LD + Expan
 Upgrades in v3.8:
 - Adds `--match-only` flag to run `match_catalog_against_candidate_cache()` immediately against
   the existing 2,356-row `atlantic_spice_normalized.parquet` without re-crawling or spending Keepa tokens.
+- Fixes `KeyError: 'wholesale_cost'` by falling back through `wholesale_cost -> unit_cost -> cost -> price`.
 - Extracts real `mpn` / `model` / `sku` from JSON-LD and page text instead of blindly forcing `ASP-<id>`.
 - Expands `KNOWN_RESELL_BRANDS` (e.g., ANN CLARK, WILTON, BALL, HARNEY & SONS, YOGI TEA, etc.).
 - Preserves v3.7 safe upsert, word-boundary blocklist, `--run-pipeline` gating, and proxy handling.
@@ -542,7 +543,11 @@ def match_catalog_against_candidate_cache(
             continue
 
         pack_mult = max(1, int(amz_pack or 1))
-        landed_cogs = round(float(rec["wholesale_cost"]) * pack_mult, 2)
+        base_cost = float(rec.get("wholesale_cost") or rec.get("unit_cost") or rec.get("cost") or rec.get("price") or 0)
+        landed_cogs = round(base_cost * pack_mult, 2)
+        if landed_cogs <= 0.05:
+            continue
+
         cogs_ratio = landed_cogs / bb if bb > 0 else 0.0
         r_pct = float(ref_pct or 0.15)
         f_fee = float(fba_fee or 4.50)
@@ -582,9 +587,9 @@ def match_catalog_against_candidate_cache(
             "monthly_velocity": vel_i,
             "monthly_profit_pool": round(vel_i * net_profit, 2),
             "sales_rank": int(bsr or 0),
-            "direct_url": rec["direct_url"],
+            "direct_url": rec.get("direct_url", ""),
             "status": status,
-            "notes": f"{order_tag} Atlantic Spice COGS ${landed_cogs:.2f} ({roi_pct:.1f}% ROI) | Your Pool ${your_pool:.2f}/mo | {rec['direct_url']}",
+            "notes": f"{order_tag} Atlantic Spice COGS ${landed_cogs:.2f} ({roi_pct:.1f}% ROI) | Your Pool ${your_pool:.2f}/mo | {rec.get('direct_url', '')}",
         }
         matched_leads.append(lead)
 
@@ -877,7 +882,7 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
                 raw_upc,
                 mpn,
                 clean_title(r.get("title"))[:180],
-                round(float(r["wholesale_cost"]), 4),
+                round(float(r.get("wholesale_cost") or r.get("unit_cost") or 0), 4),
                 max(1, int(r.get("pack_qty") or 1)),
                 str(r.get("direct_url") or "").strip(),
                 now_iso,
