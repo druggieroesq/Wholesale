@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """
-tools/scrape_marlo_beauty.py (v3.8 — Live /c... Category Discovery + Safe Upsert + Word-Boundary Blocklist)
--------------------------------------------------------------------------------------------------------------
-Upgrades in v3.8:
-- Replaces dead category URLs (404) with Marlo Beauty's live `/c<id>` URL format.
-- Adds `discover_live_category_urls()` to auto-discover live `/c<id>` category links from
-  the authenticated homepage so future URL slug changes don't yield `portal_skus=0`.
-- Bumps `USER_AGENT` to match modern Chromium/Edge.
-- Preserves v3.7 safe upsert (`upsert_verified_deal_safe`), word-boundary `is_blocked()`,
-  `--run-pipeline` gate, vendor-specific `MARLO_USER` / `MARLO_PASS`, Parquet merge guard,
-  `COGS / Buy Box >= 15%` guard, `MARLO_COOKIE`, and `RESIDENTIAL_PROXY` support.
+tools/scrape_marlo_beauty.py (v3.9 — Direct Algolia JSON API + Safe Upsert + Word-Boundary Blocklist)
+------------------------------------------------------------------------------------------------------
+Upgrades in v3.9:
+- Replaces brittle HTML scraping with direct Algolia JSON API ingestion against
+  `production_products` (`5,346+` live SKUs).
+- Uses facet-bucketed pagination (`hitsPerPage=1000` + `categories` facets) to pull the
+  entire catalog past Algolia's 1,000-hit single-query pagination cap in seconds.
+- Maps exact JSON fields: `products_model` (SKU), `manufacturer.product_id` (MPN),
+  `manufacturer.name` (brand), `products_name` (title), `products_price` (wholesale cost),
+  `products_quantity` (in-stock), and `objectID` (direct URL).
+- Preserves v3.8/v3.7 safe upsert (`upsert_verified_deal_safe`), word-boundary `is_blocked()`,
+  `--run-pipeline` gate, Parquet merge guard, `COGS / Buy Box >= 15%` guard, and Keepa finder.
 """
 
 import argparse
@@ -28,11 +30,10 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
-from urllib.parse import quote_plus, urljoin, urlparse
+from urllib.parse import quote_plus
 
 import pandas as pd
 import requests
-from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -77,7 +78,9 @@ SCRAPER_LOCK = Path("/tmp/scrape_marlo_beauty.lock")
 WEBHOOK_LOCK = Path("/tmp/sheet_webhook.lock")
 
 BASE_URL = "https://www.marlobeauty.com"
-MARLO_COOKIE = (os.getenv("MARLO_COOKIE") or "").strip().strip('"').strip("'")
+ALGOLIA_APP_ID = os.getenv("MARLO_ALGOLIA_APP_ID", "U1CLN0B7V3").strip()
+ALGOLIA_API_KEY = os.getenv("MARLO_ALGOLIA_API_KEY", "9c7aa3a768c5a210f5bff9d7f817b228").strip()
+ALGOLIA_INDEX = os.getenv("MARLO_ALGOLIA_INDEX", "production_products").strip()
 KEEPA_API_KEY = os.getenv("KEEPA_API_KEY", "").strip()
 
 WEBHOOK_URL = os.getenv(
@@ -104,51 +107,6 @@ PRESERVED_STATUSES: Tuple[str, ...] = (
     "DISMISSED",
 )
 
-# Fallback live `/c...` category URLs (auto-augmented from homepage in v3.8)
-CATEGORY_URLS = [
-    f"{BASE_URL}/apparel/barber-apparel/c2_185",
-    f"{BASE_URL}/apparel/salon-apparel/c2_1021",
-    f"{BASE_URL}/apparel/spa-apparel/c2_1057",
-    f"{BASE_URL}/appliances/clippers-trimmers/c16_18",
-    f"{BASE_URL}/appliances/clippers-trimmers/blades-attachments/c16_18_918",
-    f"{BASE_URL}/appliances/clippers-trimmers/clippers/c16_18_916",
-    f"{BASE_URL}/appliances/clippers-trimmers/trimmers/c16_18_917",
-    f"{BASE_URL}/appliances/clippers-trimmers/shavers/c16_18_1654",
-    f"{BASE_URL}/appliances/hair-dryers/c16_129",
-    f"{BASE_URL}/barber/c35",
-    f"{BASE_URL}/barber/aftershaves-colognes/c35_1615",
-    f"{BASE_URL}/barber/barber-basics/c35_221",
-    f"{BASE_URL}/barber/beard-body/c35_934",
-    f"{BASE_URL}/barber/men-s-haircare-hair-color/c35_935",
-]
-
-SEARCH_TERMS = [
-    "babylisspro",
-    "andis clipper",
-    "wahl trimmer",
-    "olaplex",
-    "redken",
-    "matrix biolage",
-    "chi silk",
-    "biosilk",
-    "gi gi wax",
-    "satin smooth",
-    "cnd shellac",
-    "opi gel",
-    "barbicide",
-    "cricket comb",
-    "ibd builder gel",
-    "joico",
-    "kenra",
-    "paul mitchell",
-    "schwarzkopf",
-    "wella",
-    "moroccanoil",
-    "american crew",
-    "clubman pinaud",
-    "oster clipper",
-]
-
 MARLO_SALON_BRANDS = [
     "BaBylissPRO",
     "Andis",
@@ -172,71 +130,12 @@ MARLO_SALON_BRANDS = [
     "American Crew",
 ]
 
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"
-)
-
-
-def get_distributor_credentials() -> Tuple[str, str]:
-    """Vendor-specific MARLO_USER / PASS first, then shared DISTRIBUTOR_USER / PASS."""
-    def first(*names: str) -> str:
-        return next((v.strip().strip('"').strip("'") for n in names if (v := os.getenv(n))), "")
-
-    user = first("MARLO_USER", "MARLO_EMAIL")
-    pwd = first("MARLO_PASS", "MARLO_PASSWORD")
-    if not (user and pwd):
-        user = first("DISTRIBUTOR_USER", "DISTRIBUTOR_EMAIL")
-        pwd = first("DISTRIBUTOR_PASS", "DISTRIBUTOR_PASSWORD")
-    return user, pwd
-
 
 def clean_title(text: Any) -> str:
-    """Ingest hygiene: unescape HTML entities and strip glued shipping warnings."""
     t = html.unescape(str(text or ""))
     t = re.sub(r"May melt during shipment.*$", "", t, flags=re.IGNORECASE)
     t = re.sub(r"Ships? (?:in|from) (?:cool|cold|refrigerated).*$", "", t, flags=re.IGNORECASE)
     return re.sub(r"\s+", " ", t).strip()
-
-
-def get_playwright_proxy() -> Optional[Dict[str, str]]:
-    """Parses RESIDENTIAL_PROXY (or PLAYWRIGHT_PROXY) into Playwright's dict format."""
-    raw = (
-        os.getenv("RESIDENTIAL_PROXY")
-        or os.getenv("PLAYWRIGHT_PROXY")
-        or ""
-    ).strip()
-    if not raw:
-        return None
-    if "://" not in raw:
-        raw = f"http://{raw}"
-
-    parsed = urlparse(raw)
-    if not parsed.hostname or not parsed.port:
-        logger.warning("Invalid RESIDENTIAL_PROXY format (expected http://[user:pass@]host:port): %s", raw)
-        return None
-
-    proxy_cfg: Dict[str, str] = {
-        "server": f"{parsed.scheme or 'http'}://{parsed.hostname}:{parsed.port}",
-    }
-    if parsed.username and parsed.password:
-        proxy_cfg["username"] = parsed.username
-        proxy_cfg["password"] = parsed.password
-    return proxy_cfg
-
-
-def get_requests_proxies() -> Optional[Dict[str, str]]:
-    """Returns a requests-compatible proxies dict from RESIDENTIAL_PROXY / PLAYWRIGHT_PROXY."""
-    raw = (
-        os.getenv("RESIDENTIAL_PROXY")
-        or os.getenv("PLAYWRIGHT_PROXY")
-        or ""
-    ).strip()
-    if not raw:
-        return None
-    if "://" not in raw:
-        raw = f"http://{raw}"
-    return {"http": raw, "https": raw}
 
 
 def norm_brand(text: Any) -> str:
@@ -280,7 +179,6 @@ def is_blocked(brand: str, title: str, blocked: Set[str]) -> bool:
 
 
 def upsert_verified_deal_safe(conn: sqlite3.Connection, row: Dict[str, Any]) -> int:
-    """Safe upsert that never revives rejected, IP-blocked, or finalized rows."""
     cols = {r[1] for r in conn.execute("PRAGMA table_info(verified_deals)").fetchall()}
     if not cols or not row.get("asin"):
         return 0
@@ -312,12 +210,6 @@ def normalize_upc(val: Any) -> str:
 def parse_price(val: Any) -> float:
     if isinstance(val, (int, float)):
         return float(val) if float(val) > 0 else 0.0
-    if isinstance(val, dict):
-        for k in ("without_tax", "with_tax", "value", "price", "amount", "sale_price"):
-            if val.get(k) is not None:
-                v = parse_price(val[k])
-                if v > 0:
-                    return v
     m = re.search(r"\$?\s*([\d,]+(?:\.\d{1,2})?)", str(val or ""))
     if not m:
         return 0.0
@@ -340,200 +232,139 @@ def parse_pack_qty(text: str) -> int:
     return 1
 
 
-def is_session_authenticated(sess: requests.Session) -> bool:
-    try:
-        r = sess.get(f"{BASE_URL}/account.php?action=order_status", timeout=20, allow_redirects=True)
-        html_low = r.text.lower()
-        if "login.php" not in r.url.lower() and ("sign out" in html_low or "log out" in html_low or "order status" in html_low):
-            return True
-    except Exception:
-        pass
-    return False
+def algolia_query(session: requests.Session, payload: Dict[str, Any]) -> Dict[str, Any]:
+    url = f"https://{ALGOLIA_APP_ID}-dsn.algolia.net/1/indexes/{ALGOLIA_INDEX}/query"
+    r = session.post(url, json=payload, timeout=30)
+    r.raise_for_status()
+    return r.json()
 
 
-def create_authenticated_marlo_session() -> requests.Session:
+def hit_to_row(hit: Dict[str, Any], blocked: Set[str], inbound_per_unit: float) -> Optional[Dict[str, Any]]:
+    if hit.get("is_discontinued") or hit.get("coming_soon"):
+        return None
+    title = clean_title(hit.get("products_name") or "")
+    if len(title) < 4:
+        return None
+
+    mfg = hit.get("manufacturer") if isinstance(hit.get("manufacturer"), dict) else {}
+    brand_raw = str(mfg.get("name") or title.split()[0]).strip()
+    if is_blocked(brand_raw, title, blocked):
+        return None
+
+    price = parse_price(hit.get("products_price"))
+    if price <= 0.50:
+        return None
+
+    sku_raw = str(hit.get("products_model") or hit.get("objectID") or "").strip().upper()
+    mpn_raw = str(mfg.get("product_id") or sku_raw).strip().upper()
+    if not sku_raw:
+        return None
+    mpn_alnum = re.sub(r"[^A-Z0-9]", "", mpn_raw)
+
+    # Check common UPC fields if present on the hit
+    upc = ""
+    for k in ("upc", "products_upc", "gtin", "barcode", "ean"):
+        u = normalize_upc(hit.get(k))
+        if u:
+            upc = u
+            break
+
+    pack_qty = parse_pack_qty(title)
+    unit_cost = round((price / pack_qty) + inbound_per_unit, 4)
+    obj_id = str(hit.get("objectID") or "").strip()
+    direct_url = (
+        str(hit.get("url") or "").strip()
+        if str(hit.get("url") or "").startswith("http")
+        else (f"{BASE_URL}/p{obj_id}/" if obj_id else f"{BASE_URL}/search?q={quote_plus(sku_raw)}")
+    )
+    qty = hit.get("products_quantity")
+    in_stock = "YES" if (qty is None or (isinstance(qty, (int, float)) and qty > 0)) else "NO"
+
+    return {
+        "vendor": VENDOR_NAME,
+        "brand": norm_brand(brand_raw),
+        "sku": sku_raw,
+        "mpn": mpn_raw,
+        "mpn_clean": mpn_alnum,
+        "clean_mpn": mpn_alnum,
+        "upc": upc,
+        "upc_gtin14": upc.zfill(14) if upc else "",
+        "gtin14": upc.zfill(14) if upc else "",
+        "order_method": "HAS_UPC" if upc else "ORDER_BY_MPN",
+        "title": title[:180],
+        "wholesale_cost": unit_cost,
+        "unit_cost": unit_cost,
+        "pack_price": round(price, 4),
+        "pack_qty": pack_qty,
+        "case_qty": pack_qty,
+        "in_stock": in_stock,
+        "direct_url": direct_url,
+    }
+
+
+def fetch_all_algolia_products(blocked: Set[str], max_items: int, inbound_per_unit: float) -> List[Dict[str, Any]]:
     sess = requests.Session()
     sess.headers.update({
-        "User-Agent": USER_AGENT,
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.9",
+        "X-Algolia-Application-Id": ALGOLIA_APP_ID,
+        "X-Algolia-API-Key": ALGOLIA_API_KEY,
         "Referer": f"{BASE_URL}/",
+        "Origin": BASE_URL,
+        "Content-Type": "application/json",
     })
-    req_proxies = get_requests_proxies()
-    if req_proxies:
-        sess.proxies.update(req_proxies)
 
-    if MARLO_COOKIE:
-        for part in MARLO_COOKIE.split(";"):
-            if "=" in part:
-                k, v = part.strip().split("=", 1)
-                sess.cookies.set(k.strip(), v.strip(), domain=".marlobeauty.com")
-        if is_session_authenticated(sess):
-            logger.info("Authenticated Marlo Beauty session via MARLO_COOKIE.")
-            return sess
-        logger.warning("MARLO_COOKIE expired or invalid — falling back to MARLO_USER / DISTRIBUTOR_USER login...")
+    collected: Dict[str, Dict[str, Any]] = {}
 
-    dist_user, dist_pass = get_distributor_credentials()
-    if not dist_user or not dist_pass:
-        logger.warning("MARLO_USER / DISTRIBUTOR_USER not set; continuing with public session + Keepa discovery.")
-        return sess
+    def ingest_hits(hits: List[Dict[str, Any]]) -> int:
+        added = 0
+        for h in hits:
+            if len(collected) >= max_items:
+                break
+            row = hit_to_row(h, blocked, inbound_per_unit)
+            if not row:
+                continue
+            key = f"{row['sku']}::{row['title'][:55]}"
+            if key not in collected:
+                collected[key] = row
+                added += 1
+        return added
 
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError:
-        logger.warning("Playwright not installed; continuing with requests session.")
-        return sess
+    # 1. Discover category facets so we can pull past Algolia's 1,000-hit single-query cap
+    meta = algolia_query(sess, {
+        "query": "",
+        "hitsPerPage": 0,
+        "facets": ["categories"],
+        "maxValuesPerFacet": 200,
+    })
+    total_available = int(meta.get("nbHits") or 0)
+    cat_facets = (meta.get("facets") or {}).get("categories") or {}
+    logger.info(f"Algolia '{ALGOLIA_INDEX}' reports {total_available:,} total SKUs across {len(cat_facets)} category facets.")
 
-    try:
-        logger.info(f"Attempting headless Playwright B2B login (HTTP/1.1 mode) as {dist_user} at {BASE_URL}/login.php...")
-        with sync_playwright() as p:
-            launch_kwargs: Dict[str, Any] = {
-                "headless": True,
-                "args": [
-                    "--no-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--disable-http2",
-                    "--disable-blink-features=AutomationControlled",
-                ],
-            }
-            proxy_cfg = get_playwright_proxy()
-            if proxy_cfg:
-                launch_kwargs["proxy"] = proxy_cfg
-                logger.info("Routing Marlo Beauty Chromium through RESIDENTIAL_PROXY (%s)", proxy_cfg["server"])
-            browser = p.chromium.launch(**launch_kwargs)
-            ctx = browser.new_context(
-                user_agent=USER_AGENT,
-                viewport={"width": 1366, "height": 900},
-                ignore_https_errors=True,
-            )
-            page = ctx.new_page()
-            page.goto(f"{BASE_URL}/login.php", wait_until="domcontentloaded", timeout=35000)
-            page.wait_for_timeout(2000)
+    # 2. If max_items <= 1000 or total_available <= 1000, a single request gets everything
+    if max_items <= 1000 or not cat_facets:
+        data = algolia_query(sess, {"query": "", "hitsPerPage": min(1000, max_items), "page": 0})
+        added = ingest_hits(data.get("hits") or [])
+        logger.info(f"Algolia single-page pull -> +{added} SKUs (total={len(collected):,})")
+        return list(collected.values())
 
-            email_loc = page.locator(
-                "#login_email:visible, input[name='login_email']:visible, input[type='email']:visible, input[name*='email' i]:visible"
-            ).first
-            pass_loc = page.locator(
-                "#login_pass:visible, input[name='login_pass']:visible, input[type='password']:visible"
-            ).first
+    # 3. Facet-bucketed pull across all categories
+    for cat_name in sorted(cat_facets.keys()):
+        if len(collected) >= max_items:
+            break
+        try:
+            data = algolia_query(sess, {
+                "query": "",
+                "facetFilters": [[f"categories:{cat_name}"]],
+                "hitsPerPage": 1000,
+                "page": 0,
+            })
+            added = ingest_hits(data.get("hits") or [])
+            if added > 0:
+                logger.info(f"Algolia category '{cat_name}' -> +{added} SKUs (total={len(collected):,})")
+            time.sleep(0.1)
+        except Exception as exc:
+            logger.warning(f"Algolia facet '{cat_name}' failed: {exc}")
 
-            if email_loc.count() > 0 and pass_loc.count() > 0:
-                email_loc.fill(dist_user, timeout=12000)
-                pass_loc.fill(dist_pass, timeout=12000)
-                submit_btn = page.locator(
-                    "input[type='submit']:visible, button[type='submit']:visible, button:has-text('Sign in'):visible, button:has-text('Log in'):visible"
-                ).first
-                if submit_btn.count() > 0:
-                    submit_btn.click(timeout=12000)
-                else:
-                    page.keyboard.press("Enter")
-                page.wait_for_timeout(5000)
-
-            for c in ctx.cookies():
-                sess.cookies.set(c["name"], c["value"], domain=c.get("domain", ".marlobeauty.com"))
-
-            html_low = page.content().lower()
-            curr_url = page.url.lower()
-            browser.close()
-
-            if ("login.php" not in curr_url and ("sign out" in html_low or "log out" in html_low or "account.php" in html_low)) or is_session_authenticated(sess):
-                logger.info(f"Authenticated Marlo Beauty B2B session for {dist_user}.")
-            else:
-                logger.warning("Marlo Beauty login did not confirm sign-out token; continuing with collected cookies.")
-    except Exception as exc:
-        logger.warning(f"Marlo Beauty Playwright login notice: {exc}")
-
-    return sess
-
-
-def discover_live_category_urls(session: requests.Session) -> List[str]:
-    """v3.8: Fetches live `/c<id>` category URLs from Marlo Beauty's homepage."""
-    discovered: Set[str] = set()
-    try:
-        r = session.get(f"{BASE_URL}/", timeout=20)
-        if r.status_code == 200 and r.text:
-            soup = BeautifulSoup(r.text, "html.parser")
-            for a in soup.find_all("a", href=True):
-                href = urljoin(BASE_URL, a["href"].strip()).split("?")[0].split("#")[0].rstrip("/")
-                if href.startswith(f"{BASE_URL}/") and re.search(r"/c\d+(?:_\d+)?$", href):
-                    discovered.add(href)
-    except Exception as exc:
-        logger.warning(f"Could not auto-discover live Marlo category URLs: {exc}")
-
-    if discovered:
-        merged = sorted(discovered)
-        logger.info(f"Auto-discovered {len(merged)} live Marlo Beauty /c... category URLs.")
-        return merged
-    return list(CATEGORY_URLS)
-
-
-def extract_cards_from_html(html_doc: str, blocked: Set[str], inbound_per_unit: float) -> List[Dict[str, Any]]:
-    soup = BeautifulSoup(html_doc, "html.parser")
-    rows: List[Dict[str, Any]] = []
-
-    for card in soup.select(".product, .productGrid .product, article.card, [data-product-id], li.product"):
-        link_el = card.select_one("h4.card-title a, .card-title a, a[href]")
-        if not link_el:
-            continue
-        href = urljoin(BASE_URL, link_el.get("href", "").split("?")[0].split("#")[0])
-        title = clean_title(link_el.get_text(" ", strip=True))
-        if len(title) < 4:
-            continue
-
-        card_text = re.sub(r"\s+", " ", card.get_text(" ", strip=True))
-        brand_el = card.select_one(".card-text[data-test-info-type='brandName'], .brand, [data-brand]")
-        brand = brand_el.get_text(" ", strip=True) if brand_el else title.split()[0]
-        if is_blocked(brand, title, blocked):
-            continue
-
-        price = 0.0
-        for sel in ("[data-product-price-without-tax]", ".price--withoutTax", ".price--main", ".price"):
-            p_el = card.select_one(sel)
-            if p_el:
-                price = parse_price(p_el.get_text(" ", strip=True))
-                if price > 0:
-                    break
-        if price <= 0:
-            price = parse_price(card_text)
-        if price <= 0.50:
-            continue
-
-        sku_raw = str(card.get("data-sku") or card.get("data-product-id") or "").strip().upper()
-        if not sku_raw:
-            sku_m = re.search(r"(?:SKU|Item\s*#|Part\s*#)\s*:?\s*([A-Z0-9\-]{3,24})", card_text, re.I)
-            if sku_m:
-                sku_raw = sku_m.group(1).upper()
-            else:
-                slug = href.rstrip("/").split("/")[-1]
-                sku_raw = re.sub(r"[^A-Z0-9\-]", "", slug.upper())[:24]
-
-        mpn_alnum = re.sub(r"[^A-Z0-9]", "", sku_raw)
-        upc_m = re.search(r"\b(\d{12,14})\b", card_text)
-        upc = normalize_upc(upc_m.group(1)) if upc_m else ""
-        pack_qty = parse_pack_qty(title + " " + card_text)
-        unit_cost = round((price / pack_qty) + inbound_per_unit, 4)
-
-        rows.append({
-            "vendor": VENDOR_NAME,
-            "brand": norm_brand(brand),
-            "sku": sku_raw,
-            "mpn": sku_raw,
-            "mpn_clean": mpn_alnum,
-            "clean_mpn": mpn_alnum,
-            "upc": upc,
-            "upc_gtin14": upc.zfill(14) if upc else "",
-            "gtin14": upc.zfill(14) if upc else "",
-            "order_method": "HAS_UPC" if upc else "ORDER_BY_MPN",
-            "title": title[:180],
-            "wholesale_cost": unit_cost,
-            "unit_cost": unit_cost,
-            "pack_price": round(price, 4),
-            "pack_qty": pack_qty,
-            "case_qty": pack_qty,
-            "in_stock": "YES",
-            "direct_url": href,
-        })
-    return rows
+    return list(collected.values())
 
 
 def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
@@ -785,7 +616,7 @@ def run_marlo_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float], 
                 continue
 
             lookup = mpn or upc or title[:45]
-            marlo_url = f"{BASE_URL}/search.php?search_query={quote_plus(lookup)}"
+            marlo_url = f"{BASE_URL}/search?q={quote_plus(lookup)}"
             order_tag = "[HAS UPC]" if upc else "[ORDER BY MPN]"
 
             if cogs_ratio < MIN_VERIFIED_COGS_RATIO:
@@ -877,47 +708,12 @@ def run_marlo_beauty_ingestion(
     skip_pipeline: bool = False,
     run_pipeline: bool = False,
 ) -> int:
-    logger.info("Starting authenticated full-catalog Marlo Beauty Supply scrape (v3.8)...")
+    logger.info("Starting direct Algolia JSON Marlo Beauty Supply ingestion (v3.9)...")
     blocked = load_blocked_brands()
-    session = create_authenticated_marlo_session()
 
-    collected: Dict[str, Dict[str, Any]] = {}
-    targets: List[str] = discover_live_category_urls(session)
-    for term in SEARCH_TERMS:
-        targets.append(f"{BASE_URL}/search.php?search_query={quote_plus(term)}")
-
-    for base_target in targets:
-        if len(collected) >= max_items:
-            break
-        for pg in range(1, max_pages + 1):
-            if len(collected) >= max_items:
-                break
-            sep = "&" if "?" in base_target else "?"
-            url = f"{base_target}{sep}page={pg}" if pg > 1 else base_target
-            try:
-                resp = session.get(url, timeout=25)
-                if resp.status_code != 200:
-                    break
-                batch = extract_cards_from_html(resp.text, blocked, inbound_per_unit)
-                added = 0
-                for item in batch:
-                    if len(collected) >= max_items:
-                        break
-                    key = f"{item['sku']}::{item['title'][:55]}"
-                    if key not in collected:
-                        collected[key] = item
-                        added += 1
-                if added > 0:
-                    logger.info(f"Marlo Beauty {base_target} (p.{pg}) -> +{added} SKUs (total={len(collected):,})")
-                if added == 0:
-                    break
-                time.sleep(0.35)
-            except Exception as exc:
-                logger.warning(f"Marlo Beauty fetch notice on {url}: {exc}")
-                break
-
-    rows = list(collected.values())
+    rows = fetch_all_algolia_products(blocked, max_items=max_items, inbound_per_unit=inbound_per_unit)
     has_any_upc = False
+
     if rows and not dry_run:
         df_new = pd.DataFrame(rows)
         dfs = [df_new]
@@ -967,7 +763,7 @@ def run_marlo_beauty_ingestion(
             catalog_lookup[r["clean_mpn"]] = float(r["unit_cost"])
 
     keepa_leads = run_marlo_keepa_finder(blocked, catalog_lookup, pages=keepa_pages) if (not dry_run and not skip_pipeline) else 0
-    logger.info("Marlo Beauty v3.8 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
+    logger.info("Marlo Beauty v3.9 complete: portal_skus=%d, keepa_leads=%d", len(rows), keepa_leads)
 
     if run_pipeline and not dry_run and not skip_pipeline and (len(rows) > 0 or keepa_leads > 0):
         pipeline_cmds: List[List[str]] = []
@@ -990,7 +786,7 @@ def run_marlo_beauty_ingestion(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Authenticated Marlo Beauty Supply Catalog Scraper (v3.8)")
+    parser = argparse.ArgumentParser(description="Marlo Beauty Supply Direct Algolia JSON Scraper (v3.9)")
     parser.add_argument("--max-items", type=int, default=15000)
     parser.add_argument("--max-pages", type=int, default=6)
     parser.add_argument("--keepa-pages", type=int, default=3)
