@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
 """
-tools/scrape_weinersltd.py (v3.8 — Word-Boundary Blocklist + --run-pipeline Fix + Parquet Hygiene)
----------------------------------------------------------------------------------------------------
-Upgrades in v3.8:
-- Fixes `is_blocked()` to use exact brand or word-boundary regex match on normalized brand only.
-- Strictly gates downstream `spapi_upc_matcher.py`, `auto_cross_catalog_matcher_daemon.py`, and
-  `push_full_backlog_to_sheet.py` behind explicit `--run-pipeline` flag.
-- Guards Parquet merge against legacy rows missing `mpn_clean` / `title` columns.
-- Preserves v3.7 vendor-first `WEINERSLTD_USER` / `WEINERSLTD_PASS`, Shopify `/products.json`
-  harvesting, title `(MPN)` extraction, existing Parquet sanitizer, `yield_if_catalog_priority`,
-  MPN-first `order_method`, and SQLite enqueue.
+tools/scrape_weinersltd.py (v3.9 — --match-only + Deeper UPC/Barcode Extraction + Title Signature Matcher)
+----------------------------------------------------------------------------------------------------------
+Upgrades in v3.9:
+- Adds `--match-only` flag to run `match_catalog_against_candidate_cache()` immediately against the
+  existing 2,196-row `weinersltd_normalized.parquet` without re-scraping or spending Keepa tokens.
+- Extracts UPCs/barcodes from Shopify variant `barcode`, `upc`, `gtin`, `ean`, and `body_html` / title.
+- Adds `upsert_verified_deal_safe()` preserving terminal/audit statuses.
+- Preserves v3.8 word-boundary blocklist, `--run-pipeline` gating, Parquet hygiene, and Shopify harvesting.
 """
 
 import argparse
@@ -57,8 +55,26 @@ REQUIRES_RESIDENTIAL_PROXY = False
 STRIP_MPN_PREFIXES: Tuple[str, ...] = ()
 STRIP_MPN_PREFIX_REGEX: str = ""
 
+MIN_VERIFIED_VELOCITY = 30
+MIN_VERIFIED_NET_PROFIT = 2.50
+MIN_VERIFIED_PROFIT_POOL = 100.00
+MIN_VERIFIED_COGS_RATIO = float(os.getenv("MIN_VERIFIED_COGS_RATIO", "0.15"))
+
 EXCLUDED_VENDORS: Tuple[str, ...] = ("ZORO", "MIDLAND")
 UPC_REQUIRED_VENDORS: Set[str] = {"BCI"}
+
+PRESERVED_STATUSES: Tuple[str, ...] = (
+    "REJECTED",
+    "REJECTED_BAD_COGS",
+    "REJECTED_PACK_AMBIGUOUS",
+    "BLOCKED_IP_BRAND",
+    "PO #1 FINALIZED",
+    "ZORO_PAUSED",
+    "PAUSED_VENDOR",
+    "LOW_VELOCITY_PRUNED",
+    "MANUAL_REVIEW",
+    "DISMISSED",
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -200,7 +216,7 @@ def load_blocked_brands() -> Set[str]:
 
 
 def is_blocked(brand: str, blocked: Set[str]) -> bool:
-    """v3.8: Exact brand or word-boundary regex match on normalized brand only."""
+    """v3.8+: Exact brand or word-boundary regex match on normalized brand only."""
     b = norm_brand(brand)
     if not b or b in (VENDOR_NAME, "UNKNOWN", "GENERIC", "NA") or b in blocked:
         return True
@@ -219,6 +235,15 @@ def normalize_upc(val: Any) -> str:
     return digits if len(digits) in (12, 13, 14) and len(set(digits)) > 1 else ""
 
 
+def extract_upc_from_text(text: str) -> str:
+    if not text:
+        return ""
+    m = re.search(r"\b(?:UPC|GTIN|EAN|Barcode)\s*[:#]?\s*([0-9][0-9\-\s]{10,16}[0-9])\b", str(text), re.I)
+    if m:
+        return normalize_upc(m.group(1))
+    return ""
+
+
 def extract_pack_count(text: str) -> int:
     m = re.search(
         r"(?:pack\s*of|pk\s*of|box\s*of|case\s*of)\s*:?\s*(\d+)|\b(\d+)[-\s]?(?:pack|pk|ct|count|pcs|set|bundle)\b",
@@ -230,6 +255,154 @@ def extract_pack_count(text: str) -> int:
         if 1 <= val <= 48:
             return val
     return 1
+
+
+def title_signature(title: str) -> str:
+    t = re.sub(r"\s*-\s*1\s*pack\s*/\s*1\s*$", "", clean_title(title), flags=re.I)
+    t = re.sub(r"[^A-Z0-9\s]", " ", t.upper())
+    stop = {"THE", "AND", "FOR", "WITH", "PACK", "UNIT", "COUNT", "BOX", "DISPLAY", "BUCKET", "NEW"}
+    tokens = [w for w in t.split() if len(w) >= 3 and w not in stop]
+    return " ".join(sorted(tokens[:5]))
+
+
+def upsert_verified_deal_safe(conn: sqlite3.Connection, row: Dict[str, Any]) -> int:
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(verified_deals)").fetchall()}
+    if not cols or not row.get("asin"):
+        return 0
+    row["updated_at"] = datetime.now(timezone.utc).isoformat()
+    use_cols = [c for c in row if c in cols]
+    if "asin" not in use_cols:
+        return 0
+    sets = ",".join(f"{c}=excluded.{c}" for c in use_cols if c != "asin")
+    preserved_sql = ", ".join(f"'{s}'" for s in PRESERVED_STATUSES)
+    cur = conn.execute(
+        f"INSERT INTO verified_deals ({','.join(use_cols)}) VALUES ({','.join('?' for _ in use_cols)}) "
+        f"ON CONFLICT(asin) DO UPDATE SET {sets} "
+        f"WHERE verified_deals.status NOT IN ({preserved_sql}) "
+        f"AND UPPER(COALESCE(verified_deals.notes, '')) NOT LIKE '%FINALIZED%'",
+        [row[c] for c in use_cols],
+    )
+    return cur.rowcount
+
+
+def match_catalog_against_candidate_cache(
+    records: List[Dict[str, Any]],
+    blocked: Set[str],
+) -> List[Dict[str, Any]]:
+    if not records or not os.path.exists(DB_PATH):
+        return []
+
+    conn = sqlite3.connect(DB_PATH, timeout=60.0)
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 60000")
+    cur = conn.cursor()
+
+    try:
+        cc_rows = cur.execute("""
+            SELECT asin, title, brand, upc, mpn, sales_rank, drops_90, monthly_sold,
+                   avg90_bb, current_bb, referral_pct, fba_fee, num_sellers, amazon_pack_qty
+            FROM candidate_cache
+            WHERE current_bb >= 13.5 AND monthly_sold >= ?
+        """, (int(MIN_VERIFIED_VELOCITY),)).fetchall()
+    except Exception:
+        conn.close()
+        return []
+
+    by_upc: Dict[str, tuple] = {}
+    by_mpn: Dict[str, tuple] = {}
+    by_sig: Dict[str, tuple] = {}
+    for row in cc_rows:
+        u = normalize_upc(row[3])
+        if u:
+            by_upc[u] = row
+        m = re.sub(r"[^A-Z0-9]", "", str(row[4] or "").upper())
+        if len(m) >= 5:
+            by_mpn[m] = row
+        sig = title_signature(row[1])
+        if len(sig) >= 12:
+            by_sig[sig] = row
+
+    matched_leads: List[Dict[str, Any]] = []
+    seen_asins: Set[str] = set()
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    for rec in records:
+        u = normalize_upc(rec.get("upc"))
+        m = re.sub(r"[^A-Z0-9]", "", str(rec.get("mpn") or "").upper())
+        sig = title_signature(rec.get("title", ""))
+        cand = by_upc.get(u) or (by_mpn.get(m) if not m.isdigit() else None) or by_sig.get(sig)
+        if not cand:
+            continue
+
+        asin, amz_title, brand, amz_upc, amz_mpn, bsr, drops90, vel, a90_bb, curr_bb, ref_pct, fba_fee, sellers, amz_pack = cand
+        if asin in seen_asins or is_blocked(brand, blocked):
+            continue
+
+        bb = min(float(curr_bb or 0), float(a90_bb or 0)) if float(a90_bb or 0) > 0 else float(curr_bb or 0)
+        if bb < 13.5:
+            continue
+
+        pack_mult = max(1, int(amz_pack or 1))
+        base_cost = float(rec.get("wholesale_cost") or rec.get("unit_cost") or rec.get("cost") or rec.get("price") or 0)
+        landed_cogs = round(base_cost * pack_mult, 2)
+        if landed_cogs <= 0.05:
+            continue
+
+        cogs_ratio = landed_cogs / bb if bb > 0 else 0.0
+        r_pct = float(ref_pct or 0.15)
+        f_fee = float(fba_fee or 4.50)
+        net_profit = round(bb - (bb * r_pct) - f_fee - landed_cogs, 2)
+        roi_pct = round((net_profit / max(0.01, landed_cogs)) * 100.0, 1)
+        vel_i = int(vel or 0)
+        our_share = round(vel_i / float(max(2, int(sellers or 2))), 1)
+        your_pool = round(our_share * net_profit, 2)
+
+        if vel_i < int(MIN_VERIFIED_VELOCITY) or net_profit < float(MIN_VERIFIED_NET_PROFIT) or your_pool < float(MIN_VERIFIED_PROFIT_POOL) or roi_pct < 25.0:
+            continue
+
+        seen_asins.add(asin)
+        final_upc = u or normalize_upc(amz_upc)
+        order_tag = "[HAS UPC]" if final_upc else "[ORDER BY MPN]"
+        is_exact = bool(u and u in by_upc)
+
+        if cogs_ratio < MIN_VERIFIED_COGS_RATIO:
+            status = "QUARANTINED_PACK_CHECK"
+            tier = "[QUARANTINED — SUB-15% COGS]"
+        else:
+            status = "ACTIVE" if (is_exact and roi_pct <= 150.0) else "MANUAL_REVIEW"
+            tier = "[VERIFIED WHOLESALE]" if is_exact else "[CATALOG TITLE MATCH]"
+
+        lead = {
+            "asin": asin,
+            "title": amz_title,
+            "brand": norm_brand(brand),
+            "vendor": VENDOR_NAME,
+            "confidence_tier": tier,
+            "mpn": str(rec.get("mpn") or ""),
+            "upc": final_upc,
+            "wholesale_cost": landed_cogs,
+            "buy_box_price": bb,
+            "net_profit": net_profit,
+            "roi_pct": roi_pct,
+            "monthly_velocity": vel_i,
+            "monthly_profit_pool": round(vel_i * net_profit, 2),
+            "sales_rank": int(bsr or 0),
+            "direct_url": str(rec.get("direct_url") or BASE_URL),
+            "status": status,
+            "notes": f"{order_tag} Weiner's Ltd COGS ${landed_cogs:.2f} ({roi_pct:.1f}% ROI) | Your Pool ${your_pool:.2f}/mo | {rec.get('direct_url', BASE_URL)}",
+        }
+        matched_leads.append(lead)
+        upsert_verified_deal_safe(conn, {
+            **lead,
+            "roi_percent": roi_pct,
+            "created_at": now_iso,
+            "updated_at": now_iso,
+        })
+
+    conn.commit()
+    conn.close()
+    logger.info("Matched %d Weiner's Ltd catalog SKUs directly against candidate_cache.", len(matched_leads))
+    return matched_leads
 
 
 def build_sku_record(
@@ -321,7 +494,6 @@ def harvest_catalog(
         page = ctx.new_page()
 
         try:
-            # 1. Authenticate on Shopify login / account page
             for url in (LOGIN_URL, ACCOUNT_URL):
                 try:
                     page.goto(url, wait_until="domcontentloaded", timeout=35000)
@@ -346,7 +518,6 @@ def harvest_catalog(
                 except Exception:
                     continue
 
-            # 2. Harvest Shopify products.json using authenticated browser session
             for pg_num in range(1, max_pages + 1):
                 if max_items > 0 and len(records) >= max_items:
                     break
@@ -367,6 +538,7 @@ def harvest_catalog(
                         if not brand or is_blocked(brand, blocked):
                             continue
                         base_title = clean_title(prod.get("title") or "")
+                        body_html = str(prod.get("body_html") or "")
                         handle = str(prod.get("handle") or "").strip()
                         prod_url = f"{BASE_URL}/products/{handle}" if handle else BASE_URL
 
@@ -383,7 +555,14 @@ def harvest_catalog(
                                 base_title if not v_title or v_title.lower() == "default title"
                                 else f"{base_title} - {v_title}"
                             )
-                            upc = str(v.get("barcode") or "").strip()
+                            upc = (
+                                str(v.get("barcode") or "").strip()
+                                or str(v.get("upc") or "").strip()
+                                or str(v.get("gtin") or "").strip()
+                                or str(v.get("ean") or "").strip()
+                                or extract_upc_from_text(full_title)
+                                or extract_upc_from_text(body_html)
+                            )
                             in_stock = "YES" if v.get("available", True) else "NO"
 
                             rec = build_sku_record(
@@ -459,7 +638,7 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
             raw_upc,
             mpn,
             clean_title(r.get("title"))[:180],
-            round(float(r["wholesale_cost"]), 4),
+            round(float(r.get("wholesale_cost") or r.get("unit_cost") or 0), 4),
             max(1, int(r.get("pack_qty") or 1)),
             str(r.get("direct_url") or "").strip(),
             now_iso,
@@ -478,6 +657,7 @@ def run_ingestion(
     inbound_per_unit: float = 0.35,
     run_pipeline: bool = False,
     skip_pipeline: bool = False,
+    match_only: bool = False,
 ) -> int:
     lock_fp = open(SCRAPER_LOCK, "w")
     try:
@@ -490,7 +670,15 @@ def run_ingestion(
     try:
         blocked = load_blocked_brands()
 
-        # Auto-sanitize any existing normalized Parquet MPNs on startup
+        if match_only:
+            if not NORM_PQ.exists():
+                logger.error("No existing parquet found at %s for --match-only.", NORM_PQ)
+                return 0
+            records = pd.read_parquet(NORM_PQ).to_dict(orient="records")
+            logger.info("--match-only: Loaded %d existing Weiner's Ltd rows; running candidate_cache match...", len(records))
+            matched = match_catalog_against_candidate_cache(records, blocked)
+            return len(matched)
+
         sanitized_existing = 0
         if NORM_PQ.exists():
             try:
@@ -580,12 +768,13 @@ def run_ingestion(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Weiner's Ltd Catalog Scraper v3.8")
+    parser = argparse.ArgumentParser(description="Weiner's Ltd Catalog Scraper v3.9")
     parser.add_argument("--max-items", type=int, default=0)
     parser.add_argument("--max-pages", type=int, default=40)
     parser.add_argument("--inbound-per-unit", type=float, default=0.35)
     parser.add_argument("--run-pipeline", action="store_true", help="Explicitly run SP-API UPC matcher, daemon, and sheet backlog push")
     parser.add_argument("--skip-pipeline", action="store_true")
+    parser.add_argument("--match-only", action="store_true", help="Skip crawl and run candidate_cache match against existing parquet")
     args = parser.parse_args()
 
     run_ingestion(
@@ -594,4 +783,5 @@ if __name__ == "__main__":
         inbound_per_unit=args.inbound_per_unit,
         run_pipeline=args.run_pipeline,
         skip_pipeline=args.skip_pipeline,
+        match_only=args.match_only,
     )
