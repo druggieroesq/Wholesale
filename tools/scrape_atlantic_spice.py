@@ -1,18 +1,13 @@
 #!/usr/bin/env python3
 """
-tools/scrape_atlantic_spice.py (v3.7 — Safe Upsert + Word-Boundary Blocklist + --run-pipeline Fix)
---------------------------------------------------------------------------------------------------
-Upgrades in v3.7:
-- Replaces `INSERT OR REPLACE INTO verified_deals` with `upsert_verified_deal_safe()`
-  preserving terminal/audit statuses (`BLOCKED_IP_BRAND`, `REJECTED_*`, `FINALIZED`, etc.).
-- Strictly gates downstream `spapi_upc_matcher.py`, `auto_cross_catalog_matcher_daemon.py`,
-  and `push_full_backlog_to_sheet.py` behind explicit `--run-pipeline` flag.
-- Fixes `is_brand_blocked()` to use exact brand or word-boundary regex match on normalized brand only.
-- Checks vendor-specific `ATLANTIC_USER` / `ATLANTIC_PASS` first before falling back to shared
-  `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS`.
-- Guards Parquet merge in `flush_outputs()` against legacy rows missing `mpn` / `title`.
-- Preserves v3.6 MPN-first `order_method`, `COGS / Buy Box >= 15%` guard, sitemap crawl,
-  `clean_title()`, 13->12 EAN->UPC normalization, and `RESIDENTIAL_PROXY` support.
+tools/scrape_atlantic_spice.py (v3.8 — --match-only + Real MPN/JSON-LD + Expanded Resell Brands)
+-------------------------------------------------------------------------------------------------
+Upgrades in v3.8:
+- Adds `--match-only` flag to run `match_catalog_against_candidate_cache()` immediately against
+  the existing 2,356-row `atlantic_spice_normalized.parquet` without re-crawling or spending Keepa tokens.
+- Extracts real `mpn` / `model` / `sku` from JSON-LD and page text instead of blindly forcing `ASP-<id>`.
+- Expands `KNOWN_RESELL_BRANDS` (e.g., ANN CLARK, WILTON, BALL, HARNEY & SONS, YOGI TEA, etc.).
+- Preserves v3.7 safe upsert, word-boundary blocklist, `--run-pipeline` gating, and proxy handling.
 """
 
 import argparse
@@ -133,7 +128,12 @@ MARKETPLACE_RESTRICTION_PATTERNS = [
 ]
 
 ATLANTIC_WHITELIST = {"ATLANTIC SPICE", "ATLANTIC SPICE CO", "ATLANTIC SPICE COMPANY", "MICROPLANE"}
-KNOWN_RESELL_BRANDS = ["MICROPLANE", "FRONTIER", "SIMPLY ORGANIC", "MORTON & BASSETT", "BADIA", "WATKINS"]
+KNOWN_RESELL_BRANDS = [
+    "MICROPLANE", "FRONTIER", "SIMPLY ORGANIC", "MORTON & BASSETT", "BADIA", "WATKINS",
+    "ANN CLARK", "WILTON", "BALL", "KERR", "NORPRO", "SPICE ISLANDS", "MCCORMICK",
+    "HARNEY & SONS", "YOGI TEA", "NUMI", "TRADITIONAL MEDICINALS", "CELESTIAL SEASONINGS",
+    "DAVIDSONS TEA", "LAWRYS", "TONES", "STARWEST BOTANICALS",
+]
 
 ATLANTIC_DISCOVERY_BRANDS = [
     "Frontier Co-op",
@@ -348,13 +348,13 @@ def parse_product_page(
         return None, None
 
     m_id = re.search(r"_p_(\d+)", url.lower())
-    canonical_mpn = f"ASP-{m_id.group(1)}" if m_id else url.rstrip("/").split("/")[-1].upper()
+    fallback_sku = f"ASP-{m_id.group(1)}" if m_id else url.rstrip("/").split("/")[-1].upper()
 
     allowed, reason = check_marketplace_eligibility(soup, html_doc)
     if not allowed:
-        return None, {"sku": canonical_mpn, "url": url, "reason": reason}
+        return None, {"sku": fallback_sku, "url": url, "reason": reason}
 
-    title, brand, upc, price = "", VENDOR_NAME, "", 0.0
+    title, brand, upc, real_mpn, price = "", VENDOR_NAME, "", "", 0.0
 
     for script in soup.find_all("script", type="application/ld+json"):
         if not script.string:
@@ -370,6 +370,9 @@ def parse_product_page(
                         brand = str(b_val.get("name")).strip()
                     elif isinstance(b_val, str) and b_val.strip():
                         brand = b_val.strip()
+                    raw_mpn = str(it.get("mpn") or it.get("model") or it.get("sku") or "").strip().upper()
+                    if raw_mpn and not raw_mpn.startswith("ASP") and len(raw_mpn) >= 4:
+                        real_mpn = raw_mpn
                     raw_upc = str(it.get("gtin12") or it.get("gtin13") or it.get("gtin14") or it.get("gtin") or it.get("upc") or "")
                     upc = re.sub(r"\D", "", raw_upc)
                     offers = it.get("offers", {})
@@ -416,6 +419,13 @@ def parse_product_page(
         if m_upc:
             upc = m_upc.group(1)
 
+    if not real_mpn:
+        m_mpn = re.search(r"\b(?:MPN|Mfr\s*Part\s*#|Model\s*#)\s*:?\s*([A-Z0-9\-]{4,24})\b", page_text, re.IGNORECASE)
+        if m_mpn:
+            cand = m_mpn.group(1).strip().upper()
+            if not cand.startswith("ASP"):
+                real_mpn = cand
+
     if not title or price <= 0:
         return None, None
 
@@ -437,13 +447,14 @@ def parse_product_page(
     unit_cogs = round((price / pack_qty) + freight_per_unit, 2)
     clean_upc = normalize_upc(upc)
     gtin14 = clean_upc.zfill(14) if clean_upc else ""
+    canonical_mpn = real_mpn or fallback_sku
     mpn_up = canonical_mpn.upper()
     mpn_alnum = re.sub(r"[^A-Z0-9]", "", mpn_up)
 
     return {
         "vendor": VENDOR_NAME,
         "brand": norm_brand(brand),
-        "sku": mpn_up,
+        "sku": fallback_sku.upper(),
         "mpn": mpn_up,
         "mpn_clean": mpn_alnum,
         "clean_mpn": mpn_alnum,
@@ -466,7 +477,7 @@ def parse_product_page(
 
 def title_signature(title: str) -> str:
     t = re.sub(r"[^A-Z0-9\s]", " ", clean_title(title).upper())
-    stop = {"THE", "AND", "FOR", "WITH", "ORGANIC", "BULK", "BAG", "POUCH", "SPICE", "CO", "ATLANTIC"}
+    stop = {"THE", "AND", "FOR", "WITH", "ORGANIC", "BULK", "BAG", "POUCH", "SPICE", "CO", "ATLANTIC", "PACK", "UNIT", "COUNT"}
     tokens = [w for w in t.split() if len(w) >= 3 and w not in stop]
     return " ".join(sorted(tokens[:5]))
 
@@ -586,8 +597,7 @@ def match_catalog_against_candidate_cache(
 
     conn.commit()
     conn.close()
-    if matched_leads:
-        logger.info("Matched %d Atlantic Spice catalog SKUs directly against candidate_cache.", len(matched_leads))
+    logger.info("Matched %d Atlantic Spice catalog SKUs directly against candidate_cache.", len(matched_leads))
     return matched_leads
 
 
@@ -925,6 +935,7 @@ def run_atlantic_spice_ingestion(
     delay_sec: float = 0.4,
     keepa_pages: int = 3,
     skip_pipeline: bool = False,
+    match_only: bool = False,
 ) -> Tuple[int, bool]:
     lock_fp = open(SCRAPER_LOCK, "w")
     try:
@@ -935,12 +946,21 @@ def run_atlantic_spice_ingestion(
         return 0, False
 
     try:
-        logger.info(f"Fetching Atlantic Spice sitemap (v3.7): {SITEMAP_URL}")
-        session = create_atlantic_session()
         blocked_brands, blocked_multi = load_blocked_brands()
-
         approved_records: List[Dict[str, Any]] = []
         rejected_records: List[Dict[str, str]] = []
+
+        if match_only:
+            if not NORM_PQ.exists():
+                logger.error("No existing parquet found at %s for --match-only.", NORM_PQ)
+                return 0, False
+            approved_records = pd.read_parquet(NORM_PQ).to_dict(orient="records")
+            logger.info("--match-only: Loaded %d existing Atlantic Spice rows; running candidate_cache match...", len(approved_records))
+            cache_leads = match_catalog_against_candidate_cache(approved_records, blocked_brands, blocked_multi)
+            return len(cache_leads), any(bool(normalize_upc(r.get("upc"))) for r in approved_records)
+
+        logger.info(f"Fetching Atlantic Spice sitemap (v3.8): {SITEMAP_URL}")
+        session = create_atlantic_session()
 
         resp = get_with_backoff(session, SITEMAP_URL, timeout=30)
         if resp is not None and resp.status_code == 200:
@@ -1029,13 +1049,14 @@ def trigger_downstream_match_and_sync(has_any_upc: bool = False):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Atlantic Spice Live Product Scraper + Title/Keepa Matcher v3.7")
+    parser = argparse.ArgumentParser(description="Atlantic Spice Live Product Scraper + Title/Keepa Matcher v3.8")
     parser.add_argument("--max-items", type=int, default=0, help="Max product pages to crawl (0 = all)")
     parser.add_argument("--freight-per-unit", type=float, default=0.65, help="Estimated inbound freight per unit")
     parser.add_argument("--delay", type=float, default=0.4, help="Delay in seconds between requests")
     parser.add_argument("--keepa-pages", type=int, default=3, help="Keepa Finder discovery pages")
     parser.add_argument("--run-pipeline", action="store_true", help="Explicitly run SP-API UPC matcher, daemon, and Google Sheets sync")
     parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape/enqueue (skip Keepa/matcher/sheet sync)")
+    parser.add_argument("--match-only", action="store_true", help="Skip crawl/Keepa and run candidate_cache match against existing parquet")
     args = parser.parse_args()
 
     count, has_upcs = run_atlantic_spice_ingestion(
@@ -1044,7 +1065,8 @@ if __name__ == "__main__":
         delay_sec=args.delay,
         keepa_pages=args.keepa_pages,
         skip_pipeline=args.skip_pipeline,
+        match_only=args.match_only,
     )
-    if args.run_pipeline and not args.skip_pipeline and count > 0:
+    if args.run_pipeline and not args.skip_pipeline and not args.match_only and count > 0:
         trigger_downstream_match_and_sync(has_any_upc=has_upcs)
     sys.exit(0)
