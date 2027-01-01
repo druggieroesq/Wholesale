@@ -1,19 +1,15 @@
 #!/usr/bin/env python3
 """
-tools/scrape_motion_industries.py (v3.8 — Safe Upsert + Word-Boundary Blocklist + --run-pipeline Fix)
------------------------------------------------------------------------------------------------------
-Upgrades in v3.8:
-- Replaces `INSERT OR REPLACE INTO verified_deals` with `upsert_verified_deal_safe()`
-  preserving terminal/audit statuses (`BLOCKED_IP_BRAND`, `REJECTED_*`, `FINALIZED`, etc.).
-- Fixes `is_blocked()` to use exact brand or word-boundary regex match on normalized brand only
-  (removes raw substring matching against `title` to avoid false-positive drops).
-- Strictly gates downstream `spapi_upc_matcher.py`, `auto_cross_catalog_matcher_daemon.py`,
-  and `push_full_backlog_to_sheet.py` behind explicit `--run-pipeline` flag.
-- Checks vendor-specific `MOTION_USER` / `MOTION_PASS` first before falling back to
-  shared `DISTRIBUTOR_USER` / `DISTRIBUTOR_PASS`.
-- Guards Parquet merge in `save_catalog()` against legacy rows missing `mpn_clean` / `title` columns.
-- Preserves v3.7 MPN-first `order_method`, `COGS / Buy Box >= 15%` guard, `clean_title()`,
-  13->12 EAN->UPC normalization, `raw_upc` backfill, and `RESIDENTIAL_PROXY` support.
+tools/scrape_motion_industries.py (v3.9 — Real MFR # Extraction + Full Brand Name + Existing Parquet Repair)
+-------------------------------------------------------------------------------------------------------------
+Upgrades in v3.9:
+- Extracts real manufacturer part numbers (`MFR # ...` / `Mfr Part # ...`) into `mpn`, `mpn_clean`,
+  and `clean_mpn` instead of falling back to Motion's internal `Mi Item #`.
+- Preserves full brand names (fixes truncation like `"NATIONAL SAFETY APPAREL"` -> `"NATIONAL"`).
+- Adds a retroactive repair pass inside `save_catalog()` (and a `--repair-existing` mode) so existing
+  rows in `motion_industries_normalized.parquet` get upgraded immediately even without `RESIDENTIAL_PROXY`.
+- Checks additional UPC/GTIN keys (`upcCode`, `gtin14`, `ean`, `manufacturerUpc`) in JSON payloads.
+- Preserves v3.8 safe upsert, word-boundary blocklist, `--run-pipeline` gating, and proxy handling.
 """
 
 import argparse
@@ -171,6 +167,35 @@ def clean_title(text: Any) -> str:
     return re.sub(r"\s+", " ", t).strip()
 
 
+def extract_mfr_from_text(text: str) -> str:
+    """Extracts real manufacturer part number from strings like 'MFR # DF2-762SNG-RG'."""
+    m = re.search(r"(?:MFR\s*#|Mfr\s*Part\s*#|Part\s*#|MPN)\s*:?\s*([A-Za-z0-9][A-Za-z0-9\-/\.]{2,30})", str(text or ""), re.I)
+    if not m:
+        return ""
+    val = m.group(1).strip().rstrip(".,;:").upper()
+    if val in ("IN", "STOCK", "FACTORY", "ORDER", "NA", "NONE"):
+        return ""
+    return val
+
+
+def extract_full_brand(title: str, mfr: str = "") -> str:
+    """Extracts the full brand name before the MFR # in Motion titles instead of truncating to 1 word."""
+    t = clean_title(title)
+    if not t:
+        return ""
+    if mfr:
+        idx = t.upper().find(mfr.upper())
+        if idx > 2:
+            prefix = t[:idx].strip(" -:,")
+            if 2 <= len(prefix) <= 45:
+                return prefix.upper()
+    # Fallback: take leading ALL-CAPS words if present
+    m = re.match(r"^([A-Z0-9&\-]+(?:\s+[A-Z0-9&\-]+){0,3})\b", t)
+    if m:
+        return m.group(1).strip().upper()
+    return t.split()[0].upper()
+
+
 def get_playwright_proxy() -> Optional[Dict[str, str]]:
     """Parses RESIDENTIAL_PROXY (or PLAYWRIGHT_PROXY) into Playwright's dict format."""
     raw = (
@@ -311,19 +336,20 @@ def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[D
             or node.get("sku")
             or node.get("productId")
         )
-        mpn_raw = (
-            node.get("mfrPartNumber")
-            or node.get("manufacturerPartNumber")
-            or node.get("partNumber")
-            or node.get("mpn")
-            or sku_raw
-        )
         title_raw = (
             node.get("description")
             or node.get("shortDescription")
             or node.get("productDescription")
             or node.get("title")
             or node.get("name")
+        )
+        mpn_raw = (
+            node.get("mfrPartNumber")
+            or node.get("manufacturerPartNumber")
+            or node.get("partNumber")
+            or node.get("mpn")
+            or extract_mfr_from_text(str(title_raw or ""))
+            or sku_raw
         )
         price_raw = (
             node.get("customerPrice")
@@ -343,12 +369,20 @@ def extract_records_from_json_payload(payload: Any, blocked: Set[str]) -> List[D
                 or node.get("brandName")
                 or node.get("manufacturer")
                 or node.get("brand")
-                or (title.split()[0] if title else "")
-            ).strip()
+                or extract_full_brand(title, mpn)
+            ).strip().upper()
             price = parse_price(price_raw)
 
             if len(sku) >= 3 and len(title) >= 5 and 0.50 <= price <= 1500.0 and not is_blocked(brand, title, blocked):
-                upc = normalize_upc(node.get("upc") or node.get("gtin") or "")
+                upc = normalize_upc(
+                    node.get("upc")
+                    or node.get("upcCode")
+                    or node.get("gtin")
+                    or node.get("gtin14")
+                    or node.get("ean")
+                    or node.get("manufacturerUpc")
+                    or ""
+                )
                 pkg_raw = node.get("packageQuantity") or node.get("pkgQty") or node.get("uomQty")
                 try:
                     case_qty = int(float(pkg_raw)) if pkg_raw else parse_pack_qty(title)
@@ -417,15 +451,15 @@ def harvest_rendered_cards(html_doc: str, blocked: Set[str]) -> Tuple[List[Dict[
         if len(title) < 5:
             continue
 
-        brand_m = re.search(r"(?:Manufacturer|Brand)\s*:?\s*([A-Za-z0-9&\-\s]{2,30})", card_text, re.I)
-        brand = brand_m.group(1).strip() if brand_m else title.split()[0]
+        sku = href.rstrip("/").split("/")[-1].upper()
+        mpn = extract_mfr_from_text(card_text) or extract_mfr_from_text(title) or sku
+        mpn_alnum = re.sub(r"[^A-Z0-9]", "", mpn)
+
+        brand_m = re.search(r"(?:Manufacturer|Brand)\s*:?\s*([A-Za-z0-9&\-\s]{2,40})", card_text, re.I)
+        brand = brand_m.group(1).strip().upper() if brand_m else extract_full_brand(title, mpn)
         if is_blocked(brand, title, blocked):
             continue
 
-        sku = href.rstrip("/").split("/")[-1].upper()
-        mpn_m = re.search(r"(?:Mfr\s*Part\s*#|Part\s*#|MPN)\s*:?\s*([A-Z0-9\-]{3,28})", card_text, re.I)
-        mpn = (mpn_m.group(1) if mpn_m else sku).strip().upper()
-        mpn_alnum = re.sub(r"[^A-Z0-9]", "", mpn)
         case_qty = parse_pack_qty(title + " " + card_text)
         unit_cost = round(price / case_qty, 4) if case_qty > 1 else round(price, 4)
 
@@ -451,6 +485,33 @@ def harvest_rendered_cards(html_doc: str, blocked: Set[str]) -> Tuple[List[Dict[
         })
 
     return cards_found, pdp_urls
+
+
+def repair_existing_dataframe(df: pd.DataFrame) -> Tuple[pd.DataFrame, int, int]:
+    """Upgrades existing Motion rows by pulling real MFR # and full brand name out of title."""
+    if df is None or df.empty or "title" not in df.columns:
+        return df, 0, 0
+    df = df.copy()
+    mpns_fixed = 0
+    brands_fixed = 0
+    for idx, row in df.iterrows():
+        title = str(row.get("title") or "")
+        cur_mpn = str(row.get("mpn") or "").strip().upper()
+        cur_sku = str(row.get("sku") or "").strip().upper()
+        real_mfr = extract_mfr_from_text(title)
+        if real_mfr and (cur_mpn == cur_sku or not cur_mpn or cur_mpn.isdigit()):
+            df.at[idx, "mpn"] = real_mfr
+            alnum = re.sub(r"[^A-Z0-9]", "", real_mfr)
+            df.at[idx, "mpn_clean"] = alnum
+            df.at[idx, "clean_mpn"] = alnum
+            mpns_fixed += 1
+            cur_mpn = real_mfr
+        full_brand = extract_full_brand(title, cur_mpn)
+        cur_brand = str(row.get("brand") or "").strip().upper()
+        if full_brand and len(full_brand) > len(cur_brand) and full_brand.startswith(cur_brand):
+            df.at[idx, "brand"] = full_brand
+            brands_fixed += 1
+    return df, mpns_fixed, brands_fixed
 
 
 def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
@@ -524,14 +585,11 @@ def enqueue_to_sqlite(records: List[Dict[str, Any]]) -> int:
     return inserted
 
 
-def save_catalog(rows: List[Dict[str, Any]]) -> None:
-    if not rows:
-        logger.warning("No new Motion Industries portal rows scraped; keeping existing catalog files intact.")
-        return
-
-    df_new = pd.DataFrame(rows)
-    existing_dfs = [df_new]
+def save_catalog(rows: List[Dict[str, Any]], repair_existing: bool = True) -> int:
     pq_path = INDEXED_DIR / "motion_industries_normalized.parquet"
+    existing_dfs: List[pd.DataFrame] = []
+    if rows:
+        existing_dfs.append(pd.DataFrame(rows))
     if pq_path.exists():
         try:
             old_df = pd.read_parquet(pq_path)
@@ -540,7 +598,17 @@ def save_catalog(rows: List[Dict[str, Any]]) -> None:
         except Exception:
             pass
 
-    df = pd.concat(existing_dfs, ignore_index=True).drop_duplicates(subset=["mpn_clean", "title"], keep="first")
+    if not existing_dfs:
+        logger.warning("No Motion Industries rows available to save.")
+        return 0
+
+    df = pd.concat(existing_dfs, ignore_index=True)
+    if repair_existing:
+        df, mpns_fixed, brands_fixed = repair_existing_dataframe(df)
+        if mpns_fixed or brands_fixed:
+            logger.info("Repaired existing Motion Industries rows: %d real MFR # extracted, %d full brands restored.", mpns_fixed, brands_fixed)
+
+    df = df.drop_duplicates(subset=["mpn_clean", "title"], keep="first")
     for p in (
         INCOMING_DIR / "Motion_Industries_Catalog.csv",
         INDEXED_DIR / "Motion_Industries_Catalog.csv",
@@ -551,8 +619,9 @@ def save_catalog(rows: List[Dict[str, Any]]) -> None:
         df.to_parquet(pq_path, index=False)
     except Exception:
         pass
-    enq = enqueue_to_sqlite(rows)
-    logger.info("Saved %d normalized Motion Industries SKUs to incoming/ and indexed/ (enqueued %d into SQLite queue).", len(df), enq)
+    enq = enqueue_to_sqlite(df.to_dict("records"))
+    logger.info("Saved %d normalized Motion Industries SKUs to incoming/ and indexed/ (enqueued %d new into SQLite queue).", len(df), enq)
+    return len(df)
 
 
 def keepa_request_with_retry(
@@ -820,12 +889,12 @@ def run_motion_keepa_finder(blocked: Set[str], catalog_lookup: Dict[str, float],
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Motion Industries Full B2B Scraper + Keepa MRO Discovery (v3.8)")
+    parser = argparse.ArgumentParser(description="Motion Industries Full B2B Scraper + Keepa MRO Discovery (v3.9)")
     parser.add_argument("--max-items", type=int, default=15000)
     parser.add_argument("--max-pages", type=int, default=6)
     parser.add_argument("--keepa-pages", type=int, default=3)
     parser.add_argument("--run-pipeline", action="store_true", help="Explicitly run SP-API UPC matcher, daemon, and Google Sheets sync")
-    parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape/enqueue (skip Keepa/matcher/sheet sync)")
+    parser.add_argument("--skip-pipeline", action="store_true", help="Only scrape/repair/enqueue (skip Keepa/matcher/sheet sync)")
     args = parser.parse_args()
 
     lock_fp = open(SCRAPER_LOCK, "w")
@@ -856,7 +925,7 @@ def main() -> None:
         if not proxy_cfg and os.getenv("FORCE_NO_PROXY_SCRAPE", "0") != "1":
             logger.info(
                 "Skipping Motion Industries Playwright portal crawl: RESIDENTIAL_PROXY is not set "
-                "(Cloudflare blocks Railway IP with HTTP 403). Proceeding straight to Keepa MRO discovery."
+                "(Cloudflare blocks Railway IP with HTTP 403). Repairing existing parquet + proceeding to Keepa MRO discovery."
             )
         else:
             try:
@@ -951,7 +1020,7 @@ def main() -> None:
                 logger.warning("Playwright notice: %s", exc)
 
         rows = list(records_by_key.values())[: args.max_items]
-        save_catalog(rows)
+        save_catalog(rows, repair_existing=True)
         has_any_upc = any(bool(r.get("upc")) for r in rows)
 
         catalog_lookup: Dict[str, float] = {}
@@ -981,7 +1050,7 @@ def main() -> None:
         keepa_leads = 0
         if not args.skip_pipeline:
             keepa_leads = run_motion_keepa_finder(blocked, catalog_lookup, pages=args.keepa_pages)
-        logger.info("Motion Industries v3.8 complete: portal_skus=%d, has_upcs=%s, keepa_leads=%d", len(rows), has_any_upc, keepa_leads)
+        logger.info("Motion Industries v3.9 complete: portal_skus=%d, has_upcs=%s, keepa_leads=%d", len(rows), has_any_upc, keepa_leads)
 
         if args.run_pipeline and not args.skip_pipeline and (len(rows) > 0 or keepa_leads > 0):
             pipeline_cmds: List[List[str]] = []
