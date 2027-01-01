@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-tools/fix_and_sync_all.py (v20.43 — Excluded Vendor Shield + Word-Boundary Blocklist + .env Load + Safe SQL)
--------------------------------------------------------------------------------------------------------------
+tools/fix_and_sync_all.py (v20.44 — Lock Timeout Retry + Excluded Vendor Shield + Word-Boundary Blocklist)
+-----------------------------------------------------------------------------------------------------------
 Sends catalog-verified leads (`verified_deals` with real distributor COGS) meeting inclusive
 distributor-tab thresholds:
 - Monthly velocity >= 30 units/mo (MIN_VERIFIED_VELOCITY)
@@ -9,14 +9,12 @@ distributor-tab thresholds:
 - Your-share monthly profit pool >= $100.00/mo (MIN_VERIFIED_PROFIT_POOL)
 - Standard parcel weight <= 10.0 lbs (except finalized PO rows)
 
-Upgrades in v20.43:
-- Adds `load_dotenv(ROOT_DIR / ".env", override=False)` so cron/CLI runs keep shell overrides.
-- Excludes `ZORO` and `MIDLAND` vendors from `VENDOR_ALIASES`, DB resurrection, URL builders, and sync output.
-- Adds `WAWAK` and `WEINERS LTD` to `VENDOR_ALIASES` and `build_direct_vendor_url()`.
-- Upgrades `is_brand_blocked()` to NFD accent-stripped exact match or word-boundary regex (`\b...\b`).
-- Enables WAL + 60s `busy_timeout` on SQLite connections.
-- Normalizes all vendor aliases to exact Google Sheet distributor tab names, acquires `/tmp/sheet_webhook.lock`,
-  and posts in safe 75-row batches (`skip_sync=True` until the final batch).
+Upgrades in v20.44:
+- Adds automatic retry-with-backoff (`10s`, `20s`, `30s`) inside `post_batch()` when
+  Google Apps Script returns HTTP 200 with `{"status":"error","message":"Lock timeout"}`.
+- Preserves v20.43 upgrades: `load_dotenv(override=False)`, `ZORO`/`MIDLAND` exclusion,
+  `WAWAK` and `WEINERS LTD` aliases, NFD word-boundary IP blocklist matching, WAL + 60s
+  `busy_timeout`, `/tmp/sheet_webhook.lock`, and 75-row batching.
 """
 
 import fcntl
@@ -232,7 +230,7 @@ def load_blocked_brands() -> set[str]:
 
 
 def is_brand_blocked(brand: str, blocked_brands: set[str]) -> bool:
-    """v20.43: Exact brand or word-boundary regex match on normalized brand only."""
+    """Exact brand or word-boundary regex match on normalized brand only."""
     b_up = norm_brand(brand)
     if not b_up or b_up in ("UNKNOWN", "GENERIC", "N/A") or b_up in blocked_brands:
         return True
@@ -455,6 +453,11 @@ def post_batch(webhook_url: str, payload: dict, label: str) -> dict:
             with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SEC) as resp:
                 body = resp.read().decode("utf-8", errors="ignore")
                 print(f"  {label} -> HTTP {resp.status} | {body[:200]}")
+                if "lock timeout" in body.lower() and attempt < MAX_RETRIES:
+                    wait = 10.0 * attempt
+                    print(f"  [RETRY {attempt}/{MAX_RETRIES}] {label} hit Apps Script Lock timeout — sleeping {wait:.0f}s...")
+                    time.sleep(wait)
+                    continue
                 try:
                     return json.loads(body)
                 except Exception:
